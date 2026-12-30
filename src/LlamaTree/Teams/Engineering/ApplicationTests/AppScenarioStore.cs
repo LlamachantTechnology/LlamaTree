@@ -145,6 +145,7 @@ internal sealed record AppProposal(string Id, string Collection, AppSpec Spec, A
 /// an example was shown to hold. Not part of any digest.
 /// </param>
 /// <param name="Weakens">Where this version asks less than the one before it, or something else in its place (each an <see cref="AppChange.Where"/>), as the approver was shown and approved it knowing. Empty for a first version and for one that only asks more.</param>
+/// <param name="Revision">The revision of the run's references the approver read (<see cref="AppRunRecord.Revision"/>): the run takes the approval only as one made on that revision (<see cref="ApproveScenario.ExpectedRevision"/>), so a later reading of the run that does not hold it says the run went on without it.</param>
 internal sealed record AppKept(string Collection, AppSpec Spec, string Environment, string Identity, string? Base, string Reason, string Proposal, AppActor ProposedBy, AppActor ApprovedBy, string Stage, DateTime At, string? Example,
     IReadOnlyList<string> Weakens, int Revision = 0)
 {
@@ -169,8 +170,13 @@ internal sealed record AppChange(string Where, string Kind, string? Before, stri
 /// What an approver is shown of a proposed change, and what an approval is then of.
 /// </summary>
 /// <param name="Spec">The scenario as it would be kept: with the versions of its profile, driver and fixture filled in from the trusted profiles as they are now.</param>
-/// <param name="Identity">The digest of that scenario and everything it would run with. An approval names this, and is refused when what approving would keep has another: the approver approves what was shown, not what the trusted profiles hold a moment later.</param>
-/// <param name="FromVersion">The approved version it follows; null for a new scenario.</param>
+/// <param name="Identity">
+/// The digest of everything shown here: that scenario and everything it would run with (<see cref="Pinned"/>),
+/// the version of the run's record it is compared with, and who asked for the change, why, and which example it
+/// names. An approval names this, and is refused when approving would keep or show anything else: the approver
+/// approves what was shown, not what the trusted profiles or the files of the change hold a moment later.
+/// </param>
+/// <param name="FromVersion">The approved version it follows, as the run recorded it; null for a new scenario.</param>
 /// <param name="Changes">How it differs from that version, with what asks less marked.</param>
 /// <param name="Reason">Why, as whoever proposed it said, made safe to show as plain text (<see cref="AppText.Shown"/>).</param>
 internal sealed record AppPreview(AppProposal Proposal, AppSpec Spec, string Environment, string Identity, int? FromVersion, IReadOnlyList<AppChange> Changes, string Reason)
@@ -179,21 +185,50 @@ internal sealed record AppPreview(AppProposal Proposal, AppSpec Spec, string Env
     public bool Weakens => Changes.Any(c => c.Weakens);
     /// <summary>Whether it makes a required scenario optional: the person's alone to approve.</summary>
     public bool EasesRequired => Changes.Any(c => c is { Where: "required", Weakens: true });
-    // Shapes only, of what the second review asks for: what is shown is still known by the identity it would be kept under, and nothing is ever shown as following a version that is gone.
-    public string Pinned => Identity;
-    public bool BaselineGone => false;
+    /// <summary>The identity the version would be kept and run under: the scenario and what it runs with (<see cref="AppPinned.IdentityOf"/>). What the run's record of the approval has to carry.</summary>
+    public string Pinned => AppPinned.IdentityOf(Spec.Digest, Environment);
+    /// <summary>
+    /// Whether the version it follows is one the run recorded and the store no longer holds: nothing can then be
+    /// shown of how it differs, so it is shown whole, marked as asking less (<see cref="AppPreview.Gone"/> among
+    /// <see cref="Changes"/>), and is the person's alone to approve.
+    /// </summary>
+    public bool BaselineGone => Changes.Any(c => c.Where == Gone);
+    /// <summary>The <see cref="AppChange.Where"/> of the one change that says the version before could not be read.</summary>
     public const string Gone = "baseline";
 }
 
-/// <summary>A shape only: what the run says, as the caller read it. Nothing but the last approval of each scenario is looked at yet.</summary>
+/// <summary>
+/// What the run says of its approved scenarios, as the caller read it from the run: the only authority there is
+/// on what was approved. Everything the store does that shows, approves, keeps, runs or clears anything takes one.
+/// </summary>
+/// <param name="Revision">The revision of the run's references it was read at (<see cref="RunReferences.Revision"/>). A reading older than one the store has already acted on is not acted on.</param>
+/// <param name="Approved">The last approval of each scenario (<see cref="EngineeringReferences.Approved"/>).</param>
+/// <param name="Identities">
+/// For each approval, under <see cref="Key"/>, the identity it was approved with (<see cref="AppKept.Identity"/>,
+/// as <see cref="AppApproved"/> gave it when the run was told): the scenario and the profile, driver and fixture it
+/// runs with. It is the run's side of the record that says this, never the store's: a scenario whose approval the
+/// run's side has no identity for is not run. Kept by the caller beside the run until a reference carries it itself.
+/// </param>
+/// <param name="History">Every approval the run recorded, oldest first (<see cref="RunReferences.Scenarios"/>), by which earlier versions are known; null when only the last of each is known.</param>
 internal sealed record AppRunRecord(int Revision, IReadOnlyList<ScenarioRef> Approved, IReadOnlyDictionary<string, string> Identities, IReadOnlyList<ScenarioRef>? History = null)
 {
+    /// <summary>A run that has approved nothing.</summary>
     public static AppRunRecord None { get; } = new(0, [], new Dictionary<string, string>());
+
+    /// <summary>What <paramref name="run"/> says now, with the identities kept beside it.</summary>
     public static AppRunRecord Of(EngineeringRun run, IReadOnlyDictionary<string, string> identities) =>
         new(run.References?.Revision ?? 0, EngineeringReferences.Approved(run), identities, run.References == null ? [] : [.. run.References.Scenarios]);
+
+    /// <summary>The name an identity is kept under: the scenario and the version.</summary>
     public static string Key(string id, int version) => id + "@" + version.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>The approval of <paramref name="id"/> the run holds now; null when it approved none.</summary>
     public ScenarioRef? Scenario(string id) => Approved.LastOrDefault(r => r.Id == id);
+
+    /// <summary>The approval of that version the run recorded, if it is known.</summary>
     public ScenarioRef? Version(string id, int version) => Scenario(id) is { } now && now.Version == version ? now : (History ?? []).LastOrDefault(r => r.Id == id && r.Version == version);
+
+    /// <summary>The identity the run's side holds for that approval; null when it holds none.</summary>
     public string? Identity(ScenarioRef approval) => Identities.TryGetValue(Key(approval.Id, approval.Version), out var identity) && Canonical.IsDigest(identity) ? identity : null;
 }
 
@@ -203,8 +238,9 @@ internal sealed record AppRunRecord(int Revision, IReadOnlyList<ScenarioRef> App
 /// <param name="Reference">What the run is told (<see cref="ApproveScenario"/>).</param>
 internal sealed record AppApproved(AppKept Kept, IReadOnlyList<AppChange> Changes, ScenarioRef Reference)
 {
-    // Shapes only.
+    /// <summary>The revision the run is told the approval was made on (<see cref="ApproveScenario.ExpectedRevision"/>): the one the approver read.</summary>
     public int Revision => Kept.Revision;
+    /// <summary>What the run's side keeps with the approval, under <see cref="AppRunRecord.Key"/>: the identity it was approved with.</summary>
     public KeyValuePair<string, string> Identity => new(AppRunRecord.Key(Kept.Spec.Id, Kept.Spec.Version), Kept.Identity);
 }
 
@@ -430,8 +466,9 @@ internal sealed record AppSetAside(string Scenario, int Version, string? Where, 
 /// <param name="Missing">What the run approved in this collection and the store does not hold as recorded. Nothing can be put in its place: it stays required, and missing, until another version is approved.</param>
 internal sealed record AppReconciled(IReadOnlyList<AppKept> Completed, IReadOnlyList<string> Dropped, IReadOnlyList<AppSetAside> SetAside, IReadOnlyList<ScenarioRef> Missing)
 {
-    // Shapes only: nothing is put back or left waiting yet.
+    /// <summary>Versions that had been set aside and that this reading of the run names, by digest and approval: put back where they were.</summary>
     public IReadOnlyList<AppKept> Restored { get; init; } = [];
+    /// <summary>Changes (by proposal id) whose approval this reading of the run does not hold and may simply not have seen yet: left as they are.</summary>
     public IReadOnlyList<string> Waiting { get; init; } = [];
 }
 
@@ -449,31 +486,45 @@ internal sealed record AppReconciled(IReadOnlyList<AppKept> Completed, IReadOnly
 /// it is known by); <c>app-scenarios/COLLECTION/_proposals/ID/</c> holds a change nobody has approved yet, and
 /// under it <c>approved/</c> the version an approval was given for, until the run has recorded that approval;
 /// <c>app-scenarios/COLLECTION/_set-aside/</c> holds what was found among the versions and was never approved by
-/// the run. A version's folder is written whole under another name and then given its own, so it is all there or
-/// not there, and it is never written over: a change is the next version.</para>
+/// the run, or that an approval was taken back from, each whole and able to be put back; <c>reconciled.json</c>
+/// beside them holds the newest revision of the run the store has acted on. A version's folder is written whole
+/// under another name and then given its own, so it is all there or not there, and it is never written over: a
+/// change is the next version. Where the run recorded a version and the store lost it, its folder holds only
+/// <c>gone.json</c>, the mark of its place, once a later version is kept over it.</para>
 /// <para>What is the authority. The files are kept under the same account everything else runs as, so code run by
 /// a check could write a folder that reads as an approved version, or take the newest one away so that the one
 /// before it looks current. The store therefore answers two different questions differently. What it holds, for
-/// showing and for writing a change against (<see cref="Read"/>, <see cref="Latest"/>, <see cref="Diff"/>), is
-/// read from the folder and held to itself: the versions run from 1 with none missing, each names the digest of
-/// the one before it, each was approved by someone who could have. What a run is held to, for anything that is
-/// run or judged by (<see cref="Use"/>, <see cref="Current"/>), is what the run recorded
-/// (<see cref="EngineeringReferences.Approved"/>: name, version, digest, whether required, who approved it), and
-/// the store is only where the content of that is found: a version the run did not record is not used, a recorded
-/// one that is gone or differs is not replaced by another, and either is said (<see cref="AppRefused.UnapprovedForRun"/>,
-/// <see cref="AppRefused.NotAsRecorded"/>).</para>
+/// looking at (<see cref="Read"/>, <see cref="Latest"/>), is read from the folder and held to itself: the versions
+/// run from 1 with none missing, each names the digest of the one before it, each was approved by someone who
+/// could have. Everything else takes the run's own record (<see cref="AppRunRecord"/>: for each scenario the name,
+/// version, digest, whether required, who approved it, and what it was approved to run with), and the store is
+/// only where the content of that is found. That holds for what is run or judged by (<see cref="Use"/>,
+/// <see cref="Current"/>) and equally for what a change is shown and approved against and kept on top of
+/// (<see cref="Diff"/>, <see cref="Approve"/>, <see cref="Complete"/>): a version the run did not record is not
+/// used or compared with, a recorded one that is gone or differs is not replaced by another, and either is said
+/// (<see cref="AppRefused.UnapprovedForRun"/>, <see cref="AppRefused.NotAsRecorded"/>). What a scenario was
+/// approved to run with is said by the run's side alone (<see cref="AppRunRecord.Identities"/>): where it says
+/// nothing, nothing is run (<see cref="AppRefused.IdentityNotRecorded"/>), whatever the files beside the scenario say.</para>
+/// <para>What the run's record does not reach is said here too. An earlier version is held to the run's record
+/// only where the run's history is given (<see cref="AppRunRecord.History"/>). The note of the newest revision
+/// acted on is a file like the others: taken away, an older reading of the run is acted on again, which sets
+/// aside and never destroys, and a newer reading puts it right; written higher than the run is, nothing is brought
+/// in step until the run passes it, which stops work and approves nothing.</para>
 /// <para>The order an approval is made in, so that a stop at any point leaves nothing approved that the run does
 /// not know of:</para>
 /// <list type="number">
 /// <item><see cref="Propose"/> (or <see cref="Define"/>, while the run is planned): the change waits.</item>
 /// <item><see cref="Diff"/>: what the approver is shown, with the identity an approval will name.</item>
 /// <item><see cref="Approve"/>: the approval is kept with the change, as an intent. Nothing is among the versions.</item>
-/// <item>The run is told (<see cref="ApproveScenario"/> with <see cref="AppApproved.Reference"/>, from the approver).</item>
-/// <item>If the run took it: <see cref="Complete"/>, with the run's references, puts the version among the
+/// <item>The run is told (<see cref="ApproveScenario"/> with <see cref="AppApproved.Reference"/>, from the
+/// approver, as made on <see cref="AppApproved.Revision"/>), and the run's side keeps <see cref="AppApproved.Identity"/> with it.</item>
+/// <item>If the run took it: <see cref="Complete"/>, with the run's record read again, puts the version among the
 /// versions. If the run refused it: <see cref="Abandon"/>.</item>
-/// <item>After a stop anywhere, and before anything is run: <see cref="Reconcile"/> with the run's references
-/// completes what the run recorded, forgets approvals it never recorded (the change waits again), and sets aside
-/// any version the run never approved. It never completes anything on the strength of the files alone.</item>
+/// <item>After a stop anywhere, and before anything is run: <see cref="Reconcile"/> with the run's record
+/// completes what the run recorded, forgets approvals the run went on without (the change waits again), sets aside
+/// any version the run never approved, and puts back what was set aside and the run names. It never completes
+/// anything on the strength of the files alone, never acts on a reading of the run older than one it has acted on,
+/// and destroys nothing.</item>
 /// </list>
 /// <para>Who does what. Anyone the collection is given to may propose, with a reason (<see cref="Propose"/>); only
 /// the owner or a test designer approves (<see cref="Approve"/>), and whoever writes the change never does, so a
@@ -504,20 +555,10 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// </summary>
     public const int MaxProposalsEach = 20, MaxProposalsOwner = 50, MaxProposals = 200;
 
-    public const string GoneFile = "gone.json", SeenFile = "reconciled.json";
-
-    // Shapes only, of what the second review asks for: the run's record is taken and only its list of approvals is looked at, where anything of it was looked at before;
-    // what a change is shown and approved against, and kept on top of, is still what the folder holds.
-    public AppOutcome<IReadOnlyList<AppKept>> Current(AppActor reader, AppRunRecord record) => Current(reader, record.Approved);
-    public AppOutcome<AppPinned> Use(AppActor reader, string id, AppTrusted trusted, AppRunRecord record) => Use(reader, id, trusted, record.Approved);
-    public AppOutcome<AppPreview> Diff(AppActor reader, string proposal, AppTrusted trusted, AppRunRecord record) => Diff(reader, proposal, trusted);
-    public AppOutcome<AppApproved> Approve(AppActor by, string proposal, string shown, string approval, AppTrusted trusted, string stage, AppRunRecord record, bool weakens = false) => Approve(by, proposal, shown, approval, trusted, stage, weakens);
-    public AppOutcome<AppApproved> Define(AppActor by, string? json, string approval, AppTrusted trusted, string stage, AppRunRecord record, string? reason = null, string? example = null, IReadOnlyCollection<string>? examples = null) =>
-        Define(by, json, approval, trusted, stage, reason, example, examples);
-    public AppOutcome<AppKept> Complete(AppActor by, string proposal, AppRunRecord record) => Complete(by, proposal, record.Approved);
-    public AppOutcome<AppProposal> Abandon(AppActor by, string proposal, AppRunRecord record) => Abandon(by, proposal);
-    public AppOutcome<AppReconciled> Reconcile(AppActor by, AppRunRecord record) => Reconcile(by, record.Approved);
-
+    /// <summary>In a version's folder when the run recorded that version and the store lost it: what marks its place, so that the version after it follows something.</summary>
+    public const string GoneFile = "gone.json";
+    /// <summary>Where the store keeps the newest revision of the run it has acted on.</summary>
+    public const string SeenFile = "reconciled.json";
     private const string ProposalsFolder = "_proposals", Unfinished = "_tmp", LockFile = ".lock";
     private static readonly string[] Devices = ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"];
 
@@ -570,6 +611,31 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// <summary>The versions there are folders for, in order; empty for a name the collection has no folder of exactly.</summary>
     private List<int> Versions(string id) => !Names().Contains(id, StringComparer.Ordinal) ? [] : [.. Folders(ScenarioFolder(id)).Select(Number).Where(v => v > 0).Order()];
 
+    /// <summary>What is in a scenario's folder and is no version's folder by its exact name ("V2", "v02", "v2 " and anything else): on some systems it is the same folder as a version's, so a store that has one is not read.</summary>
+    private List<string> Strays(string id) => !Names().Contains(id, StringComparer.Ordinal) ? [] : [.. Directory.GetFileSystemEntries(ScenarioFolder(id)).Select(e => Path.GetFileName(e)!).Where(n => Number(n) == 0 || !Directory.Exists(Path.Combine(ScenarioFolder(id), n)))];
+
+    /// <summary>The newest revision of the run this store has acted on; 0 when none, or when what says so can't be read.</summary>
+    private int Seen()
+    {
+        try
+        {
+            using var read = Text(Path.Combine(Top, SeenFile)) is { } text ? JsonDocument.Parse(text) : null;
+            return read != null && read.RootElement.ValueKind == JsonValueKind.Object && read.RootElement.TryGetProperty("revision", out var r) && r.TryGetInt32(out var seen) && seen > 0 ? seen : 0;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException) { return 0; }
+    }
+
+    private void See(int revision)
+    {
+        if (revision <= Seen()) return;
+        Directory.CreateDirectory(Top);
+        _files.Write(Path.Combine(Top, SeenFile), new UTF8Encoding(false).GetBytes(new JsonObject { ["schema"] = Schema, ["revision"] = revision }.ToJsonString()));
+    }
+
+    private AppRefusal? Stale(AppRunRecord record) => record.Revision < Seen()
+        ? new AppRefusal(AppRefused.StaleRecord, $"That reading of the run is of revision {record.Revision}, and this store has already acted on revision {Seen()}. Nothing is done on an older reading: read the run again.")
+        : null;
+
     // ---------------------------------------------------------------- reading
 
     private static JsonObject Actor(AppActor a) => new() { ["role"] = a.Role, ["id"] = a.Id };
@@ -588,7 +654,7 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     {
         ["schema"] = Schema, ["collection"] = kept.Collection, ["scenario"] = kept.Spec.Id, ["version"] = kept.Spec.Version, ["digest"] = kept.Spec.Digest, ["environment"] = kept.Environment, ["identity"] = kept.Identity,
         ["base"] = kept.Base, ["reason"] = kept.Reason, ["proposal"] = kept.Proposal, ["proposedBy"] = Actor(kept.ProposedBy), ["approvedBy"] = Actor(kept.ApprovedBy), ["stage"] = kept.Stage,
-        ["approvedAt"] = FactRules.Time(kept.At), ["example"] = kept.Example, ["weakens"] = FactRules.Array(kept.Weakens),
+        ["approvedAt"] = FactRules.Time(kept.At), ["example"] = kept.Example, ["weakens"] = FactRules.Array(kept.Weakens), ["revision"] = kept.Revision,
     };
 
     /// <summary>One version as the folder <paramref name="folder"/> holds it, held to itself: the scenario whole, pinned and approved, and what is kept with it of that very content, by someone who could have approved it.</summary>
@@ -606,9 +672,9 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
         {
             var (of, name, n, digest, environment, identity) = (o.Text("collection", 50), o.Text("scenario", 200), o.Int("version"), o.Text("digest", 80), o.Text("environment", 80), o.Text("identity", 80));
             var value = new AppKept(of, spec, environment, identity, o.TextOrNull("base", 80), o.Text("reason", MaxReason), o.Text("proposal", 80), Actor(o, "proposedBy"), Actor(o, "approvedBy"), o.Text("stage", 50), o.Time("approvedAt"),
-                o.TextOrNull("example", 400), o.Texts("weakens", max: 400));
-            o.IntIfAny("revision", 0);   // a shape only: read and held to nothing
+                o.TextOrNull("example", 400), o.Texts("weakens", max: 400), o.Int("revision", 0));
             o.Done();
+            if (value.Revision < 0) throw o.Invalid("revision", "is not a revision of a run.");
             if (of != collection || name != id || n != version || digest != spec.Digest) throw o.NotWhole("It is of another scenario, version or content than the one beside it.");
             if (!Canonical.IsDigest(environment) || identity != AppPinned.IdentityOf(spec.Digest, environment)) throw o.NotWhole("Its identity is not that of the scenario and what it runs with.");
             if (value.ApprovedBy.Role != spec.Authority!.Role || !AppStage.All.Contains(value.Stage)) throw o.NotWhole("Who approved it is not who the scenario says did.");
@@ -627,19 +693,51 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// </summary>
     private AppOutcome<IReadOnlyList<AppKept>> Chain(string id)
     {
+        static AppOutcome<IReadOnlyList<AppKept>> Changed(string why) => No<IReadOnlyList<AppKept>>(AppRefused.ChangedSinceKept, why);
+        if (Strays(id) is { Count: > 0 } strays)
+            return Changed($"The folder of {id} holds \"{AppText.Shown(strays[0], 80)}\", which is no version of it by its exact name. On some systems that is the same folder as a version's; none of {id} is used until it is set aside (reconcile).");
         var versions = Versions(id);
         var chain = new List<AppKept>();
+        // What the version before is known by: a digest, or (after a version that is gone and of which nothing is known) anything.
+        (bool Known, string? Digest) before = (true, null);
         for (var i = 0; i < versions.Count; i++)
         {
             if (versions[i] != i + 1)
-                return No<IReadOnlyList<AppKept>>(AppRefused.ChangedSinceKept, $"The versions of {id} are not as they were kept: version {i + 1} is gone and version {versions[i]} is there. Versions follow one another from 1; none of {id} is used.");
-            var read = Open(VersionFolder(id, i + 1), id, i + 1);
+                return Changed($"The versions of {id} are not as they were kept: version {i + 1} is gone and version {versions[i]} is there. Versions follow one another from 1; none of {id} is used.");
+            var folder = VersionFolder(id, i + 1);
+            if (File.Exists(Path.Combine(folder, GoneFile)))
+            {
+                var gone = Gone(folder, id, i + 1);
+                if (gone.Why != null) return Changed(gone.Why);
+                before = (gone.Digest != null, gone.Digest);
+                continue;
+            }
+            var read = Open(folder, id, i + 1);
             if (read.Value is not { } kept) return No<IReadOnlyList<AppKept>>(read.Code!, read.Why!);
-            if (i > 0 && kept.Base != chain[i - 1].Spec.Digest)
-                return No<IReadOnlyList<AppKept>>(AppRefused.ChangedSinceKept, $"Version {i + 1} of {id} is not as it was kept: it does not follow version {i} as that version is. None of {id} is used.");
+            if (before.Known && kept.Base != before.Digest)
+                return Changed($"Version {i + 1} of {id} is not as it was kept: it does not follow version {i} as that version is. None of {id} is used.");
             chain.Add(kept);
+            before = (true, kept.Spec.Digest);
         }
         return new AppOutcome<IReadOnlyList<AppKept>>(chain);
+    }
+
+    /// <summary>The mark left in place of a version the run recorded and the store lost: the digest the run knew it by, when it is known.</summary>
+    private (string? Digest, string? Why) Gone(string folder, string id, int version)
+    {
+        var why = $"Version {version} of {id} is marked as gone, and the mark is not as it was kept. None of {id} is used.";
+        try
+        {
+            if (Directory.GetFileSystemEntries(folder).Length != 1) return (null, why);
+            var read = FactObject.Read(Text(Path.Combine(folder, GoneFile)), "The mark of a version that is gone", Schema, o =>
+            {
+                var (of, name, n, digest) = (o.Text("collection", 50), o.Text("scenario", 200), o.Int("version"), o.TextOrNull("digest", 80));
+                o.Done();
+                return of == collection && name == id && n == version && (digest == null || Canonical.IsDigest(digest)) ? digest ?? "" : throw o.NotWhole("It is of another version.");
+            });
+            return read.Value is { } digest ? (digest.Length > 0 ? digest : null, null) : (null, why);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return (null, why); }
     }
 
     /// <summary>
@@ -653,9 +751,8 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
         if (Closed(reader) is { } closed) return AppOutcome<AppKept>.No(closed);
         var chain = Chain(id);
         if (chain.Value is not { } versions) return No<AppKept>(chain.Code!, chain.Why!);
-        if (versions.Count == 0 || version is < 1 || version > versions.Count)
-            return No<AppKept>(AppRefused.UnknownScenario, $"No scenario called {id} is approved{(version != null ? $" in version {version}" : "")} among the {collection} ones. A scenario is known by its exact name.");
-        return new AppOutcome<AppKept>(versions[(version ?? versions.Count) - 1]);
+        return (version == null ? versions.LastOrDefault() : versions.FirstOrDefault(v => v.Spec.Version == version)) is { } found ? new AppOutcome<AppKept>(found)
+            : No<AppKept>(AppRefused.UnknownScenario, Unknown(id, version));
     }
 
     /// <summary>
@@ -676,22 +773,52 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
         return new AppOutcome<IReadOnlyList<AppKept>>(all);
     }
 
-    private static bool Is(AppKept kept, ScenarioRef recorded) =>
+    private string Unknown(string id, int? version = null) =>
+        $"No scenario called {AppText.Shown(id, 200)} is approved{(version != null ? $" in version {version}" : "")} among the {collection} ones. A scenario is known by its exact name.";
+
+    /// <summary>Whether what the store holds is what the run recorded: the name, version, content, whether it is required, the approval and who gave it, and (where the run's side says it) what it runs with.</summary>
+    private static bool Is(AppKept kept, ScenarioRef recorded, AppRunRecord record) =>
         kept.Spec.Id == recorded.Id && kept.Spec.Version == recorded.Version && kept.Spec.Digest == recorded.Digest && kept.Spec.Required == recorded.Required
-        && kept.Spec.Authority!.Role == recorded.Role && kept.Spec.Authority.Approval == recorded.Approval && (recorded.By == null || recorded.By == kept.ApprovedBy.Id);
+        && kept.Spec.Authority!.Role == recorded.Role && kept.Spec.Authority.Approval == recorded.Approval && (recorded.By == null || recorded.By == kept.ApprovedBy.Id)
+        && (record.Identity(recorded) is not { } identity || identity == kept.Identity)
+        // And it follows the version the run recorded before it, where the run's history says which that was.
+        && (record.Version(kept.Spec.Id, kept.Spec.Version - 1) is not { } before || before.Digest == kept.Base);
+
+    /// <summary>
+    /// What the run holds a scenario to, and what the store holds of it, each version held against the run's
+    /// record: nothing the run never approved, and nothing under a number the run recorded with other content.
+    /// <c>Recorded</c> is null for a scenario the run approved none of (and then the store has to hold none);
+    /// <c>Head</c> is the version the run holds now as the store has it, null when the store lost it.
+    /// </summary>
+    private (ScenarioRef? Recorded, AppKept? Head, IReadOnlyList<AppKept> Versions, AppRefusal? Refusal) Held(string id, AppRunRecord record)
+    {
+        var recorded = AppCollection.Of(id) == collection ? record.Scenario(id) : null;
+        var chain = Chain(id);
+        if (chain.Value is not { } versions) return (recorded, null, [], new AppRefusal(chain.Code!, chain.Why!));
+        if (recorded == null)
+            return Versions(id).Count == 0 ? (null, null, [], null)
+                : (null, null, [], new AppRefusal(AppRefused.UnapprovedForRun, $"The store holds a scenario called {id}, and this run never approved it. It is not used, shown as approved or written against until it is set aside (reconcile)."));
+        foreach (var kept in versions)
+        {
+            if (kept.Spec.Version > recorded.Version)
+                return (recorded, null, [], new AppRefusal(AppRefused.UnapprovedForRun, $"The store holds version {kept.Spec.Version} of {id}, and this run approved version {recorded.Version}. A version the run never approved is not used, and nothing of {id} is until it is set aside (reconcile)."));
+            if (record.Version(id, kept.Spec.Version) is { } was && !Is(kept, was, record))
+                return (recorded, null, [], new AppRefusal(AppRefused.NotAsRecorded, $"Version {kept.Spec.Version} of {id} in the store is not what this run approved: its content, whether it is required, who approved it or what it runs with differs from the run's record. It is not used, and nothing is shown or approved against it."));
+        }
+        return (recorded, versions.LastOrDefault(v => v.Spec.Version == recorded.Version), versions, null);
+    }
 
     /// <summary>The version of a scenario the run recorded, as the store holds it; refused when the store holds anything else in its place, or anything after it.</summary>
-    private AppOutcome<AppKept> Recorded(ScenarioRef recorded)
+    private AppOutcome<AppKept> Recorded(ScenarioRef recorded, AppRunRecord record)
     {
-        var chain = Chain(recorded.Id);
-        if (chain.Value is not { } versions) return No<AppKept>(chain.Code!, chain.Why!);
-        if (versions.Count < recorded.Version)
-            return No<AppKept>(AppRefused.NotAsRecorded, $"This run approved version {recorded.Version} of {recorded.Id}, and the store holds {(versions.Count == 0 ? "none of it" : $"only up to version {versions.Count}")}. The run's record is what counts: no other version is used in its place, and it stays as required as it was.");
-        if (versions.Count > recorded.Version)
-            return No<AppKept>(AppRefused.UnapprovedForRun, $"The store holds version {versions.Count} of {recorded.Id}, and this run approved version {recorded.Version}. A version the run never approved is not used, and nothing of {recorded.Id} is until it is set aside (reconcile).");
-        return Is(versions[^1], recorded) ? new AppOutcome<AppKept>(versions[^1])
-            : No<AppKept>(AppRefused.NotAsRecorded, $"Version {recorded.Version} of {recorded.Id} in the store is not what this run approved: its content, whether it is required, or who approved it differs from the run's record. It is not used.");
+        var held = Held(recorded.Id, record);
+        if (held.Refusal != null) return AppOutcome<AppKept>.No(held.Refusal);
+        return held.Head != null ? new AppOutcome<AppKept>(held.Head)
+            : No<AppKept>(AppRefused.NotAsRecorded, $"This run approved version {recorded.Version} of {recorded.Id}, and the store holds {(held.Versions.Count == 0 ? "none of it" : $"only up to version {held.Versions[^1].Spec.Version}")}. The run's record is what counts: no other version is used in its place, and it stays as required as it was.");
     }
+
+    private static AppRefusal Unanchored(ScenarioRef recorded) => new(AppRefused.IdentityNotRecorded,
+        $"The run's record of version {recorded.Version} of {recorded.Id} does not say what it was approved to run with (the identity of the scenario and its profile, driver and fixture). What the store's own files say of that is not taken in its place: it is not run until the run's record says it, which a new approval does.");
 
     /// <summary>
     /// What the run is held to and warned by in this collection, for running and for judging:
@@ -701,17 +828,18 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// (<see cref="AppRefused.NotAsRecorded"/>), and a scenario or a version in the store the run never approved
     /// (<see cref="AppRefused.UnapprovedForRun"/>).
     /// </summary>
-    public AppOutcome<IReadOnlyList<AppKept>> Current(AppActor reader, IReadOnlyList<ScenarioRef> approved)
+    public AppOutcome<IReadOnlyList<AppKept>> Current(AppActor reader, AppRunRecord record)
     {
         if (Closed(reader) is { } closed) return AppOutcome<IReadOnlyList<AppKept>>.No(closed);
-        var mine = approved.Where(r => AppCollection.Of(r.Id) == collection).OrderBy(r => r.Id, StringComparer.Ordinal).ToList();
+        var mine = record.Approved.Where(r => AppCollection.Of(r.Id) == collection).OrderBy(r => r.Id, StringComparer.Ordinal).ToList();
         if (Names().Order(StringComparer.Ordinal).FirstOrDefault(n => Versions(n).Count > 0 && mine.All(r => r.Id != n)) is { } unknown)
             return No<IReadOnlyList<AppKept>>(AppRefused.UnapprovedForRun, $"The store holds a scenario called {unknown} that this run never approved. It is not used, and it is said rather than passed over: set it aside (reconcile).");
         var all = new List<AppKept>();
         foreach (var recorded in mine)
         {
-            var read = Recorded(recorded);
+            var read = Recorded(recorded, record);
             if (read.Value is not { } kept) return No<IReadOnlyList<AppKept>>(read.Code!, read.Why!);
+            if (record.Identity(recorded) == null) return AppOutcome<IReadOnlyList<AppKept>>.No(Unanchored(recorded));
             all.Add(kept);
         }
         return new AppOutcome<IReadOnlyList<AppKept>>(all);
@@ -726,17 +854,21 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// longer what is kept under that version: what was approved was that program and that seed, and another needs
     /// another approval. Whether the approval still counts is the run's to say (<see cref="EngineeringReferences.Voided"/>).
     /// </summary>
-    public AppOutcome<AppPinned> Use(AppActor reader, string id, AppTrusted trusted, IReadOnlyList<ScenarioRef> approved)
+    public AppOutcome<AppPinned> Use(AppActor reader, string id, AppTrusted trusted, AppRunRecord record)
     {
         if (Closed(reader) is { } closed) return AppOutcome<AppPinned>.No(closed);
-        if (approved.FirstOrDefault(r => r.Id == id) is not { } recorded)
+        // A name of the other collection is no scenario of this one, whatever the run holds of it: the answer is the one for a name nobody ever used.
+        if (AppCollection.Of(id) != collection) return No<AppPinned>(AppRefused.UnknownScenario, Unknown(id));
+        if (record.Scenario(id) is not { } recorded)
             return Versions(id).Count > 0 ? No<AppPinned>(AppRefused.UnapprovedForRun, $"The store holds a scenario called {id}, and this run never approved it. It is not run.")
-                : No<AppPinned>(AppRefused.UnknownScenario, $"No scenario called {id} is approved for this run among the {collection} ones. A scenario is known by its exact name.");
-        var read = Recorded(recorded);
+                : No<AppPinned>(AppRefused.UnknownScenario, Unknown(id));
+        var read = Recorded(recorded, record);
         if (read.Value is not { } kept) return No<AppPinned>(read.Code!, read.Why!);
+        // What it was approved to run with is said by the run's side, and held against the trusted profiles as they are: what is kept beside the scenario only has to agree.
+        if (record.Identity(recorded) is not { } identity) return AppOutcome<AppPinned>.No(Unanchored(recorded));
         var pinned = trusted.Pin(kept.Spec);
         if (pinned.Value is not { } now) return pinned;
-        return now.Spec.Digest == kept.Spec.Digest && now.Environment == kept.Environment && now.Identity == kept.Identity ? new AppOutcome<AppPinned>(now with { Spec = kept.Spec })
+        return now.Spec.Digest == kept.Spec.Digest && now.Identity == identity && now.Environment == kept.Environment && now.Identity == kept.Identity ? new AppOutcome<AppPinned>(now with { Spec = kept.Spec })
             : No<AppPinned>(AppRefused.EnvironmentChanged, $"{id} was approved with a profile, driver or fixture that is not what the trusted profiles hold under those versions now. What was approved was that program and that seed: this needs another version, approved as this one was.");
     }
 
@@ -777,17 +909,43 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// with filled in from <paramref name="trusted"/> as an approval would, and the identity of that, which is
     /// what the approval then names (<see cref="Approve"/>).
     /// </summary>
-    public AppOutcome<AppPreview> Diff(AppActor reader, string proposal, AppTrusted trusted)
+    /// <remarks>
+    /// It is compared with the version the run recorded (<paramref name="record"/>), read from the store and held
+    /// to that record by digest: a store that holds anything else under that number, or anything the run never
+    /// approved, shows nothing (<see cref="AppRefused.NotAsRecorded"/>, <see cref="AppRefused.UnapprovedForRun"/>),
+    /// so that a version put there by hand is never what a change is made to look small against.
+    /// </remarks>
+    public AppOutcome<AppPreview> Diff(AppActor reader, string proposal, AppTrusted trusted, AppRunRecord record)
     {
         if (Closed(reader) is { } closed) return AppOutcome<AppPreview>.No(closed);
         var read = OpenProposal(proposal);
         if (read.Value is not { } p) return No<AppPreview>(read.Code!, read.Why!);
+        var shown = Shown(p, trusted, record);
+        return shown.Preview != null ? new AppOutcome<AppPreview>(shown.Preview) : AppOutcome<AppPreview>.No(shown.Refusal!);
+    }
+
+    /// <summary>What an approver is shown of <paramref name="p"/> against the run's record, and what the run holds of its scenario; or why nothing is shown.</summary>
+    private (AppPreview? Preview, AppPinned? Next, ScenarioRef? Recorded, AppKept? Head, AppRefusal? Refusal) Shown(AppProposal p, AppTrusted trusted, AppRunRecord record)
+    {
+        var held = Held(p.Spec.Id, record);
+        if (held.Refusal != null) return (null, null, null, null, held.Refusal);
+        var version = held.Recorded?.Version ?? 0;
+        if (held.Recorded?.Digest != p.Base)
+            return (null, null, null, null, new AppRefusal(AppRefused.StaleEditor, $"{p.Spec.Id} has changed since this change was written: {(version == 0 ? "no version of it is approved" : $"version {version} is the approved one now")}. It is not shown or approved over that: make the change again against what is approved."));
+        if (p.Spec.Version != version + 1) return (null, null, null, null, new AppRefusal(AppRefused.StaleVersion, $"The next version of {p.Spec.Id} is {version + 1}, and this is version {p.Spec.Version}."));
         var pinned = trusted.Pin(p.Spec);
-        if (pinned.Value is not { } next) return No<AppPreview>(pinned.Code!, pinned.Why!);
-        var chain = Chain(p.Spec.Id);
-        if (chain.Value is not { } versions) return No<AppPreview>(chain.Code!, chain.Why!);
-        var before = versions.Count > 0 ? versions[^1].Spec : null;
-        return new AppOutcome<AppPreview>(new AppPreview(p, next.Spec, next.Environment, next.Identity, before?.Version, AppDiff.Between(before, next.Spec), AppText.Shown(p.Reason)));
+        if (pinned.Value is not { } next) return (null, null, null, null, new AppRefusal(pinned.Code!, pinned.Why!));
+        var changes = AppDiff.Between(held.Head?.Spec, next.Spec);
+        // The version before is one the run recorded and the store lost: nothing of how this differs can be shown, and that is said as asking less.
+        if (held.Recorded != null && held.Head == null)
+            changes = [new AppChange(AppPreview.Gone, AppChangeKind.Removed, $"version {version} ({held.Recorded.Digest}), which the store no longer holds", null, Weakens: true),
+                .. held.Recorded.Required && !next.Spec.Required ? [new AppChange("required", AppChangeKind.Changed, "true", "false", Weakens: true)] : Array.Empty<AppChange>(), .. changes.Where(c => c.Where != "required" || !c.Weakens)];
+        var identity = Canonical.Digest("appScenarioShown", new JsonObject
+        {
+            ["identity"] = next.Identity, ["proposal"] = p.Id, ["by"] = Actor(p.By), ["reason"] = p.Reason, ["example"] = p.Example, ["base"] = p.Base, ["fromVersion"] = version,
+            ["changes"] = new JsonArray([.. changes.Select(c => (JsonNode)new JsonObject { ["where"] = c.Where, ["kind"] = c.Kind, ["before"] = c.Before, ["after"] = c.After, ["weakens"] = c.Weakens })]),
+        });
+        return (new AppPreview(p, next.Spec, next.Environment, identity, version == 0 ? null : version, changes, AppText.Shown(p.Reason)), next, held.Recorded, held.Head, null);
     }
 
     // ---------------------------------------------------------------- changing
@@ -842,6 +1000,7 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// <param name="reason">Why. Needed for every change to an approved scenario, and for anything a writer asks for.</param>
     /// <param name="base">The digest of the approved version this was written against, as the editor read it; null for a new scenario.</param>
     /// <param name="example">The acceptance example this scenario helps explain, if any, which has to be one of <paramref name="examples"/> (the run's own, by name). Explanation only.</param>
+    /// <param name="record">The run's record, when whoever asks has read it: the change is then written against the version the run holds, also when the store has lost that version. Without it, against the newest version the store holds; either way it is held to the run's record when it is shown and approved.</param>
     public AppOutcome<AppProposal> Propose(AppActor by, string? json, string? reason, string? @base, string? example = null, IReadOnlyCollection<string>? examples = null, AppRunRecord? record = null)
     {
         if (Closed(by) is { } closed) return AppOutcome<AppProposal>.No(closed);
@@ -858,10 +1017,21 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
         return Locked(() =>
         {
             if (Collides(spec.Id) is { } collision) return AppOutcome<AppProposal>.No(collision);
-            var (head, unread) = Head(spec.Id);
-            if (unread != null) return AppOutcome<AppProposal>.No(unread);
-            var version = head?.Spec.Version ?? 0;
-            if (head?.Spec.Digest != @base) return No<AppProposal>(AppRefused.StaleEditor, head == null ? $"No version of {spec.Id} is approved, and this was written against one." : $"{spec.Id} has changed since this was written: version {version} is the approved one now. Read it again and make the change against that.");
+            int version;
+            string? digest;
+            if (record != null)
+            {
+                var held = Held(spec.Id, record);
+                if (held.Refusal != null) return AppOutcome<AppProposal>.No(held.Refusal);
+                (version, digest) = (held.Recorded?.Version ?? 0, held.Recorded?.Digest);
+            }
+            else
+            {
+                var (head, unread) = Head(spec.Id);
+                if (unread != null) return AppOutcome<AppProposal>.No(unread);
+                (version, digest) = (head?.Spec.Version ?? 0, head?.Spec.Digest);
+            }
+            if (digest != @base) return No<AppProposal>(AppRefused.StaleEditor, version == 0 ? $"No version of {spec.Id} is approved, and this was written against one." : $"{spec.Id} has changed since this was written: version {version} is the approved one now. Read it again and make the change against that.");
             if (spec.Version != version + 1) return No<AppProposal>(AppRefused.StaleVersion, $"The next version of {spec.Id} is {version + 1}, and this says it is version {spec.Version}.");
             // Each counted apart: what a writer leaves waiting never stands in the way of the owner or of someone who designs tests.
             var waiting = Waiting().ToList();
@@ -896,7 +1066,8 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// <param name="approval">The id of this approval, as the run will name it (<see cref="AppAuthority.Approval"/>).</param>
     /// <param name="stage">An <see cref="AppStage"/>: where the run stands (<see cref="AppStage.Of"/>).</param>
     /// <param name="weakens">That the approver was shown that the change asks less (<see cref="AppPreview.Weakens"/>) and approves it as that. A change that asks less is refused without it.</param>
-    public AppOutcome<AppApproved> Approve(AppActor by, string proposal, string shown, string approval, AppTrusted trusted, string stage, bool weakens = false)
+    /// <param name="record">The run's record as the approver read it: what the change is compared with and approved against (<see cref="Diff"/>), and whose revision the run is then told the approval was made on.</param>
+    public AppOutcome<AppApproved> Approve(AppActor by, string proposal, string shown, string approval, AppTrusted trusted, string stage, AppRunRecord record, bool weakens = false)
     {
         if (Closed(by) is { } closed) return AppOutcome<AppApproved>.No(closed);
         if (by.Role is not (AppActorRole.Owner or AppActorRole.TestDesigner) || !by.Fits)
@@ -909,24 +1080,23 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
             if (p.By.Id == by.Id && (p.Base != null || stage != AppStage.Planning))
                 return No<AppApproved>(AppRefused.SameReviewer, "A change to what is approved, and anything approved once writing has begun, is approved by someone other than whoever proposed it. Nothing was changed.");
             if (Collides(p.Spec.Id) is { } collision) return AppOutcome<AppApproved>.No(collision);
-            var (head, unread) = Head(p.Spec.Id);
-            if (unread != null) return AppOutcome<AppApproved>.No(unread);
-            var version = head?.Spec.Version ?? 0;
-            if (head?.Spec.Digest != p.Base) return No<AppApproved>(AppRefused.StaleEditor, $"{p.Spec.Id} has changed since this change was written: {(version == 0 ? "no version of it is approved" : $"version {version} is the approved one now")}. It is not approved over that: make the change again against what is approved.");
-            if (p.Spec.Version != version + 1) return No<AppApproved>(AppRefused.StaleVersion, $"The next version of {p.Spec.Id} is {version + 1}, and this is version {p.Spec.Version}.");
-            if (version >= MaxVersions) return No<AppApproved>(AppRefused.TooMany, $"A scenario has at most {MaxVersions} versions.");
-            var pinned = trusted.Pin(p.Spec);
-            if (pinned.Value is not { } next) return No<AppApproved>(pinned.Code!, pinned.Why!);
-            if (next.Identity != shown)
-                return No<AppApproved>(AppRefused.ApprovalMismatch, "That approval is of something other than approving this change would keep now: the change, or the profile, driver or fixture it would run with, is not what was shown. An approval is of one scenario and what it runs with, by their identity: look at the change as it is and approve that.");
-            var changes = AppDiff.Between(head?.Spec, next.Spec);
-            if (head != null && by.Role != AppActorRole.Owner)
+            if (Stale(record) is { } stale) return AppOutcome<AppApproved>.No(stale);
+            // Everything is held against what the run recorded, never against what the folder holds: the version before, by its digest, is the one the run approved or nothing is shown or approved.
+            var (preview, pin, recorded, head, unshown) = Shown(p, trusted, record);
+            if (preview == null || pin is not { } next) return AppOutcome<AppApproved>.No(unshown!);
+            if (p.Spec.Version > MaxVersions) return No<AppApproved>(AppRefused.TooMany, $"A scenario has at most {MaxVersions} versions.");
+            if (preview.Identity != shown)
+                return No<AppApproved>(AppRefused.ApprovalMismatch, "That approval is of something other than approving this change would keep now: the change, who asked for it and why, the version it is compared with, or the profile, driver or fixture it would run with, is not what was shown. An approval is of what was shown, by its identity: look at the change as it is and approve that.");
+            var changes = preview.Changes;
+            if (recorded != null && by.Role != AppActorRole.Owner)
             {
                 // The two rules the run holds to as well: what the owner approved the owner replaces, and what is required is asked less of by the person only.
-                if (head.Spec.Authority!.Role == AppAuthorityRole.Owner)
+                if (recorded.Role == AppAuthorityRole.Owner)
                     return No<AppApproved>(AppRefused.NotAllowed, $"The owner approved {p.Spec.Id}. Another version of it is the owner's to approve; nothing was changed.");
-                if (head.Spec.Required && !next.Spec.Required)
+                if (recorded.Required && !next.Spec.Required)
                     return No<AppApproved>(AppRefused.NotAllowed, $"{p.Spec.Id} is required. Only the person makes a required scenario optional; nothing was changed.");
+                if (head == null)
+                    return No<AppApproved>(AppRefused.NotAllowed, $"The store no longer holds version {recorded.Version} of {p.Spec.Id}, which this run approved, so nothing can be shown of how this differs from it. A version to follow one that is gone is the owner's to approve; nothing was changed.");
             }
             var less = changes.Where(c => c.Weakens).Select(c => c.Where).ToList();
             if (less.Count > 0 && !weakens)
@@ -942,7 +1112,7 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
                     return new AppOutcome<AppApproved>(new AppApproved(given, changes, reference));
                 return No<AppApproved>(AppRefused.ApprovalPending, $"An approval of {p.Spec.Id} was given and is waiting for the run to record it. It is completed, or abandoned, before another is given.");
             }
-            var kept = new AppKept(collection, approved, next.Environment, next.Identity, p.Base, p.Reason, p.Id, p.By, by, stage, _time.GetUtcNow().UtcDateTime, p.Example, less);
+            var kept = new AppKept(collection, approved, next.Environment, next.Identity, p.Base, p.Reason, p.Id, p.By, by, stage, _time.GetUtcNow().UtcDateTime, p.Example, less, record.Revision);
             Remove(Path.Combine(ProposalFolder(p.Id), ApprovedFolder));   // what a changed or broken earlier approval left
             Keep(Path.Combine(ProposalFolder(p.Id), ApprovedFolder), (ScenarioFile, approved.ToJson()), (KeptFile, Envelope(kept)));
             return new AppOutcome<AppApproved>(new AppApproved(kept, changes, reference));
@@ -955,17 +1125,17 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// change, this is refused as <see cref="Approve"/> refuses it. As with <see cref="Approve"/>, the version is
     /// among the approved ones once the run has recorded it and <see cref="Complete"/> is called.
     /// </summary>
-    public AppOutcome<AppApproved> Define(AppActor by, string? json, string approval, AppTrusted trusted, string stage, string? reason = null, string? example = null, IReadOnlyCollection<string>? examples = null)
+    public AppOutcome<AppApproved> Define(AppActor by, string? json, string approval, AppTrusted trusted, string stage, AppRunRecord record, string? reason = null, string? example = null, IReadOnlyCollection<string>? examples = null)
     {
         if (by.Role is not (AppActorRole.Owner or AppActorRole.TestDesigner))
             return No<AppApproved>(AppRefused.NotAllowed, "A scenario is defined by the owner, or by someone who designs tests and writes none of the change. A writer may propose one, with a reason, for someone else to approve.");
         if (stage != AppStage.Planning)
             return No<AppApproved>(AppRefused.SameReviewer, "Writing has begun: what the work is held to is frozen. A scenario is added now as a proposal that someone other than whoever proposed it approves.");
-        var proposed = Propose(by, json, reason, null, example, examples);
+        var proposed = Propose(by, json, reason, null, example, examples, record);
         if (proposed.Value is not { } p) return No<AppApproved>(proposed.Code!, proposed.Why!);
-        // Whoever defines it wrote it: what they mean is the scenario as it is pinned now.
-        var pinned = trusted.Pin(p.Spec);
-        var approved = pinned.Value is { } next ? Approve(by, p.Id, next.Identity, approval, trusted, stage) : No<AppApproved>(pinned.Code!, pinned.Why!);
+        // Whoever defines it wrote it: what they mean is the scenario as it is shown now.
+        var shown = Diff(by, p.Id, trusted, record);
+        var approved = shown.Value is { } preview ? Approve(by, p.Id, preview.Identity, approval, trusted, stage, record) : No<AppApproved>(shown.Code!, shown.Why!);
         if (approved.Value == null) Remove(ProposalFolder(p.Id));
         return approved;
     }
@@ -976,7 +1146,7 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// and it has to hold exactly this scenario, version, digest and approval. Until it does nothing is kept
     /// (<see cref="AppRefused.UnapprovedForRun"/>).
     /// </summary>
-    public AppOutcome<AppKept> Complete(AppActor by, string proposal, IReadOnlyList<ScenarioRef> approved)
+    public AppOutcome<AppKept> Complete(AppActor by, string proposal, AppRunRecord record)
     {
         if (Closed(by) is { } closed) return AppOutcome<AppKept>.No(closed);
         if (by.Role == AppActorRole.Writer) return No<AppKept>(AppRefused.NotAllowed, "Whoever writes the change puts nothing among what is approved.");
@@ -984,29 +1154,48 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
         {
             var opened = OpenProposal(proposal);
             if (opened.Value is not { } p) return No<AppKept>(opened.Code!, opened.Why!);
-            return Completed(p, approved);
+            var kept = Completed(p, record);
+            if (kept.Value != null) See(record.Revision);
+            return kept;
         });
     }
 
-    private AppOutcome<AppKept> Completed(AppProposal p, IReadOnlyList<ScenarioRef> approved)
+    private AppOutcome<AppKept> Completed(AppProposal p, AppRunRecord record)
     {
         var intent = Intent(p);
         if (intent.Code != null) return intent;
         if (intent.Value is not { } kept) return No<AppKept>(AppRefused.UnknownProposal, "No approval was given for that change, so there is nothing of it to keep.");
-        if (approved.FirstOrDefault(r => r.Id == kept.Spec.Id) is not { } recorded || !Is(kept, recorded))
-            return No<AppKept>(AppRefused.UnapprovedForRun, $"The run has not recorded this approval of version {kept.Spec.Version} of {kept.Spec.Id}. Nothing is put among what is approved before the run holds it: tell the run, and complete this then.");
-        var (head, unread) = Head(kept.Spec.Id);
-        if (unread != null) return AppOutcome<AppKept>.No(unread);
-        if (head?.Spec.Digest != kept.Base || (head?.Spec.Version ?? 0) + 1 != kept.Spec.Version)
-            return No<AppKept>(AppRefused.StaleEditor, $"{kept.Spec.Id} is not at the version this approval was given against any more. It is not kept over that.");
+        var id = kept.Spec.Id;
+        if (AppCollection.Of(id) != collection || record.Scenario(id) is not { } recorded || !Is(kept, recorded, record) || record.Identity(recorded) == null)
+            return No<AppKept>(AppRefused.UnapprovedForRun, $"The run has not recorded this approval of version {kept.Spec.Version} of {id}, with what it runs with. Nothing is put among what is approved before the run holds it: tell the run, and complete this then.");
+        // What the store holds below it is held against the run's record too: nothing is kept on top of a version the run never approved.
+        var chain = Chain(id);
+        if (chain.Value is not { } versions) return No<AppKept>(chain.Code!, chain.Why!);
+        if (Directory.Exists(VersionFolder(id, kept.Spec.Version)) || versions.Any(v => v.Spec.Version >= kept.Spec.Version))
+            return No<AppKept>(AppRefused.AlreadyThere, $"Version {kept.Spec.Version} of {id} is there already, and is not written over.");
+        if (versions.FirstOrDefault(v => record.Version(id, v.Spec.Version) is { } was && !Is(v, was, record)) is { } other)
+            return No<AppKept>(AppRefused.NotAsRecorded, $"Version {other.Spec.Version} of {id} in the store is not what this run approved. Nothing is kept on top of it: it is set aside first (reconcile).");
+        var (last, top) = (Versions(id).LastOrDefault(), versions.LastOrDefault()?.Spec.Version ?? 0);
+        if (last == top && last + 1 == kept.Spec.Version)
+        {
+            if (versions.LastOrDefault()?.Spec.Digest != kept.Base)
+                return No<AppKept>(AppRefused.StaleEditor, $"{id} is not at the version this approval was given against any more. It is not kept over that.");
+        }
+        else
+        {
+            // Over versions the run recorded and the store lost (before the approval, which was then the person's to give, or since): each lost one is marked in its place, so that this one follows something.
+            if (kept.Base == null || record.Version(id, kept.Spec.Version - 1) is { } before && before.Digest != kept.Base)
+                return No<AppKept>(AppRefused.StaleEditor, $"{id} is not at the version this approval was given against any more. It is not kept over that.");
+            Mark(kept, record);
+        }
         try
         {
-            Directory.CreateDirectory(ScenarioFolder(kept.Spec.Id));
-            Directory.Move(Path.Combine(ProposalFolder(p.Id), ApprovedFolder), VersionFolder(kept.Spec.Id, kept.Spec.Version));
+            Directory.CreateDirectory(ScenarioFolder(id));
+            Directory.Move(Path.Combine(ProposalFolder(p.Id), ApprovedFolder), VersionFolder(id, kept.Spec.Version));
         }
-        catch (IOException) when (Directory.Exists(VersionFolder(kept.Spec.Id, kept.Spec.Version)))
+        catch (IOException) when (Directory.Exists(VersionFolder(id, kept.Spec.Version)))
         {
-            return No<AppKept>(AppRefused.AlreadyThere, $"Version {kept.Spec.Version} of {kept.Spec.Id} is there already, and is not written over.");
+            return No<AppKept>(AppRefused.AlreadyThere, $"Version {kept.Spec.Version} of {id} is there already, and is not written over.");
         }
         Remove(ProposalFolder(p.Id));
         return new AppOutcome<AppKept>(kept);
@@ -1016,15 +1205,28 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// Forgets the approval given for the change <paramref name="proposal"/>, which the run refused or was never
     /// told: the change waits to be approved again. By the owner, a test designer or LlamaTree itself.
     /// </summary>
-    public AppOutcome<AppProposal> Abandon(AppActor by, string proposal)
+    /// <remarks>
+    /// With the run's record as it is now (<paramref name="record"/>): an approval the run holds is not abandoned
+    /// but completed (<see cref="AppRefused.AlreadyThere"/>), and a reading of the run older than one the store has
+    /// acted on abandons nothing. What is abandoned is set aside, not destroyed: should a later reading of the run
+    /// name it after all, <see cref="Reconcile"/> puts it among the versions.
+    /// </remarks>
+    public AppOutcome<AppProposal> Abandon(AppActor by, string proposal, AppRunRecord record)
     {
         if (Closed(by) is { } closed) return AppOutcome<AppProposal>.No(closed);
         if (by.Role == AppActorRole.Writer) return No<AppProposal>(AppRefused.NotAllowed, "An approval is taken back by the owner, a test designer or LlamaTree itself.");
         return Locked(() =>
         {
+            if (Stale(record) is { } stale) return AppOutcome<AppProposal>.No(stale);
             var opened = OpenProposal(proposal);
             if (opened.Value is not { } p) return opened;
-            Remove(Path.Combine(ProposalFolder(p.Id), ApprovedFolder));
+            if (Intent(p).Value is { } given)
+            {
+                if (record.Scenario(given.Spec.Id) is { } recorded && Is(given, recorded, record))
+                    return No<AppProposal>(AppRefused.AlreadyThere, $"The run recorded this approval of version {given.Spec.Version} of {given.Spec.Id}. It is completed, not abandoned.");
+                Aside(Path.Combine(ProposalFolder(p.Id), ApprovedFolder), given.Spec.Id, V(given.Spec.Version));
+            }
+            Remove(Path.Combine(ProposalFolder(p.Id), ApprovedFolder));   // one that can't be read is no approval of anything
             return new AppOutcome<AppProposal>(p with { Approving = null });
         });
     }
@@ -1037,55 +1239,127 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// aside, out of the way and unread, whoever it says approved it; and what the run approved that the store
     /// does not hold as recorded is said. Nothing is ever completed because the files say it was approved.
     /// </summary>
-    public AppOutcome<AppReconciled> Reconcile(AppActor by, IReadOnlyList<ScenarioRef> approved)
+    /// <remarks>
+    /// <para>A reading of the run is acted on only if it is not older than one this store has acted on already
+    /// (<see cref="AppRunRecord.Revision"/>; the newest is kept in the store, under its lock): a window that read
+    /// the run earlier changes nothing (<see cref="AppRefused.StaleRecord"/>). And a reading that may simply not
+    /// have seen an approval yet does not forget it: an approval is forgotten only when the run has gone on past
+    /// the revision it was made on without recording it, which is when the run can no longer take it.</para>
+    /// <para>Nothing done here destroys anything: a version or an approval the run does not name is moved under
+    /// <see cref="SetAsideFolder"/>, and is put back, by this same call, whenever a reading of the run names it by
+    /// digest and approval.</para>
+    /// </remarks>
+    public AppOutcome<AppReconciled> Reconcile(AppActor by, AppRunRecord record)
     {
         if (Closed(by) is { } closed) return AppOutcome<AppReconciled>.No(closed);
         if (by.Role is not (AppActorRole.Host or AppActorRole.Owner)) return No<AppReconciled>(AppRefused.NotAllowed, "A run's scenarios are brought back in step with it by LlamaTree itself, or by the owner.");
         return Locked(() =>
         {
-            var (completed, dropped, aside, missing) = (new List<AppKept>(), new List<string>(), new List<AppSetAside>(), new List<ScenarioRef>());
-            var mine = approved.Where(r => AppCollection.Of(r.Id) == collection).ToList();
+            if (Stale(record) is { } stale) return AppOutcome<AppReconciled>.No(stale);
+            See(record.Revision);
+            var (completed, dropped, aside, missing, restored, waiting) = (new List<AppKept>(), new List<string>(), new List<AppSetAside>(), new List<ScenarioRef>(), new List<AppKept>(), new List<string>());
+            var mine = record.Approved.Where(r => AppCollection.Of(r.Id) == collection).ToList();
             // What was put among the versions and the run never approved goes first, newest first: nothing is completed on top of it.
             foreach (var id in Names().Order(StringComparer.Ordinal).ToList())
             {
-                var recorded = mine.FirstOrDefault(r => r.Id == id)?.Version ?? 0;
-                foreach (var version in Versions(id).Where(v => v > recorded).OrderDescending())
-                    aside.Add(SetAside(id, version, recorded == 0 ? $"This run never approved a scenario called {id}." : $"This run approved version {recorded} of {id}, and no version after it."));
-                // And what stands under the very number the run recorded with other content or another approval: it is not what the run approved either.
-                if (mine.FirstOrDefault(r => r.Id == id) is { } held && Versions(id).Contains(held.Version) && !(Open(VersionFolder(id, held.Version), id, held.Version).Value is { } there && Is(there, held)))
-                    aside.Add(SetAside(id, held.Version, $"What the store holds as version {held.Version} of {id} is not what this run approved under that number."));
-                if (Versions(id).Count == 0 && !Directory.EnumerateFileSystemEntries(ScenarioFolder(id)).Any()) Remove(ScenarioFolder(id));
+                var held = mine.LastOrDefault(r => r.Id == id);
+                foreach (var stray in Strays(id))
+                    aside.Add(SetAside(id, 0, Path.Combine(ScenarioFolder(id), stray), stray, $"\"{AppText.Shown(stray, 80)}\" in the folder of {id} is no version of it by its exact name."));
+                foreach (var version in Versions(id).OrderDescending())
+                {
+                    var folder = VersionFolder(id, version);
+                    if (File.Exists(Path.Combine(folder, GoneFile)))
+                    {
+                        // The mark of a lost version says nothing itself: it stays only under a version the run holds.
+                        if (held == null || version >= held.Version) Remove(folder);
+                        continue;
+                    }
+                    if (held == null || version > held.Version)
+                    {
+                        aside.Add(SetAside(id, version, folder, V(version), held == null ? $"This run never approved a scenario called {id}." : $"This run approved version {held.Version} of {id}, and no version after it."));
+                        continue;
+                    }
+                    // And what stands under a number the run recorded with other content, another approval or another identity: it is not what the run approved either.
+                    var there = Open(folder, id, version);
+                    if (there.Code == AppRefused.Unreadable) continue;
+                    if (there.Value is not { } kept || record.Version(id, version) is { } was && !Is(kept, was, record))
+                        aside.Add(SetAside(id, version, folder, V(version), $"What the store holds as version {version} of {id} is not what this run approved under that number."));
+                }
+                if (!Directory.EnumerateFileSystemEntries(ScenarioFolder(id)).Any()) Remove(ScenarioFolder(id));
             }
+            // What was set aside, by an older reading of the run or by anyone, and that this reading names: put back, lowest version first.
+            foreach (var held in mine.OrderBy(r => r.Id, StringComparer.Ordinal))
+                for (var version = 1; version <= held.Version; version++)
+                {
+                    if (Directory.Exists(VersionFolder(held.Id, version)) || record.Version(held.Id, version) is not { } was) continue;
+                    foreach (var folder in Folders(Path.Combine(Top, SetAsideFolder)).Where(f => f.StartsWith($"{held.Id}.{V(version)}.", StringComparison.Ordinal)).Select(f => Path.Combine(Top, SetAsideFolder, f)))
+                    {
+                        if (Open(folder, held.Id, version).Value is not { } kept || !Is(kept, was, record)) continue;
+                        try
+                        {
+                            Directory.CreateDirectory(ScenarioFolder(held.Id));
+                            Mark(kept, record);
+                            Directory.Move(folder, VersionFolder(held.Id, version));
+                            restored.Add(kept);
+                            break;
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                    }
+                }
+            // A version the run holds whose earlier versions the store lost has their places marked, so that it follows something and can be read.
+            foreach (var held in mine)
+                if (Versions(held.Id).LastOrDefault(v => !File.Exists(Path.Combine(VersionFolder(held.Id, v), GoneFile))) is var top and > 0 && Open(VersionFolder(held.Id, top), held.Id, top).Value is { } newest)
+                    Mark(newest, record);
             foreach (var p in Waiting().Where(w => w.Approving != null).OrderBy(w => w.At).ToList())
             {
-                var kept = Completed(p, mine);
+                var kept = Completed(p, record);
                 if (kept.Value != null) completed.Add(kept.Value);
+                else if (Intent(p).Value is { } given && record.Revision <= given.Revision) waiting.Add(p.Id);   // this reading may not have seen it yet
                 else
                 {
+                    if (Intent(p).Value is { } gone) Aside(Path.Combine(ProposalFolder(p.Id), ApprovedFolder), gone.Spec.Id, V(gone.Spec.Version));
                     Remove(Path.Combine(ProposalFolder(p.Id), ApprovedFolder));
                     dropped.Add(p.Id);
                 }
             }
+            // A change whose version is among the versions already (LlamaTree stopped between keeping it and clearing it away) waits for nothing.
+            foreach (var p in Waiting().ToList())
+                if (Chain(p.Spec.Id).Value is { } versions && versions.Any(v => v.Proposal == p.Id)) Remove(ProposalFolder(p.Id));
             foreach (var recorded in mine.OrderBy(r => r.Id, StringComparer.Ordinal))
-                if (Recorded(recorded).Value == null) missing.Add(recorded);
-            return new AppOutcome<AppReconciled>(new AppReconciled(completed, dropped, aside, missing));
+                if (Recorded(recorded, record).Value == null) missing.Add(recorded);
+            return new AppOutcome<AppReconciled>(new AppReconciled(completed, dropped, aside, missing) { Restored = restored, Waiting = waiting });
         });
     }
 
-    private AppSetAside SetAside(string id, int version, string why)
+    /// <summary>Marks the place of every version below <paramref name="kept"/> that the store does not hold, by the digest the run or <paramref name="kept"/> knows it by.</summary>
+    private void Mark(AppKept kept, AppRunRecord record)
     {
-        var to = Path.Combine(Top, SetAsideFolder, $"{id}.{V(version)}.{Guid.NewGuid():N}");
+        for (var gone = 1; gone < kept.Spec.Version; gone++)
+            if (!Directory.Exists(VersionFolder(kept.Spec.Id, gone)))
+                Keep(VersionFolder(kept.Spec.Id, gone), (GoneFile, new JsonObject
+                {
+                    ["schema"] = Schema, ["collection"] = collection, ["scenario"] = kept.Spec.Id, ["version"] = gone, ["digest"] = gone == kept.Spec.Version - 1 ? kept.Base : record.Version(kept.Spec.Id, gone)?.Digest,
+                }));
+    }
+
+    /// <summary>Moves <paramref name="folder"/> out of the way, under a name that says what it was; where it went, or null when it could not be moved.</summary>
+    private string? Aside(string folder, string id, string was)
+    {
+        var to = Path.Combine(Top, SetAsideFolder, $"{id}.{was}.{Guid.NewGuid():N}");
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(to)!);
-            Directory.Move(VersionFolder(id, version), to);
-            return new AppSetAside(id, version, to, why + " It was set aside, and is no part of what is approved.");
+            if (Directory.Exists(folder)) Directory.Move(folder, to);
+            else File.Move(folder, to);
+            return to;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return new AppSetAside(id, version, null, why + $" It could not be set aside ({ex.Message}); it is refused wherever it is read.");
-        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
     }
+
+    private AppSetAside SetAside(string id, int version, string folder, string was, string why) =>
+        Aside(folder, id, was.Trim().TrimEnd('.') is { Length: > 0 } name && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 ? name : "stray") is { } to
+            ? new AppSetAside(id, version, to, why + " It was set aside, and is no part of what is approved.")
+            : new AppSetAside(id, version, null, why + " It could not be set aside; it is refused wherever it is read.");
 
     /// <summary>Turns the change <paramref name="proposal"/> down, or takes it back: the owner, a test designer, or whoever proposed it. Nothing approved is touched.</summary>
     public AppOutcome<AppProposal> Reject(AppActor by, string proposal)

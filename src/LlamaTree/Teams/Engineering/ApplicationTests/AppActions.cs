@@ -102,8 +102,10 @@ internal static class AppRefused
     public const string UnapprovedForRun = "unapproved_for_run";
     /// <summary>The run approved a scenario in a version the store doesn't hold, or holds with other content or another approval. The run's record is what counts: nothing else is used in its place.</summary>
     public const string NotAsRecorded = "not_as_recorded";
-    /// <summary>Codes of what the second review asks for, named here so that the tests of it compile; nothing answers with them yet.</summary>
-    public const string StaleRecord = "stale_record", IdentityNotRecorded = "identity_not_recorded";
+    /// <summary>The reading of the run that was given is older than one the store has already acted on: nothing is done on it.</summary>
+    public const string StaleRecord = "stale_record";
+    /// <summary>The run's side of the record does not say what the scenario was approved to run with, so nothing but the store's own files would say it: it is not run.</summary>
+    public const string IdentityNotRecorded = "identity_not_recorded";
 }
 
 /// <summary>A refusal: the code (an <see cref="AppRefused"/> or a <see cref="FactProblem"/>) and why, in words.</summary>
@@ -856,8 +858,10 @@ internal static class AppPaths
                 using var kept = JsonDocument.Parse(captured![name]);
                 value = kept.RootElement.ValueKind switch { JsonValueKind.String => kept.RootElement.GetString(), JsonValueKind.Number => Canonical.Number(kept.RootElement.GetRawText()), _ => null };
             }
-            catch (JsonException) { }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException or ArgumentException) { }   // a text that is no text: half of a pair of surrogates, say
             if (value == null) return No(AppRefused.CapturedValue, $"What was captured as \"{name}\" is not a text or a number, so it is no part of a path.");
+            if (value.Where((c, at) => char.IsSurrogate(c) && !(char.IsHighSurrogate(c) && at + 1 < value.Length && char.IsLowSurrogate(value[at + 1])) && !(char.IsLowSurrogate(c) && at > 0 && char.IsHighSurrogate(value[at - 1]))).Any())
+                return No(AppRefused.CapturedValue, $"What was captured as \"{name}\" is not text that can be written in an address.");
             if (value.Length is 0 or > MaxCaptured) return No(AppRefused.CapturedValue, $"What was captured as \"{name}\" is empty or longer than {MaxCaptured} characters, so it is no part of a path.");
             if (value.IndexOfAny(['/', '\\', '?', '#', '%', '{', '}']) >= 0 || value.Contains("..", StringComparison.Ordinal) || value == "." || value.Any(c => c < ' ' || c == 0x7f || char.IsControl(c)))
                 return No(AppRefused.CapturedValue, $"What was captured as \"{name}\" holds something that would be read as more than one part of a path, or as leading out of it. It came from the application under test, and is not made to fit.");

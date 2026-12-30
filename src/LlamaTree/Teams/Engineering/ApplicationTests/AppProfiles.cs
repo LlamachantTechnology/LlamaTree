@@ -136,13 +136,15 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
         if (InCopy)
         {
             var inside = Executable[CopyPrefix.Length..];
-            if (!FactRules.Path(inside) || inside[^1] == '/' || inside.Contains('{') || inside.Split('/').Any(p => p.Length == 0 || p[^1] is '.' or ' ' || p[0] == ' ')) return Target("which doesn't stay inside the copy as one plain path.");
+            if (!FactRules.Path(inside) || inside[^1] == '/' || inside.Contains('{') || inside.Contains(':') || inside.Split('/').Any(p => p.Length == 0 || p[^1] is '.' or ' ' || p[0] == ' ')) return Target("which doesn't stay inside the copy as one plain path.");
             if (Digest != null) return Target("with a digest: what the copy holds is built each time, and is hashed when it is resolved.");
         }
         else if (full)
         {
             var parts = (drive ? Executable[3..] : Executable[1..]).Split('/', '\\');
             if (Executable.Contains('{') || parts.Any(p => p.Length == 0 || p is "." or ".." || p[^1] is '.' or ' ' || p[0] == ' ')) return Target("which is not one plain full path (a \".\" or \"..\" part, an empty one, or one that begins with a space or ends in a point or a space).");
+            // A colon after the drive names a second stream of a file on Windows ("app.exe:other"): another content under the same file, which a digest of the file says nothing of.
+            if (parts.Any(p => p.Contains(':'))) return Target("with a colon in a part of it, which on Windows names a second stream of a file and not the file.");
             if (!Canonical.IsDigest(Digest)) return Target("without the digest of that file (\"digest\": \"sha256:…\"). What is started is that file with those contents, and nothing that takes its place later.");
         }
         else
@@ -185,6 +187,7 @@ internal static class AppExecutables
     /// </summary>
     public static bool Native(string path)
     {
+        if (!Plain(path)) return false;
         try
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -197,7 +200,28 @@ internal static class AppExecutables
     }
 
     /// <summary>"sha256:" and the digest of the file at <paramref name="path"/>; null when it can't be read.</summary>
-    public static string? DigestOf(string path) => OriginPaths.HashOf(path) is { } hash ? "sha256:" + hash : null;
+    public static string? DigestOf(string path) => Plain(path) && OriginPaths.HashOf(path) is { } hash ? "sha256:" + hash : null;
+
+    private static readonly string[] Devices = ["con", "prn", "aux", "nul", "conin$", "conout$", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"];
+
+    /// <summary>
+    /// Whether <paramref name="path"/> is one file said in full that holds something: not a device ("con", "nul",
+    /// a pipe, a terminal), which has no contents to hash and which reading waits on for ever, and not a name the
+    /// system would look for somewhere. Nothing is opened to find that out.
+    /// </summary>
+    public static bool Plain(string path)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(path) || path.Length > 4096 || path.Any(c => c < ' ') || !Path.IsPathFullyQualified(path)) return false;
+            var full = Path.GetFullPath(path);
+            if (full.StartsWith(@"\\.\", StringComparison.Ordinal) || full.StartsWith(@"\\?\", StringComparison.Ordinal)) return false;
+            if (Devices.Contains(Path.GetFileName(full).Split('.')[0].TrimEnd(' ', ':').ToLowerInvariant())) return false;
+            var file = new FileInfo(full);
+            return file.Exists && file.Length > 0 && (file.Attributes & (FileAttributes.Device | FileAttributes.Directory)) == 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException or System.Security.SecurityException) { return false; }
+    }
 
     /// <summary>
     /// The one time a bare name is looked for: when a profile is written. <paramref name="name"/> ("dotnet") is
@@ -208,7 +232,8 @@ internal static class AppExecutables
     /// </summary>
     public static AppOutcome<AppFileRef> Resolve(string name, IEnumerable<string> checkouts, string? path = null)
     {
-        if (name.Length is 0 or > 200 || name != Path.GetFileName(name) || name is "." or ".." || name.Any(c => c <= ' ' || c == 0x7f) || name[^1] == '.')
+        if (name.Length is 0 or > 200 || name.IndexOfAny(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) >= 0 || name is "." or ".." || name.Any(c => c <= ' ' || c == 0x7f || char.IsSurrogate(c)) || name[^1] == '.'
+            || Devices.Contains(name.Split('.')[0].ToLowerInvariant()))
             return AppOutcome<AppFileRef>.No(AppRefused.LaunchTarget, "A program is looked for by one plain name.");
         var known = AppPlaces.Known(checkouts);
         var names = OperatingSystem.IsWindows() && !name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? new[] { name + ".exe" } : [name];
@@ -231,6 +256,8 @@ internal static class AppExecutables
     /// is not started; or the command to start, the executable by its full path and with the digest of the
     /// contents it has now.
     /// </summary>
+    private static string[] Names(string path) => [JournalPaths.Final(path), Path.TrimEndingDirectorySeparator(OriginPaths.Real(Path.GetFullPath(path), links: true))];
+
     internal static AppOutcome<AppCommand> Checked(AppCommand written, AppCommand filled, IEnumerable<string> outside, string? copy, string what)
     {
         static AppOutcome<AppCommand> No(string code, string why) => AppOutcome<AppCommand>.No(code, why);
@@ -242,9 +269,10 @@ internal static class AppExecutables
         if (written.InCopy)
         {
             // By its final name: a link in the copy that leads out of it is not a file the build produced there.
-            if (copy == null || !AppPlaces.Within(JournalPaths.Final(file), JournalPaths.Final(copy))) return No(AppRefused.LaunchTarget, $"{what} leads out of the copy ({file}).");
+            // Both by the name the system gives the opened file and by its links read part by part: a link this account may not go through is not opened, and still leads where it leads.
+            if (copy == null || !Names(file).All(name => Names(copy).Any(c => AppPlaces.Within(name, c)))) return No(AppRefused.LaunchTarget, $"{what} leads out of the copy ({file}).");
         }
-        else if (outside.Where(o => !string.IsNullOrWhiteSpace(o)).FirstOrDefault(o => AppPlaces.Within(JournalPaths.Final(file), JournalPaths.Final(o))) is { } within)
+        else if (outside.Where(o => !string.IsNullOrWhiteSpace(o)).FirstOrDefault(o => Names(file).Any(name => Names(o).Any(folder => AppPlaces.Within(name, folder)))) is { } within)
             return No(AppRefused.LaunchTarget, $"{what} is inside {within}, where the work under test could put another file in its place. A program a profile names by its full path is outside every checkout, the copy and the store.");
         if (DigestOf(file) is not { } digest) return No(AppRefused.Unreadable, $"{what} can't be read ({file}).");
         if (!written.InCopy && digest != written.Digest)
@@ -611,8 +639,12 @@ internal static class AppPlaces
         void Add(string? folder)
         {
             if (string.IsNullOrWhiteSpace(folder)) return;
-            foreach (var name in new[] { JournalPaths.Final(folder), Path.TrimEndingDirectorySeparator(OriginPaths.Real(Path.GetFullPath(folder), links: true)) })
-                if (name.Length > 0 && !known.Contains(name)) known.Add(name);
+            try
+            {
+                foreach (var name in new[] { JournalPaths.Final(folder), Path.TrimEndingDirectorySeparator(OriginPaths.Real(Path.GetFullPath(folder), links: true)) })
+                    if (name.Length > 0 && !known.Contains(name)) known.Add(name);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException) { }   // no folder is named so (Misplaced refuses it)
         }
         foreach (var checkout in checkouts.Where(c => !string.IsNullOrWhiteSpace(c)))
         {
@@ -646,7 +678,18 @@ internal static class AppPlaces
     /// </summary>
     public static string? Misplaced(string folder, IEnumerable<string> checkouts, string what)
     {
+        try { return Placed(folder, checkouts, what); }
+        // A name no folder has (a character no path holds, one too long to be one): nothing is kept there, and nothing is thrown at whoever asked.
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return $"{what} can't be placed: one of the folders is named as no folder is ({ex.GetType().Name}).";
+        }
+    }
+
+    private static string? Placed(string folder, IEnumerable<string> checkouts, string what)
+    {
         var given = checkouts.Where(c => !string.IsNullOrWhiteSpace(c)).ToList();
+        foreach (var checkout in given.Prepend(folder)) Path.GetFullPath(checkout);   // each is the name of a folder, or this is refused as a whole
         // By the name the system gives the opened folder, and also by its links read part by part: a link this account may not go through is
         // not opened, and still leads where it leads.
         string[] kept = [JournalPaths.Final(folder), Path.TrimEndingDirectorySeparator(OriginPaths.Real(Path.GetFullPath(folder), links: true))];
