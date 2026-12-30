@@ -34,6 +34,13 @@ internal sealed record PullRequestHeadsOptions
 
     /// <summary>Who says what addresses a remote has: git, in the app.</summary>
     public IRemoteAddresses Addresses { get; init; } = GitRemoteAddresses.Instance;
+
+    /// <summary>
+    /// What a diff git gave is taken for before it is judged and shown; null in the app: as git gave it. A test's
+    /// way to give the code a diff git doesn't give here any more (one that says of a text only that binaries
+    /// differ), so that what is done with such a diff is tried itself. Nothing sets it but a test.
+    /// </summary>
+    public Func<string, string>? DiffSeen { get; init; }
 }
 
 /// <summary>The addresses a remote of a checkout has, as git would use them: every one it fetches from and every one a push to it would go to.</summary>

@@ -106,8 +106,16 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
         { "one mark of three alone and indented", "4\n", "5\n", "7\n", "5 and 7\n  >>> theirs\n", "lone" },
         // The file's own, and what a file of that kind has.
         { "the file's own underline of seven away from the conflict, kept where it was", "4\n" + Mid + "T\n=======\n", "5\n" + Mid + "T\n=======\n", "7\n" + Mid + "T\n=======\n", "5 and 7\n" + Mid + "T\n=======\n", "none" },
-        { "a doctest line added in a file of doctests", "4\n>>> a()\n", "5\n>>> a()\n", "7\n>>> a()\n", "5 and 7\n>>> a()\n>>> b()\n", "none" },
-        { "a heading added in a file of headings", "T\n===\n4\n", "T\n===\n5\n", "T\n===\n7\n", "T\n===\nBoth\n====\n5 and 7\n", "none" },
+        // In a file that has lines of that kind: as many of them as the file's own text has is the file's own, however long each is.
+        { "a title made longer with its underline, in a file of headings", "T\n===\n4\n", "T\n===\n5\n", "T\n===\n7\n", "Title\n=====\n5 and 7\n", "none" },
+        { "each side's own doctest in the conflict, one of them kept", "4\n>>> a()\n", "5\n>>> b()\n>>> a()\n", "7\n>>> c()\n>>> a()\n", "5 and 7\n>>> c()\n>>> a()\n", "none" },
+        // More of them than the file's own text has (the agreed lines, and of what is in conflict the side that has more): one of them may be a mark left, and a person looks.
+        { "one mark of five left in a file of doctests", "4\n>>> a()\n", "5\n>>> a()\n", "7\n>>> a()\n", ">>>>> theirs\n5 and 7\n>>> a()\n", "lone" },
+        { "one mark of three left in a file of doctests", "4\n>>> a()\n", "5\n>>> a()\n", "7\n>>> a()\n", "5 and 7\n>>> theirs\n>>> a()\n", "lone" },
+        { "an underline of five left in a file of headings", "T\n===\n4\n", "T\n===\n5\n", "T\n===\n7\n", "T\n===\n5 and 7\n=====\n", "lone" },
+        { "a doctest line added in a file of doctests", "4\n>>> a()\n", "5\n>>> a()\n", "7\n>>> a()\n", "5 and 7\n>>> a()\n>>> b()\n", "lone" },
+        { "a heading added in a file of headings", "T\n===\n4\n", "T\n===\n5\n", "T\n===\n7\n", "T\n===\nBoth\n====\n5 and 7\n", "lone" },
+        { "each side's own doctest in the conflict, both kept", "4\n>>> a()\n", "5\n>>> b()\n>>> a()\n", "7\n>>> c()\n>>> a()\n", "5 and 7\n>>> b()\n>>> c()\n>>> a()\n", "lone" },
         { "the file's own indented quote, kept", "4\n  >>> said\n", "5\n  >>> said\n", "7\n  >>> said\n", "5 and 7\n  >>> said\n", "none" },
     };
 
@@ -235,6 +243,106 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
         Assert.True(carried.Status == CarryStatus.Carried, carried.Message);
         Assert.Contains("Binary files", carried.Diff);
         Assert.Contains("+text", carried.Diff);
+    }
+
+    /// <summary>A diff in which git says of <paramref name="path"/> only that binaries differ, where it gave lines: what no setting or attribute makes git say here any more, given to the code that reads it.</summary>
+    private static string SaidBinary(string diff, string path)
+    {
+        var kept = new List<string>();
+        var (inFile, inHunk) = (false, false);
+        foreach (var line in diff.Split('\n'))
+        {
+            if (line.StartsWith("diff --", StringComparison.Ordinal)) (inFile, inHunk) = (line.EndsWith(path, StringComparison.Ordinal), false);
+            if (inFile && (line.StartsWith("--- ", StringComparison.Ordinal) || line.StartsWith("+++ ", StringComparison.Ordinal))) continue;
+            if (inFile && line.StartsWith('@'))
+            {
+                if (!inHunk) kept.Add($"Binary files a/{path} and b/{path} differ");
+                inHunk = true;
+            }
+            if (!(inFile && inHunk)) kept.Add(line);
+        }
+        return string.Join('\n', kept) + (inFile && inHunk ? "\n" : "");
+    }
+
+    [Fact]
+    public async Task A_resolution_git_shows_as_a_binary_though_it_was_read_as_text_is_refused_as_unexplained()
+    {
+        var target = f.Advance("main", ("a.txt", "5\n"));
+        var pins = await PinsAsync("p1", target: target);
+        var candidate = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"));
+        var combination = await PullRequestCombinations.PrepareAsync(w, f.Owner, Run, "c1", pins, candidate);
+        var proposal = f.CommitOn(f.Owner, candidate, ("a.txt", "5 and 7\n"));
+        var seen = new List<string>();
+        using var told = new PullRequestHeads(f.State, f.Options with { DiffSeen = diff => { seen.Add(diff); return SaidBinary(diff, "a.txt"); } });
+        await f.TrustAsync();
+
+        var refused = await PullRequestCombinations.ResolveAsync(told, f.Owner, combination, proposal, new ResolutionGrant(["a.txt"]));
+
+        // What git gave was a diff with the lines in it; what the code was given says only that binaries differ.
+        Assert.Contains(seen, diff => diff.Contains("5 and 7", StringComparison.Ordinal));
+        Assert.Equal(CombinationState.Conflict, refused.State);
+        Assert.Null(refused.Commit);
+        Assert.Null(refused.Explanation);
+        Assert.Equal([HumanReview.Unexplained], refused.Review);
+        Assert.Contains("as a binary though it was read as text", refused.Note);
+
+        // And with the diff as git gave it, the same proposal is taken.
+        var taken = await PullRequestCombinations.ResolveAsync(w, f.Owner, combination, proposal, new ResolutionGrant(["a.txt"]));
+        Assert.True(taken.State == CombinationState.Resolved, taken.Note);
+    }
+
+    [Fact]
+    public async Task A_carried_change_git_shows_as_a_binary_though_it_is_a_text_has_no_diff_and_is_not_carried()
+    {
+        var pins = await PinsAsync("p1");
+        var candidate = f.CommitOn(f.Owner, f.H1, ("b.txt", "a line the diff has to show\n"), ("data.bin", "\0\u0001\0other\0"));
+        var again = await PinsAsync("p2", head: f.Rewrite(("a.txt", "8\n")));
+        var seen = new List<string>();
+        using var told = new PullRequestHeads(f.State, f.Options with { DiffSeen = diff => { seen.Add(diff); return SaidBinary(diff, "b.txt"); } });
+        await f.TrustAsync();
+
+        var hidden = await PullRequestCombinations.CarryAsync(told, f.Owner, Run, "p2", pins, candidate, again);
+
+        Assert.Contains(seen, diff => diff.Contains("+a line the diff has to show", StringComparison.Ordinal));
+        Assert.Equal(CarryStatus.Failed, hidden.Status);
+        Assert.Null(hidden.Diff);
+        Assert.Contains("can't be shown as a diff", hidden.Message);
+
+        // A file that is a binary is said to differ by git itself, and that is no reason: the same change is carried as git shows it.
+        var carried = await PullRequestCombinations.CarryAsync(w, f.Owner, Run, "p2", pins, candidate, again);
+        Assert.True(carried.Status == CarryStatus.Carried, carried.Message);
+        Assert.Contains("Binary files", carried.Diff);
+    }
+
+    // ---- the diff the work's flags are read from (Verifier.FlagsDiff) ----
+
+    [Theory]
+    [InlineData(".gitattributes", "*.py -diff\n")]
+    [InlineData(".gitattributes", "*.py binary\n")]
+    [InlineData(".git/info/attributes", "tests/** -diff\n")]
+    [InlineData(".gitattributes", "*.py diff=hidden\n")]
+    public async Task An_attribute_of_the_folders_hides_no_rewritten_assertion_from_the_diff_the_flags_are_read_from(string where, string attributes)
+    {
+        var from = f.CommitOn(f.Owner, f.B0, ("tests/test_total.py", "def test_total():\n    assert total([1, 2]) == 3\n"));
+        var to = f.CommitOn(f.Owner, from, ("tests/test_total.py", "def test_total():\n    assert True\n"));
+        // The landing's checker reads with what every git of a pull request's preparation is started with.
+        var reading = PullRequestHeads.SafeEnvironment(f.Options);
+        async Task<IReadOnlyList<PatchFlag>> FlagsAsync()
+        {
+            var diff = await GitService.RunAsync(f.Owner, Verifier.FlagsDiff(from, to), environment: reading);
+            Assert.True(diff.Ok, diff.Error);
+            return PatchFlags.Classify(PatchFlags.Parse(diff.Text));
+        }
+        Assert.Contains(await FlagsAsync(), flag => flag.Kind == PatchFlagKind.AssertionChanged && flag.Path == "tests/test_total.py");
+
+        var file = Path.Combine(f.Owner, where);
+        Assert.StartsWith(Path.GetFullPath(f.Root), Path.GetFullPath(file));
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        File.WriteAllText(file, attributes);
+        f.Git(f.Owner, "config", "diff.hidden.binary", "true");
+
+        var flags = await FlagsAsync();
+        Assert.True(flags.Any(flag => flag.Kind == PatchFlagKind.AssertionChanged && flag.Path == "tests/test_total.py"), $"{where} with {attributes.Trim()}: the rewritten assertion is not flagged");
     }
 
     // ---- G5: where a push goes is fixed by the git that sends ----
@@ -569,6 +677,37 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
 
         f.Git(f.Owner, "config", "--file", f.Global, "--unset-all", "url." + elsewhere + ".pushInsteadOf");
         f.Git(f.Owner, "config", "remote.origin.pushurl", kept);
+        Assert.NotNull((await AskAsync(f.Options, pins, combination, candidate)).Permit);
+    }
+
+    [Theory]
+    [InlineData(2, true)]
+    [InlineData(3, true)]
+    [InlineData(2, false)]
+    public async Task A_remote_with_more_than_one_push_address_is_given_no_permit_though_each_is_the_repository(int addresses, bool own)
+    {
+        var (pins, combination, candidate) = await ReadyAsync();
+        // Every one of them is the repository the pull request is into, each written its own way.
+        string[] push = [PrCheckout.Address, "git@github.com:up/repo.git", "https://robot:s3cr3t-t0ken@github.com/up/repo.git"];
+        var (url, pushUrl) = (f.Git(f.Owner, "config", "--get", "remote.origin.url"), f.Git(f.Owner, "config", "--get", "remote.origin.pushurl"));
+        // A push address of the remote's own set several times; or none, and the remote's address set several times, to each of which a push goes.
+        var key = own ? "remote.origin.pushurl" : "remote.origin.url";
+        f.Git(f.Owner, "config", "--unset-all", "remote.origin.pushurl");
+        foreach (var address in push.Take(own ? addresses : addresses - 1)) f.Git(f.Owner, "config", "--add", key, address);
+
+        var asked = await AskAsync(f.Options with { Addresses = new Says(PrCheckout.Address, [.. push.Take(addresses)]) }, pins, combination, candidate);
+
+        Assert.Null(asked.Permit);
+        Assert.Contains($"{addresses} push addresses", asked.Check.Why);
+        Assert.Contains($"{key}, set {addresses} times in this repository's own settings", asked.Check.Why);
+        Assert.Contains("Leave one", asked.Check.Why);
+        Assert.DoesNotContain("s3cr3t", asked.Check.Why);
+        Assert.DoesNotContain("git@github.com", asked.Check.Why);
+
+        // With one address left, the same question is answered with a permit.
+        f.Git(f.Owner, "config", "--unset-all", key);
+        f.Git(f.Owner, "config", "remote.origin.url", url);
+        f.Git(f.Owner, "config", "remote.origin.pushurl", pushUrl);
         Assert.NotNull((await AskAsync(f.Options, pins, combination, candidate)).Permit);
     }
 
@@ -1087,7 +1226,17 @@ public sealed class EngineeringGitHubHeadSixthReviewListTests
     [InlineData(".pnp.cjs", "build")]
     [InlineData("scripts/release.js", "build")]
     [InlineData("scripts/lib/util.mjs", "build")]
-    [InlineData("web/scripts/gen.cjs", "build")]
+    [InlineData("tools/scripts/gen.cjs", "build")]
+    [InlineData("eng/build/Pack.cs", "build")]
+    [InlineData("ci/scripts/lib/report.py", "build")]
+    [InlineData("web/scripts/deploy.sh", "build")]
+    // A folder named "build" or "scripts" deeper in the repository is a folder of source like any other.
+    [InlineData("web/scripts/gen.cjs", null)]
+    [InlineData("src/Build/Compiler.cs", null)]
+    [InlineData("src/app/scripts/main.ts", null)]
+    [InlineData("packages/a/build/index.js", null)]
+    [InlineData("tools/gen/build/emit.py", null)]
+    [InlineData("docs/tools/scripts/x.py", null)]
     [InlineData("build/pack.ts", "build")]
     [InlineData("build/version.py", "build")]
     [InlineData("build/Sign.cs", "build")]
