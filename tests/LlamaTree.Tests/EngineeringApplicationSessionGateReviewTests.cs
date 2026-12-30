@@ -455,4 +455,33 @@ public partial class EngineeringApplicationSessionTests
         Assert.Equal(AppCleanup.Complete, clean.Cleanup);
         Assert.Contains(clean.Unverified, u => u.Contains("outside that group", StringComparison.Ordinal));
     }
+
+    // ---------------------------------------------------------------- a tree thousands of folders deep
+
+    // Added with the change, and not before it: against the code as it stood this ends the whole test process when the stack runs out, which nothing can catch,
+    // so it could not be committed failing. The stack it is given here holds a few hundred calls and no more: a removal that called itself once a level would
+    // not get a tenth of the way down.
+    [WindowsFact]
+    public void A_tree_thousands_of_folders_deep_is_removed_without_a_call_for_each_level()
+    {
+        var host = Host();
+        var top = Path.Combine(temp.Path, "deep");
+        var whole = AppSessionNative.Whole(top);
+        var path = new System.Text.StringBuilder(whole);
+        for (var level = 1; level <= 3000; level++)
+        {
+            path.Append('\\').Append('d');
+            if (level % 50 == 0) Directory.CreateDirectory(path.ToString());
+        }
+        File.WriteAllText(path + @"\f.txt", "x");
+        bool? removed = null;
+        Exception? thrown = null;
+        var watch = Stopwatch.StartNew();
+        var small = new Thread(() => { try { removed = host.Remove(top, TimeSpan.FromSeconds(300)); } catch (Exception ex) { thrown = ex; } }, 128 * 1024);
+        small.Start();
+        small.Join();
+        Say($"3,000 deep: removed {removed} in {watch.ElapsedMilliseconds} ms{(thrown == null ? "" : ", " + thrown)}");
+        Assert.True(removed == true && thrown == null);
+        Assert.False(Directory.Exists(whole));
+    }
 }

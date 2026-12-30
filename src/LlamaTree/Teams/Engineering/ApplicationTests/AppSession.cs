@@ -541,6 +541,13 @@ internal sealed record AppBuildManifest(string Entry, IReadOnlyList<AppBuiltFile
         try
         {
             if (!File.Exists(Path.Combine([copy, .. entry.Split('/')]))) { why = $"{entry} isn't in the copy."; return null; }
+            // The file that is started has nothing kept beside its contents under its own name (an alternate data stream, on Windows): what is listed and held is the
+            // contents, and a stream beside them is read by whoever names it and is in no digest. Other files' streams are not looked for, and that is said in the report.
+            if (AppSessionNative.Streams(Path.Combine([copy, .. entry.Split('/')])) is { Count: > 0 } streams)
+            {
+                (why, reason) = ($"{entry}, the file that is started, has more kept under its name than its contents (alternate data streams: {string.Join(", ", streams.Take(5))}). They are in no digest, so the copy isn't listed, and nothing is started from a copy that isn't.", AppSessionReason.SpecialFile);
+                return null;
+            }
             var files = new List<AppBuiltFile>();
             var folders = new Stack<string>();
             var buffer = new byte[1 << 20];
@@ -551,6 +558,14 @@ internal sealed record AppBuildManifest(string Entry, IReadOnlyList<AppBuiltFile
                     ct.ThrowIfCancellationRequested();
                     if (Late()) { (why, reason) = ($"the copy was not listed in time: {files.Count} files in {within!.Value.TotalSeconds:N0} s, and there are more", AppSessionReason.ListTimeout); return null; }
                     var name = Path.GetRelativePath(copy, e.FullName).Replace('\\', '/');
+                    // A name that ends in a dot or a blank is, to Windows, the name without it wherever it is not asked for in a special way: "bin." would be listed
+                    // as what is in "bin", and read as it. Nothing a build makes is called so; one that is there is refused, by name.
+                    if (OperatingSystem.IsWindows() && e.Name.Length > 0 && e.Name[^1] is '.' or ' ')
+                    {
+                        var written = Path.GetRelativePath(copy, Path.GetDirectoryName(e.FullName)!).Replace('\\', '/') is var inFolder && inFolder == "." ? e.Name : inFolder + "/" + e.Name;
+                        (why, reason) = ($"\"{written}\" has a name that ends in a dot or a blank, which Windows reads as the name without it: what would be listed under it is what another name holds. The copy isn't listed, and nothing is started from a copy that isn't.", AppSessionReason.SpecialFile);
+                        return null;
+                    }
                     if (files.Count >= MaxFiles) { (why, reason) = ($"More than {MaxFiles} files are in the copy: too many to list, so what was started can't be said to be what was built.", AppSessionReason.TooManyFiles); return null; }
                     // On Windows every link says so in what the folder keeps of it; asking further would be asking by a name that, for "NUL.txt" or "COM1", is a device.
                     if (e.Attributes.HasFlag(FileAttributes.ReparsePoint) || !OperatingSystem.IsWindows() && e.LinkTarget != null)
@@ -885,6 +900,7 @@ internal sealed partial class AppSession : IAsyncDisposable
     {
         bool Within(string full) => OriginPaths.Inside(full, root) || also != null && OriginPaths.Inside(full, also);
         static bool Separates(char c) => c is '=' or ':' or ';' or ',';
+        var first = true;
         foreach (var written in filled.Arguments)
         {
             // Looked at as the builder will see it: a double quote, around the whole, around a part or in the middle of a name, is taken away by whatever reads the
@@ -892,7 +908,12 @@ internal sealed partial class AppSession : IAsyncDisposable
             // character like any other in a name (a folder called "a person's own" is one folder), and is taken away only where it stands around a whole text.
             var unquoted = written.Replace("\"", "");
             var argument = unquoted.Length >= 2 && unquoted[0] == '\'' && unquoted[^1] == '\'' ? unquoted[1..^1] : unquoted;
-            if (argument.StartsWith('@') || argument.TrimStart('-', '/').StartsWith("rsp:", StringComparison.OrdinalIgnoreCase) && argument.Length > 0 && argument[0] is '-' or '/')
+            // A package manager started as the profile reader asks for it: node by its whole path, and as its first argument the manager's own script in that
+            // installation of node. That script is the program that was named, as much as node is; it is outside the session's folder as node is, and is no output.
+            var own = first && OwnScript(filled.Executable, argument);
+            first = false;
+            if (own) continue;
+            if (argument.TrimStart().StartsWith('@') || argument.TrimStart('-', '/').StartsWith("rsp:", StringComparison.OrdinalIgnoreCase) && argument.Length > 0 && argument[0] is '-' or '/')
                 return (AppSessionReason.ResponseFile, $"{what} names {argument}, a file of more arguments. Nobody approved what is in it, so nothing is started with it: the profile says every argument itself.");
             // A percent sign and two hexadecimal digits is a character written another way, which MSBuild turns back into the character after anything here has looked:
             // "%2e%2e" is "..", "%5C" a separator, "%3A" a drive's colon. No argument of a build or a start needs one, so one is refused outright.
@@ -907,13 +928,27 @@ internal sealed partial class AppSession : IAsyncDisposable
                 // An address (http://…) is not a path, though after its colon it looks like one where paths begin with "/".
                 if (argument[i] == ':' && argument.AsSpan(i + 1).StartsWith("//") && new[] { "http", "https", "ws", "wss" }.Any(s => argument.AsSpan(0, i).EndsWith(s, StringComparison.OrdinalIgnoreCase))) continue;
                 // A drive's colon ("C:\x", "C:x") where a text begins is part of the path, not the end of a switch's name: what follows it is not a path of its own.
-                if (argument[i] == ':' && i >= 1 && char.IsAsciiLetter(argument[i - 1]) && (i == 1 || Separates(argument[i - 2]) || argument[i - 2] is ' ' or '\t' or '\'')) continue;
+                if (argument[i] == ':' && i >= 1 && char.IsAsciiLetter(argument[i - 1]) && (i == 1 || Separates(argument[i - 2]) || char.IsWhiteSpace(argument[i - 2]) || argument[i - 2] == '\'')) continue;
                 texts.Add(argument[(i + 1)..]);
             }
             // A value is what follows the blanks and tabs before it: the builder takes those away, and what is left is the path.
-            foreach (var text in texts.Select(t => t.TrimStart(' ', '\t')).Select(t => t.Length >= 2 && t[0] == '\'' && t[^1] == '\'' ? t[1..^1] : t))
+            // Every kind of blank the system knows is taken away, as the builder does (a no-break space before ".." is no part of a name to it). A text in single
+            // quotes is what stands in them, also where something follows the closing one ("'C:\x';y").
+            foreach (var text in texts.Select(t => t.Trim()).Select(t => t.Length >= 2 && t[0] == '\'' && t.IndexOf('\'', 1) is > 0 and var close ? t[1..close].Trim() : t))
             {
                 if (text.Length == 0) continue;
+                // A file of more arguments named as a value ("--cfg=@args.rsp"), a name the program or a shell fills in from the environment ("$HOME/x", "${TMP}"),
+                // and the person's own folder written short ("~/x"): each is somewhere nobody approved, decided by the program when it runs.
+                if (text[0] == '@' && text.Length > 1 && text != argument)
+                    return (AppSessionReason.ResponseFile, $"{what} names {text} in {argument}, a file of more arguments. Nobody approved what is in it, so nothing is started with it: the profile says every argument itself.");
+                if (EnvironmentName().IsMatch(text))
+                    return (AppSessionReason.Expansion, $"{what} holds {text}, part of which a program fills in from the environment ($NAME, ${{NAME}}). Nobody approved what it comes to, so nothing is started with it: the profile says every path itself.");
+                if (text == "~" || text.StartsWith("~/", StringComparison.Ordinal) || text.StartsWith("~\\", StringComparison.Ordinal))
+                    return (AppSessionReason.OutputOutsideRoot, $"{what} names {text}, which a program takes for the person's own folder. That is outside the session's own folder.");
+                // A part that is ".." once the blanks around it are taken away, and is not written so: the builder and the system take those blanks away at
+                // different moments, and what the path comes to depends on which of them reads it. Nothing that stays in the session's folder needs one.
+                if (text.Split('/', '\\').Any(part => part != ".." && part.Trim() == ".."))
+                    return (AppSessionReason.EscapingPath, $"{what} names {text.Trim()}, in which a part is \"..\" with blanks around it. What that comes to depends on who reads it, and it can lead out of the session's own folder.");
                 try
                 {
                     if (Path.IsPathFullyQualified(text))
@@ -934,49 +969,106 @@ internal sealed partial class AppSession : IAsyncDisposable
 
     /// <summary>
     /// The names a builder, a runtime or a package tool reads by itself from the folders above where it works, going up: MSBuild (Directory.Build.props, .targets and
-    /// .rsp, Directory.Packages.props), the dotnet host (global.json), NuGet (nuget.config, in any case), editors and analysers (.editorconfig), npm, yarn and pnpm
-    /// (package.json, .npmrc, .yarnrc and what begins so, pnpm-workspace.yaml), cargo (Cargo.toml, the folder .cargo), go (go.work) and Python's tools (pyproject.toml).
+    /// .rsp, Directory.Packages.props, Directory.Solution.props and .targets, MSBuild.rsp), the dotnet host and its tools (global.json, the folder .config for
+    /// dotnet-tools.json), NuGet (nuget.config, in any case), editors and analysers (.editorconfig, .globalconfig), node and npm, yarn and pnpm (the folder
+    /// node_modules, package.json, .npmrc, .yarnrc and what begins so, pnpm-workspace.yaml, .pnpmfile.cjs), TypeScript (tsconfig.json), deno and bun (deno.json,
+    /// deno.jsonc, bunfig.toml), cargo (Cargo.toml, the folder .cargo), go (go.mod, go.work), Maven and Gradle (pom.xml, gradle.properties, and what begins
+    /// settings.gradle or build.gradle), Python's tools (pyproject.toml, setup.cfg, tox.ini, pytest.ini, conftest.py) and what many programs read for their
+    /// environment (.env). What is not on it is not looked at (<see cref="NotReadGoingUp"/>).
     /// </summary>
     internal static readonly IReadOnlyList<string> ReadGoingUp =
     [
-        "Directory.Build.props", "Directory.Build.targets", "Directory.Build.rsp", "Directory.Packages.props", "global.json", "nuget.config", ".editorconfig",
-        "package.json", ".npmrc", ".yarnrc", "pnpm-workspace.yaml", "Cargo.toml", ".cargo", "go.work", "pyproject.toml",
+        "Directory.Build.props", "Directory.Build.targets", "Directory.Build.rsp", "Directory.Packages.props", "Directory.Solution.props", "Directory.Solution.targets", "MSBuild.rsp",
+        "global.json", ".config", "nuget.config", ".editorconfig", ".globalconfig",
+        "node_modules", "package.json", ".npmrc", ".yarnrc", "pnpm-workspace.yaml", ".pnpmfile.cjs", "tsconfig.json", "deno.json", "deno.jsonc", "bunfig.toml",
+        "Cargo.toml", ".cargo", "go.mod", "go.work", "pom.xml", "gradle.properties", "settings.gradle", "build.gradle",
+        "pyproject.toml", "setup.cfg", "tox.ini", "pytest.ini", "conftest.py", ".env",
     ];
+
+    /// <summary>Names that count by how they begin: .yarnrc.yml, settings.gradle.kts, build.gradle.kts.</summary>
+    private static readonly string[] BeginsGoingUp = [".yarnrc", "settings.gradle", "build.gradle"];
+
+    /// <summary>What is looked up going up by tools whose names are not on the list, in words for the report: nothing here finds those.</summary>
+    internal const string NotReadGoingUp = "Not looked for above the copy: what other tools read going up, by names that are not on the list, among them Bazel (WORKSPACE, MODULE.bazel, .bazelrc), "
+        + "CMake (CMakePresets.json), Ruby (Gemfile, .ruby-version), PHP (composer.json), Babel, ESLint, Prettier and Jest (their own files), version pickers (.nvmrc, .node-version, .tool-versions, "
+        + "rust-toolchain), Python's own packages (an __init__.py or a .pth file in a folder above), git's own files (.gitattributes, .gitignore, .git), and any folder a program searches because the "
+        + "environment says so (PATH, NODE_PATH, PYTHONPATH). And nothing in the person's own settings that is not in a folder above the copy (their ~/.gitconfig, ~/.m2, ~/.gradle, ~/.cargo, ~/.nuget).";
+
+    /// <summary>Whether a builder reads <paramref name="name"/> by itself going up.</summary>
+    private static bool GoingUp(string name) => ReadGoingUp.Contains(name, StringComparer.OrdinalIgnoreCase) || BeginsGoingUp.Any(b => name.StartsWith(b, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Everything a builder reads by itself (<see cref="ReadGoingUp"/>, compared without regard to case, and what
-    /// begins ".yarnrc") that stands in a folder above <paramref name="copy"/>, from the folder the copy is in up
+    /// begins as one of <see cref="BeginsGoingUp"/>) that stands in a folder above <paramref name="copy"/>, from the folder the copy is in up
     /// to the top of the drive (or <paramref name="top"/>, for a test), nearest first. Inside the copy the same
     /// names are the commit's own and are not looked at. A folder that can't be listed is asked for each name by
-    /// itself, which misses a name that only begins as one of them (.yarnrc.yml).
+    /// itself, which misses a name that only begins as one of them (.yarnrc.yml), and is given in <paramref name="unlisted"/> so that it can be said.
+    /// Of the folder ".config" only dotnet-tools.json in it counts, and is what is given.
     /// </summary>
-    internal static IReadOnlyList<string> FoundAbove(string copy, string? top = null)
+    internal static IReadOnlyList<string> FoundAbove(string copy, string? top = null, List<string>? unlisted = null)
     {
         static bool Same(string a, string b) => string.Equals(Path.TrimEndingDirectorySeparator(a), Path.TrimEndingDirectorySeparator(b), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
-        static bool Read(string name) => ReadGoingUp.Contains(name, StringComparer.OrdinalIgnoreCase) || name.StartsWith(".yarnrc", StringComparison.OrdinalIgnoreCase);
         var found = new List<string>();
         top = top == null ? null : Path.GetFullPath(top);
         for (var folder = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(copy))); folder != null; folder = Path.GetDirectoryName(folder))
         {
-            try { found.AddRange(Directory.EnumerateFileSystemEntries(folder).Where(entry => Path.GetFileName(entry) is { } name && Read(name)).Order(StringComparer.Ordinal)); }
+            List<string> here;
+            try { here = [.. Directory.EnumerateFileSystemEntries(folder).Where(entry => Path.GetFileName(entry) is { } name && GoingUp(name)).Order(StringComparer.Ordinal)]; }
+            catch (DirectoryNotFoundException) { here = []; }   // not there (yet): nothing is in it
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                found.AddRange(ReadGoingUp.Select(name => Path.Combine(folder, name)).Where(asked => File.Exists(asked) || Directory.Exists(asked)));
+                here = [.. ReadGoingUp.Select(name => Path.Combine(folder, name)).Where(asked => File.Exists(asked) || Directory.Exists(asked))];
+                unlisted?.Add(folder);
+            }
+            foreach (var entry in here)
+            {
+                if (!Path.GetFileName(entry).Equals(".config", StringComparison.OrdinalIgnoreCase)) found.Add(entry);
+                else if (Path.Combine(entry, "dotnet-tools.json") is var tools && File.Exists(tools)) found.Add(tools);
             }
             if (top != null && Same(folder, top)) break;
         }
         return found;
     }
 
-    /// <summary>What one of them holds, as it is compared: a file by its contents (one too large to read whole, by its size and when it was last written), a folder as a folder, and what can't be read as that.</summary>
+    /// <summary>The most a file above may hold to be held by its contents, and the most entries a folder above may have to be held by its listing.</summary>
+    internal const long HeldAboveBytes = 256L << 20;
+    internal const int HeldAboveEntries = 20_000;
+
+    /// <summary>
+    /// What one of them holds, as it is compared. A file: the digest of all of it, whatever its size up to <see cref="HeldAboveBytes"/>; a larger one is not held, and
+    /// says so ("notHeld:tooLarge"), never taken for the same by its size and time. A folder (node_modules, .cargo): the digest of a listing of everything in it,
+    /// each by its path, its size and when it was last written, links not followed, up to <see cref="HeldAboveEntries"/> entries ("listing:…"); what a file in it
+    /// holds is not read, so a file changed with its size and time kept is not seen. A folder with more is not held ("notHeld:tooMany"), and one that can't be
+    /// listed neither ("notHeld:unlisted"). What can't be read is "unread".
+    /// </summary>
     internal static string HeldAbove(string path)
     {
         try
         {
-            if (Directory.Exists(path)) return "folder";
+            if (Directory.Exists(path))
+            {
+                var lines = new List<string>();
+                var open = new Stack<string>();
+                open.Push(path);
+                try
+                {
+                    while (open.Count > 0)
+                        foreach (var entry in new DirectoryInfo(open.Pop()).EnumerateFileSystemInfos())
+                        {
+                            if (lines.Count >= HeldAboveEntries) return "notHeld:tooMany";
+                            var link = entry.Attributes.HasFlag(FileAttributes.ReparsePoint) || entry.LinkTarget != null;
+                            lines.Add($"{Path.GetRelativePath(path, entry.FullName).Replace('\\', '/')}|{(link ? "link" : entry is FileInfo file ? file.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) : "folder")}|{entry.LastWriteTimeUtc.Ticks}");
+                            if (entry is DirectoryInfo && !link) open.Push(entry.FullName);
+                        }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return "notHeld:unlisted"; }
+                lines.Sort(StringComparer.Ordinal);
+                return $"listing:{lines.Count}:sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(string.Join('\n', lines))));
+            }
             var info = new FileInfo(path);
-            if (info.Length > 4 << 20) return $"bytes:{info.Length}:{info.LastWriteTimeUtc.Ticks}";
-            return "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)));
+            if (info.Length > HeldAboveBytes) return "notHeld:tooLarge";
+            using var read = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16, FileOptions.SequentialScan);
+            return "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(read));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return "unread"; }
     }
@@ -1003,15 +1095,19 @@ internal sealed partial class AppSession : IAsyncDisposable
     /// they run. And a person's own settings for their tools in their own folder (.npmrc, .yarnrc, .cargo) are
     /// held like the rest, never refused, though the tools read them for every build anywhere.
     /// </remarks>
+    internal const string NotListedAbove = "notListed";
+
     private (string Reason, string Why)? Above(string copy, bool begin = false)
     {
-        var found = FoundAbove(copy, host.AboveTop);
+        var unlisted = new List<string>();
+        var found = FoundAbove(copy, host.AboveTop, unlisted);
         var sessions = host.Store.Folder;
         if (found.FirstOrDefault(f => OriginPaths.Inside(f, sessions)) is { } planted)
             return (AppSessionReason.ConfigAbove, $"{planted} stands in the sessions' folder ({sessions}), above the copy of the commit and not in the project. A builder, a runtime or a package tool reads a file of that name by itself "
                 + "from the folders above where it works, so the build or the application would be run with what it says, which is in no commit and which nobody approved. The host puts nothing of the kind there: "
                 + "an earlier build may have. Nothing is prepared, built or started while it is there: look at who put it there, and take it away.");
-        var now = found.Select(f => new AppBuiltFile(f, HeldAbove(f), 0)).ToList();
+        // A folder above that can't be listed is said as that: a name that only begins as one of them may be in it, and was not found.
+        var now = found.Select(f => new AppBuiltFile(f, HeldAbove(f), 0)).Concat(unlisted.Select(f => new AppBuiltFile(f, NotListedAbove, 0))).ToList();
         if (begin)
         {
             lock (gate) above = now;
@@ -1033,6 +1129,28 @@ internal sealed partial class AppSession : IAsyncDisposable
 
     [GeneratedRegex("%[A-Za-z_][A-Za-z0-9_()]*%")]
     private static partial Regex Expanded();
+
+    [GeneratedRegex(@"\$(?:[A-Za-z_]|\{)")]
+    private static partial Regex EnvironmentName();
+
+    /// <summary>
+    /// Whether <paramref name="argument"/> is the script of a package manager in the same installation of node as <paramref name="executable"/>, which is node by its
+    /// whole path: under "node_modules" in node's own folder, or, where node is in a "bin" folder, under "lib/node_modules" beside that. Which script it is, and
+    /// what the manager may then be told, is the profile reader's rule (<see cref="AppCommand.Problem"/>), asked before this; here it is only not taken for a
+    /// place the command writes to.
+    /// </summary>
+    private static bool OwnScript(string executable, string argument)
+    {
+        try
+        {
+            if (!Path.IsPathFullyQualified(executable) || !Path.IsPathFullyQualified(argument) || !argument.EndsWith(".js", StringComparison.OrdinalIgnoreCase)) return false;
+            if (!Path.GetFileNameWithoutExtension(executable).Equals("node", StringComparison.OrdinalIgnoreCase)) return false;
+            var (folder, full) = (Path.GetDirectoryName(Path.GetFullPath(executable))!, Path.GetFullPath(argument));
+            if (OriginPaths.Inside(full, Path.Combine(folder, "node_modules"))) return true;
+            return Path.GetFileName(folder).Equals("bin", StringComparison.OrdinalIgnoreCase) && Path.GetDirectoryName(folder) is { } above && OriginPaths.Inside(full, Path.Combine(above, "lib", "node_modules"));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or IOException) { return false; }
+    }
 
     /// <summary>
     /// Why the journal's reservation is not leave for this go; null when it is, or when the go is one a person
@@ -1066,6 +1184,11 @@ internal sealed partial class AppSession : IAsyncDisposable
         if (view.Problem != null) return $"The journal can't be gone by now ({view.Problem}): {view.Why} Nothing is built or started under a reservation until it can.";
         if (view.State.Unreconciled || view.State.Recovered != null)
             return $"The journal was brought back from the copy before it, and what it holds has not been looked at since ({JournalCode.Recovering}). Nothing is built or started under the reservation {reservation} until it has.";
+        // Whether the lease is the caller's, by the journal's own test of it (the name's holder and number as the journal has them): asked here, where nothing has
+        // been copied or built yet, and not only at the start, when the journal is asked to begin the go. No candidate is built for a go that has no leave.
+        var (under, has) = (request.Under.Under, view.State.Lease(request.Under.Under.Name));
+        if (has == null || has.Holder != under.Holder || has.Epoch != under.Epoch)
+            return $"The go names the reservation {reservation} and asks under the lease \"{under.Name}\", which the journal does not have as this holder's ({JournalCode.LeaseLost}): it ran out and was taken, was given back, or was never theirs. Nothing is built or started under it.";
         var kept = view.State.Invocation(reservation);
         if (kept == null) return $"No go is reserved under {reservation}: nothing is started that wasn't reserved first.";
         var spec = (pinned ?? request.Pinned).Spec;
@@ -2006,9 +2129,20 @@ internal sealed partial class AppSession : IAsyncDisposable
         if (launched != null)
             all.Add("The copy is held against what was built as the last thing before the application's process is made, and the files are not held against change in the moment between: "
                 + "it is looked at again when the application is ready, before the driver and after it.");
-        all.Add("What the commit's own files tell the builder is not looked at: what it reads by itself from inside the copy (Directory.Build.rsp, Directory.Build.props and .targets, global.json, a nuget.config of the commit's), and where a project says packages or output go. Those are the commit's own. Files of those names in the sessions' folder are refused; above it they are held as they were found when the session began, looked at again before the build and before the start, and not while they run.");
+        all.Add("What the commit's own files tell the builder is not looked at: what it reads by itself from inside the copy (Directory.Build.rsp, Directory.Build.props and .targets, global.json, a nuget.config of the commit's), and where a project says packages or output go. Those are the commit's own. Files of those names in the sessions' folder are refused; above it they are held as they were found when the session began, looked at again before anything is built and before anything is started, and not while it runs.");
+        all.Add(NotReadGoingUp);
+        if (builder != null || launched != null)
+            all.Add($"Cleanup \"{AppCleanup.Complete}\" means: nothing is left in the session's own group of processes (its job on Windows, its process group elsewhere), no program from the session's folder was seen still running, and its folder is gone. "
+                + "A process the application or its build had made outside that group (through a service of the system's, a scheduled task, another program that starts things for it) is not ended and, unless its own program file is in the session's folder, not seen.");
+        if (launched != null && OperatingSystem.IsWindows())
+            all.Add("What a file keeps under its name beside its contents (an alternate data stream) is in no digest. The file that is started is refused when it has one; the other files of the copy are not asked.");
+        // Said of what was done: a session that built nothing does not say "before the build".
+        var again = (builder != null, launched != null) switch { (true, true) => "was the same before the build and before the start", (true, false) => "was the same before the build", (false, true) => "was the same before the start", _ => "was not looked at again, since nothing was built or started" };
         foreach (var held in above)
-            all.Add($"{held.Path} stands in a folder above the sessions' folder and is read by the build or the application by itself. It is not in the commit and nobody approved it for this run: it was there as the session began ({held.Digest}) and was the same before the build and before the start.");
+            all.Add(held.Digest == NotListedAbove ? $"{held.Path}, a folder above the sessions' folder, can't be listed: it was asked for each name a builder reads by itself, and a name that only begins as one of them was not found if it is there."
+                : held.Digest.StartsWith("notHeld:", StringComparison.Ordinal) ? $"{held.Path} stands in a folder above the sessions' folder and is read by the build or the application by itself. It is not in the commit, nobody approved it for this run, and it is NOT HELD ({held.Digest}: {(held.Digest.EndsWith("tooLarge", StringComparison.Ordinal) ? $"a file of more than {HeldAboveBytes >> 20} MiB" : held.Digest.EndsWith("tooMany", StringComparison.Ordinal) ? $"a folder with more than {HeldAboveEntries:N0} entries" : "a folder that can't be listed")}): whether it changed while the session ran was not looked at."
+                : held.Digest.StartsWith("listing:", StringComparison.Ordinal) ? $"{held.Path}, a folder, stands in a folder above the sessions' folder and is read by the build or the application by itself. It is not in the commit and nobody approved it for this run: it is held by a listing of what is in it (each path, size and time of writing, {held.Digest}), which {again}. What its files hold was not read."
+                : $"{held.Path} stands in a folder above the sessions' folder and is read by the build or the application by itself. It is not in the commit and nobody approved it for this run: it was there as the session began ({held.Digest}) and {again}.");
         if (launched != null && readiness?.WorkingFolder is null or "notObservable")
             all.Add("The application's working folder is not seen on this system after the start: it was started in the copy, and whether it stayed there was not looked at. "
                 + "It is not counted against the go, because what answers is held to the started process by who listens and by the go's id, and the copy is held to the build file for file.");
@@ -2074,6 +2208,7 @@ internal sealed partial class AppSession : IAsyncDisposable
             var watch = Stopwatch.StartNew();
             TimeSpan Share(double of) => TimeSpan.FromTicks(Math.Max(TimeSpan.FromMilliseconds(50).Ticks, Math.Min((long)(Limits.Cleanup.Ticks * of), (Limits.Cleanup - watch.Elapsed).Ticks)));
             var processes = AppCleanup.NotRun;
+            string? stray = null;
             foreach (var (p, grace) in new[] { (app, 1.0 / 3), (builder, 0.0) })
             {
                 if (p == null) continue;
@@ -2081,6 +2216,21 @@ internal sealed partial class AppSession : IAsyncDisposable
                 try { how = await p.StopAsync(grace > 0 ? Share(grace) : TimeSpan.Zero, Share(1.0 / 4)); }
                 catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or DllNotFoundException or EntryPointNotFoundException) { how = AppCleanup.Uncertain; }   // nothing here keeps the rest from being put away
                 processes = processes is AppCleanup.NotRun or AppCleanup.Complete ? how : processes == AppCleanup.Failed || how == AppCleanup.Failed ? AppCleanup.Failed : AppCleanup.Uncertain;
+            }
+            // And a look past the session's own group: a program whose own file is in the session's folder and that still runs is something the application or
+            // its build started where the group does not reach (through a service of the system's, a scheduled task). It is not ended here, being none the
+            // session started itself; the session is set aside and says which.
+            var still = folders == null ? [] : AppSessionNative.RunningFrom(folders.Root);
+            if (still.Count > 0)
+            {
+                // Once more after a moment: a process that was ended this instant can still be in the system's list.
+                await Task.Delay(300);
+                still = AppSessionNative.RunningFrom(folders!.Root);
+            }
+            if (still.Count > 0)
+            {
+                stray = string.Join(", ", still.Take(5).Select(p => $"{p.Image} (process {p.Pid})"));
+                if (processes != AppCleanup.Failed) processes = AppCleanup.Uncertain;
             }
             // The port goes with the processes: once every process of the session is seen to have ended, nothing of it listens anywhere. (Another's listener on that port, there first or since, is not the session's to answer for.)
             http?.Dispose();
@@ -2104,7 +2254,8 @@ internal sealed partial class AppSession : IAsyncDisposable
 
             if (put is AppCleanup.Failed or AppCleanup.Uncertain)
             {
-                var what = processes == AppCleanup.Failed ? "a process it started is still running" : processes == AppCleanup.Uncertain ? "whether everything it started has ended can't be seen"
+                var what = processes == AppCleanup.Failed ? "a process it started is still running" : stray != null ? $"a program from its own folder still runs outside the group the session ends, started by something the session did not start itself: {stray}. It was not ended"
+                    : processes == AppCleanup.Uncertain ? "whether everything it started has ended can't be seen"
                     : !removed ? "its folder couldn't be removed" : driverLeft ? "its driver did not stop when it was told to, and what that still holds open is not known" : $"its driver didn't say it did what it had to ({unclosed}), and nothing here shows it";
                 var words = $"The session {SessionId} could not be put away: {what}. Look at what is left under {folders?.Root}, end it by hand if it is yours, and release this.";
                 // Set aside before anything it held is given back: whoever waits for it is given it only after this is written.

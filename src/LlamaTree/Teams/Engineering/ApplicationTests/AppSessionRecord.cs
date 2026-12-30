@@ -175,6 +175,13 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
     /// keeps the key where a process of this account can't read it, closes that. So the check value tells a report
     /// that was passed along and altered from one that wasn't, and what another account on this computer wrote
     /// from what the host wrote; it is not proof against the candidate's own code.
+    /// <para>
+    /// And what is not looked at: the folder above the host's folder. Whoever may rename or remove things there can put another folder in this one's place; the
+    /// host then finds a folder with no key and makes a new one, and everything kept under the old key stops counting (nothing is vouched for that wasn't), or
+    /// finds one that is another's or a link and refuses it. The files set aside and the count are not written under a check value either: the same account can
+    /// change them, and so can whoever can replace the folder. A folder that is a link, a key that is a link, and a key that has another name somewhere else
+    /// (a hard link) are refused as they are found, before anything behind them is looked at or changed.
+    /// </para>
     /// </remarks>
     internal byte[] Key()
     {
@@ -190,6 +197,12 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
                 {
                     if (File.Exists(path))
                     {
+                        // A key that is a link is some other file's name, and one that has another name somewhere else is in that place too: whoever may use that
+                        // place has the key, whatever this name's own list says.
+                        if (new FileInfo(path) is { } it && (it.Attributes.HasFlag(FileAttributes.ReparsePoint) || it.LinkTarget != null))
+                            throw new KeyRefused($"{path} is not taken for this installation's key: it is a link to a file somewhere else, and who may use that is not something this folder decides. It is not changed or replaced by itself: look at who made it, and move it away; what was kept under it stops counting.");
+                        if (AppSessionNative.Names(path) is > 1 and var names)
+                            throw new KeyRefused($"{path} is not taken for this installation's key: the file has {names} names, so it is somewhere else as well (a hard link), and whoever may use that place has it too. It is not changed or replaced by itself: look at who made it, and move it away; what was kept under it stops counting.");
                         if (AppOwnOnly.Wider(path) is { } others)
                             throw new KeyRefused($"{path} is not taken for this installation's key: {others}. A key anyone else can read, write or take over vouches for nothing. It is not changed or replaced by itself, because everything kept under it would stop counting and whoever could read it would still have it: look at who made it; if it is yours and nobody else had it, {AppOwnOnly.HowToKeep(path, isFolder: false)}; otherwise move it away, and what was kept under it stops counting.");
                         if (File.ReadAllBytes(path) is { Length: 32 } kept) return key = kept;
@@ -288,10 +301,11 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
                 {
                     var text = new FileInfo(path).Length <= 32 ? File.ReadAllText(path, Encoding.ASCII) : "";
                     if (long.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var count)) kept = count;
-                    // The count is at its end. It does not begin again, from the clock or from anything: a number given after this one would be lower than it.
-                    if (kept == long.MaxValue || Given.TryGetValue(path, out var given) && given == long.MaxValue)
-                        throw new IOException($"The host's count of goes ({path}) is at its end and gives no further number, so no go is started. It is not begun again by itself; a person has to look at how it came to be so.");
                 }
+                // The count is at its end. It does not begin again, from the clock or from anything: a number given after this one would be lower than it. The same
+                // where this window gave the last number there is and the file has since gone: what was given is not forgotten with the file.
+                if (kept == long.MaxValue || Given.TryGetValue(path, out var given) && given == long.MaxValue)
+                    throw new IOException($"The host's count of goes ({path}) is at its end and gives no further number, so no go is started. It is not begun again by itself; a person has to look at how it came to be so.");
                 var next = kept is { } before ? before + 1 : there || Used() ? DateTime.UtcNow.Ticks : 1;
                 if (Given.TryGetValue(path, out var last) && next <= last) next = last + 1;
                 WriteCount(path, next);
@@ -445,6 +459,9 @@ internal static class AppOwnOnly
     public static void MakeFolder(string folder, string what)
     {
         var there = Directory.Exists(folder);
+        // A folder that is a link is somewhere else: nothing behind it is looked at, made or changed, and who may use it is not asked of what it leads to.
+        if (new DirectoryInfo(folder) is { } asIs && (asIs.Exists || asIs.LinkTarget != null) && (asIs.Attributes.HasFlag(FileAttributes.ReparsePoint) || asIs.LinkTarget != null))
+            throw new IOException($"{folder} is not used for {what}: it is a link to a folder somewhere else. What is kept there is not gone by, and nothing is made or changed in it or behind it. It is not changed by itself: look at who made it, and put a folder of your own in its place, or move it away, and start again.");
         // A folder that anyone else can use and that holds a key already: whoever that is could have read the key, and tightening the folder now would only hide
         // that. One that holds no key yet has nothing in it that vouches for anything (no record counts without the key), so it is kept for this account alone
         // from now on, as the journal keeps its own folders. One that belongs to someone else can't be kept from them by a list of who may use it, and is refused.
@@ -478,10 +495,33 @@ internal static class AppOwnOnly
         }
     }
 
-    /// <summary>How a person keeps <paramref name="path"/> for their account alone, in words, for a refusal.</summary>
-    public static string HowToKeep(string path, bool isFolder) => OperatingSystem.IsWindows()
-        ? $"take everyone else off it (icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%:{(isFolder ? "(OI)(CI)F" : "F")}\", and /setowner \"%USERNAME%\" if it is someone else's)"
-        : $"keep it for your account alone (chmod {(isFolder ? "700" : "600")} \"{path}\", and chown it if it is someone else's)";
+    /// <summary>
+    /// How a person keeps <paramref name="path"/> for their account alone, in words, for a refusal. On Windows the command is one line that does it whatever the
+    /// list of who may use it looks like: what comes from the folder above is taken off, this account is given all of it, and every other name the list itself
+    /// gives anything to is taken off by its own identifier, as it is found on the path this moment (a name given by the list itself stays through the first two;
+    /// one that only came from the folder above is gone with the first, and is not named again).
+    /// </summary>
+    public static string HowToKeep(string path, bool isFolder)
+    {
+        if (!OperatingSystem.IsWindows()) return $"keep it for your account alone (chmod {(isFolder ? "700" : "600")} \"{path}\", and chown it if it is someone else's)";
+        var others = "";
+        try { others = string.Concat(Others(path, out _, itself: true).Select(o => $" \"*{o.Value}\"")); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SystemException) { /* said without them: the command then does what it can */ }
+        return $"take everyone else off it (icacls \"{path}\" /inheritance:r /grant:r \"%USERNAME%:{(isFolder ? "(OI)(CI)(F)" : "(F)")}\"{(others.Length > 0 ? $" && icacls \"{path}\" /remove:g" + others : "")}, and /setowner \"%USERNAME%\" first if it is someone else's)";
+    }
+
+    /// <summary>Everyone but this account, the system and this computer's administrators whom the list of <paramref name="path"/> allows anything, given by the list itself or taken from the folder above; and whom it belongs to, where that is none of the three.</summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static List<System.Security.Principal.IdentityReference> Others(string path, out System.Security.Principal.IdentityReference? owner, bool itself = false)
+    {
+        var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
+        var fixedOnes = new[] { me, new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null), new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null) };
+        System.Security.AccessControl.FileSystemSecurity acl = Directory.Exists(path) ? new DirectoryInfo(path).GetAccessControl() : new FileInfo(path).GetAccessControl();
+        owner = acl.GetOwner(typeof(System.Security.Principal.SecurityIdentifier)) is { } whose && !fixedOnes.Contains(whose) ? whose : null;
+        return acl.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(System.Security.Principal.SecurityIdentifier)).Cast<System.Security.AccessControl.FileSystemAccessRule>()
+            .Where(r => r.AccessControlType == System.Security.AccessControl.AccessControlType.Allow && r.FileSystemRights != 0 && !fixedOnes.Contains(r.IdentityReference) && !(itself && r.IsInherited))
+            .Select(r => r.IdentityReference).Distinct().ToList();
+    }
 
     /// <summary>Makes <paramref name="file"/>, which must not be there, holding <paramref name="bytes"/>, this account's alone from the moment it exists.</summary>
     public static void WriteNew(string file, byte[] bytes)
@@ -520,14 +560,9 @@ internal static class AppOwnOnly
             if (!ownerOnly && (mode & ~Folder) != 0) return $"its mode ({mode}) lets others than its owner use it";
             return AppSessionNative.OwnedByAnother(path) == true ? "it belongs to another account" : null;
         }
-        var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
-        var fixedOnes = new[] { me, new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null), new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null) };
-        System.Security.AccessControl.FileSystemSecurity acl = Directory.Exists(path) ? new DirectoryInfo(path).GetAccessControl() : new FileInfo(path).GetAccessControl();
         var said = new List<string>();
-        if (acl.GetOwner(typeof(System.Security.Principal.SecurityIdentifier)) is { } owner && !fixedOnes.Contains(owner)) said.Add($"it belongs to {Named(owner)}");
-        var others = acl.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Cast<System.Security.AccessControl.FileSystemAccessRule>()
-            .Where(r => r.AccessControlType == System.Security.AccessControl.AccessControlType.Allow && r.FileSystemRights != 0 && !fixedOnes.Contains(r.IdentityReference))
-            .Select(r => Named(r.IdentityReference)).Distinct(StringComparer.Ordinal).ToList();
+        var others = Others(path, out var owner).Select(Named).Distinct(StringComparer.Ordinal).ToList();
+        if (owner != null) said.Add($"it belongs to {Named(owner)}");
         if (others.Count > 0 && !ownerOnly) said.Add($"{string.Join(", ", others)} may use it");
         return said.Count == 0 ? null : string.Join(", and ", said);
     }

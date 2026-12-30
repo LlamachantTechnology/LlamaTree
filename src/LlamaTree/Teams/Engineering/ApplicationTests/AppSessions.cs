@@ -463,9 +463,8 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
             try
             {
                 if (!Directory.Exists(whole)) return true;
-                if (IsLink(whole)) { Directory.Delete(whole); return true; }
-                RemoveTree(whole);
-                return true;
+                if (IsLink(whole)) { RemoveLink(whole); return true; }
+                return RemoveTree(whole, watch, within);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -474,22 +473,58 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
             }
     }
 
-    private static void RemoveTree(string folder)
+    /// <summary>
+    /// Removes a tree without calling itself: the folders still to be emptied are kept in a list, so a tree as deep as the file system allows costs memory and no
+    /// stack. The time is looked at with every entry: a tree that can't be removed within it is left as far as it got, and that is said (false).
+    /// </summary>
+    private static bool RemoveTree(string top, Stopwatch watch, TimeSpan within)
     {
-        foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos())
+        // The folder on top is emptied of files and links, once; the folders in it are put on top of it, and it is removed when they are gone. (A folder something
+        // was written into meanwhile is then not empty, and the whole is tried again by whoever asked.)
+        var open = new Stack<(string Folder, bool Emptied)>();
+        open.Push((top, false));
+        while (open.Count > 0)
         {
-            if (entry is not DirectoryInfo inner) RemoveFile(entry.FullName);
-            else if (inner.Attributes.HasFlag(FileAttributes.ReparsePoint) || inner.LinkTarget != null) inner.Delete();   // the link, and nothing behind it
-            else RemoveTree(inner.FullName);
+            if (watch.Elapsed >= within) return false;
+            var (folder, emptied) = open.Pop();
+            if (!emptied)
+            {
+                open.Push((folder, true));
+                foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos())
+                {
+                    if (watch.Elapsed >= within) return false;
+                    if (entry is not DirectoryInfo inner) RemoveFile(entry.FullName);
+                    else if (inner.Attributes.HasFlag(FileAttributes.ReparsePoint) || inner.LinkTarget != null) RemoveLink(inner.FullName);   // the link, and nothing behind it
+                    else open.Push((inner.FullName, false));
+                }
+                continue;
+            }
+            try { Directory.Delete(folder); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && OperatingSystem.IsWindows() && File.GetAttributes(folder).HasFlag(FileAttributes.ReadOnly))
+            {
+                // A folder has one name: its mark is its own.
+                File.SetAttributes(folder, File.GetAttributes(folder) & ~FileAttributes.ReadOnly);
+                Directory.Delete(folder);
+            }
         }
-        try { Directory.Delete(folder); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && OperatingSystem.IsWindows() && File.GetAttributes(folder).HasFlag(FileAttributes.ReadOnly))
+        return true;
+    }
+
+    /// <summary>
+    /// Removes a link to a folder as a link. One marked read only is not removed as it is; the mark is then taken off the link itself, which is the link's own
+    /// (the system reads and writes a link's marks on the link, never on what it points at), and it is removed.
+    /// </summary>
+    private static void RemoveLink(string link)
+    {
+        try { Directory.Delete(link); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && OperatingSystem.IsWindows() && new DirectoryInfo(link) is { } it
+            && it.Attributes.HasFlag(FileAttributes.ReparsePoint) && it.Attributes.HasFlag(FileAttributes.ReadOnly))
         {
-            // A folder has one name: its mark is its own.
-            File.SetAttributes(folder, File.GetAttributes(folder) & ~FileAttributes.ReadOnly);
-            Directory.Delete(folder);
+            it.Attributes &= ~FileAttributes.ReadOnly;
+            Directory.Delete(link);
         }
     }
+
 
     /// <summary>
     /// Removes one name. A file that has another name somewhere else is removed here as a name like any other, and is no failure by being so: only its marks are not to

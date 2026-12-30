@@ -348,6 +348,29 @@ internal static unsafe class AppSessionNative
     }
 
     /// <summary>
+    /// How many names the file at <paramref name="path"/> has (itself, not what a link there leads to): more than one when it is also in another place under another
+    /// name (a hard link), where whoever may use that place has the same file. Null where the system won't say. The macOS and Linux side is written from the
+    /// documentation, and not run where this was written.
+    /// </summary>
+    public static long? Names(string path)
+    {
+        try
+        {
+            var answer = new byte[512];
+            if (OperatingSystem.IsWindows())
+            {
+                using var file = CreateFileW(Whole(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, AsItIs, IntPtr.Zero);
+                return !file.IsInvalid && GetFileInformationByHandleEx(file, StandardInfo, answer, 24) ? BitConverter.ToUInt32(answer, 16) : null;
+            }
+            if (OperatingSystem.IsLinux()) return StatX(HereFolder, path, NotThroughALink, 0x4, answer) == 0 ? BitConverter.ToUInt32(answer, 16) : null;
+            if (OperatingSystem.IsMacOS())
+                return (RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? LStatArm(path, answer) : LStatIntel(path, answer)) == 0 ? BitConverter.ToUInt16(answer, 6) : null;
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException) { }
+        return null;
+    }
+
+    /// <summary>
     /// Whether <paramref name="path"/> is owned by another account than the one this runs as, on macOS and Linux; null where the system won't say.
     /// Written from the documentation, and not run where this was written.
     /// </summary>
@@ -412,6 +435,44 @@ internal static unsafe class AppSessionNative
         return null;
     }
 
+    /// <summary>
+    /// The processes of this computer whose own program file lies under <paramref name="folder"/>, as far as this account is told: on Windows and Linux; nothing
+    /// elsewhere. A process whose file it is not told (another account's, the system's) is passed over, and so is one that runs a program from somewhere else on
+    /// files of the folder (a runtime given a script): this finds what it finds and proves nothing by finding none.
+    /// </summary>
+    public static IReadOnlyList<(int Pid, string Image)> RunningFrom(string folder)
+    {
+        var found = new List<(int, string)>();
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return found;
+        var under = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)) + Path.DirectorySeparatorChar;
+        var how = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        foreach (var process in System.Diagnostics.Process.GetProcesses())
+            using (process)
+            {
+                try
+                {
+                    string? image = null;
+                    if (OperatingSystem.IsWindows())
+                    {
+                        using var opened = OpenProcess(0x1000, false, process.Id);   // to ask a little of it, and no more
+                        var name = new char[1024];
+                        var size = name.Length;
+                        if (!opened.IsInvalid && QueryFullProcessImageNameW(opened, 0, name, ref size)) image = new string(name, 0, size);
+                    }
+                    else image = File.ResolveLinkTarget($"/proc/{process.Id}/exe", returnFinalTarget: false)?.FullName;
+                    if (image != null && image.StartsWith(under, how)) found.Add((process.Id, image));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception or EntryPointNotFoundException or DllNotFoundException) { /* not told */ }
+            }
+        return found;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryFullProcessImageNameW(Microsoft.Win32.SafeHandles.SafeProcessHandle process, uint flags, [Out] char[] name, ref int size);
+
     // ---------------------------------------------------------------- names in full, and removing a name without touching the file's marks
 
     /// <summary>
@@ -421,8 +482,60 @@ internal static unsafe class AppSessionNative
     public static string Whole(string path)
     {
         if (!OperatingSystem.IsWindows() || path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal)) return path;
+        if (path.StartsWith(@"\??\", StringComparison.Ordinal)) return @"\\?\" + path[4..];   // the system's own spelling of the same
+        // Written out before the mark: after it the system takes every character as it stands, so a "/" would be part of a name, and "." and ".." would be
+        // names. The parts are worked out here and not by the system's own rule for full paths, which also takes dots and blanks off the end of a name.
         if (!Path.IsPathFullyQualified(path)) path = Path.GetFullPath(path);
+        path = path.Replace('/', '\\');
+        var root = Path.GetPathRoot(path) ?? "";
+        var parts = new List<string>();
+        foreach (var part in path[root.Length..].Split('\\'))
+        {
+            if (part is "" or ".") continue;
+            if (part != "..") parts.Add(part);
+            else if (parts.Count > 0) parts.RemoveAt(parts.Count - 1);
+        }
+        path = root.TrimEnd('\\') + (parts.Count == 0 ? @"\" : @"\" + string.Join('\\', parts));
         return path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..] : @"\\?\" + path;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindFirstStreamW(string name, int level, byte[] found, uint flags);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool FindNextStreamW(IntPtr search, byte[] found);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FindClose(IntPtr search);
+
+    /// <summary>
+    /// What the file at <paramref name="path"/> keeps under its name beside its contents, on Windows (alternate data streams), by their names; empty when nothing,
+    /// and null where the system won't say or has none (other systems, a disk that keeps none).
+    /// </summary>
+    public static IReadOnlyList<string>? Streams(string path)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        try
+        {
+            var found = new byte[8 + 2 * 296];   // its size, and its name (":name:$DATA")
+            var search = FindFirstStreamW(Whole(path), 0, found, 0);
+            if (search == new IntPtr(-1)) return null;
+            try
+            {
+                var names = new List<string>();
+                do
+                {
+                    var name = System.Text.Encoding.Unicode.GetString(found, 8, found.Length - 8);
+                    name = name[..Math.Max(0, name.IndexOf('\0'))];
+                    if (name.Length > 0 && !name.Equals("::$DATA", StringComparison.OrdinalIgnoreCase)) names.Add(name);
+                    Array.Clear(found);
+                }
+                while (FindNextStreamW(search, found));
+                return names;
+            }
+            finally { FindClose(search); }
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException) { return null; }
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -435,7 +548,7 @@ internal static unsafe class AppSessionNative
     private static extern bool SetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, int kind, byte[] information, uint size);
 
     private const uint Delete = 0x00010000, ReadAttributes = 0x80, WriteAttributes = 0x100, ShareAll = 7, OpenExisting = 3, AsItIs = 0x02000000 | 0x00200000;   // backup semantics, and a link opened as the link
-    private const int BasicInfo = 0, DispositionInfo = 4, DispositionInfoEx = 21;
+    private const int BasicInfo = 0, StandardInfo = 1, DispositionInfo = 4, DispositionInfoEx = 21;
 
     /// <summary>
     /// Removes the name <paramref name="path"/> on Windows though the file is marked read only, without changing
