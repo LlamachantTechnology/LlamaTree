@@ -173,10 +173,20 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
     }
 
     /// <summary>The temporary store's id of the pages with <paramref name="digest"/>; null when it holds none.</summary>
+    /// <remarks>
+    /// Pages are found by their digest, since the store makes its own ids: where this store does not know the id, every entry of
+    /// the temporary store is opened to ask what it is, which costs as much as the store is large. So it is done once for a digest:
+    /// pages that were not there are not looked for again by this store until it puts pages itself (<see cref="Save"/>). Pages another
+    /// window put meanwhile under that digest are then not found here, and are read from GitHub once more: that is all it costs.
+    /// </remarks>
     private string? IdOf(string digest)
     {
         string? known;
-        lock (ids) ids.TryGetValue(digest, out known);
+        lock (ids)
+        {
+            ids.TryGetValue(digest, out known);
+            if (known == null && missing.Contains(digest)) return null;
+        }
         try
         {
             if (known != null && Temp.Find(known)?.Digest == digest) return known;
@@ -185,13 +195,20 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
         var found = Held().FirstOrDefault(e => e.Digest == digest)?.Id;
         lock (ids)
         {
-            if (found == null) ids.Remove(digest);
+            if (found == null)
+            {
+                ids.Remove(digest);
+                if (missing.Count >= 1000) missing.Clear();
+                missing.Add(digest);
+            }
             else ids[digest] = found;
         }
         return found;
     }
 
     /// <summary>The pull request the pages in an entry say they are of; null when it can't be read as pages.</summary>
+    private readonly HashSet<string> missing = new(StringComparer.Ordinal);   // digests looked for in the whole store and not found (under the lock on ids)
+
     private string? ScopeOf(string id)
     {
         try
@@ -278,6 +295,7 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
                 lock (ids)
                 {
                     if (id != null) ids[digest] = id;
+                    missing.Clear();   // pages were put: what was not there may be now
                 }
             }
             lock (ids)

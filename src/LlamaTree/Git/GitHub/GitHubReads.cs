@@ -592,7 +592,8 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             var jobs = new List<GitHubJob>();
             if (listedRuns.Count > options.MaxRuns)
                 actions.Add(new(PrSourceState.Truncated, "runLimit", "Workflow runs were not all read: there are more of them than one reading reads the goes and jobs of.", []));
-            foreach (var listed in listedRuns.Take(options.MaxRuns))
+            // Of more runs than are read, the newest: by when each was made and then by its number, never by where the list had it.
+            foreach (var listed in listedRuns.OrderByDescending(r => r.CreatedAt ?? DateTime.MinValue).ThenByDescending(r => GitHubSubjects.Number(r.RunId)).Take(options.MaxRuns))
             {
                 SameHead(listed.Commit, "A workflow run");
                 if (!long.TryParse(listed.RunId, NumberStyles.None, CultureInfo.InvariantCulture, out var runId)) continue;
@@ -712,7 +713,9 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             ];
             string[] bound = [PrSource.Threads, PrSource.ReviewComments, PrSource.Conversation, PrSource.Reviews, PrSource.Actions];
             var subjects = GitHubSubjects.Of(threads.Where(t => !t.Id.StartsWith("comment:", StringComparison.Ordinal)).Select(t => t.Id), comments.Select(c => c.Id), talk.Select(c => c.Id), reviews.Select(r => r.Id),
-                listedRuns.Select(r => r.RunId), sources.Where(s => bound.Contains(s.Source) && s.State != PrSourceState.Complete).Select(s => s.Source));
+                // The runs' ids are all there are when the list of them was read whole, also where not every run's goes and jobs were read.
+                listedRuns.Select(r => r.RunId), sources.Where(s => bound.Contains(s.Source) && (s.Source == PrSource.Actions ? !runsRead.Whole : s.State != PrSourceState.Complete)).Select(s => s.Source))
+                with { PullRequest = sources.Any(s => s.Source == PrSource.Pull && s.State == PrSourceState.Complete) ? request.Link.NodeId : null };
             var observation = new PrObservation(pull, checkRuns, suites, annotations, statuses, attempts, jobs, reviews, comments, talk, threads, policy, project, details) { Link = request.Link.Fingerprint, Cuts = cuts, Subjects = subjects };
 
             // Kept under the reading's number: when a later reading was kept already, this one came late and is not gone by.

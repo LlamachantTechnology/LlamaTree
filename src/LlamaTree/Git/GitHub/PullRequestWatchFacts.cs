@@ -186,13 +186,35 @@ internal sealed record PrSubjectsLeftOut(string Kind, int AtLeast);
 /// <param name="Refused">The journal's code where it refused a kind; null when it refused none.</param>
 internal sealed record PrWatchSubjects(IReadOnlyList<string> Kept, IReadOnlyList<string> NotReplaced, IReadOnlyList<PrSubjectsLeftOut> LeftOut, string? Refused)
 {
+    /// <summary>What a reading has ids of (<see cref="PrSubjectKind"/>) that the journal has no set for: read, and given to no one.</summary>
     public IReadOnlyList<string> NoPlace { get; init; } = [];
-    public string? Why => null;
+
+    /// <summary>
+    /// What a person is told of it, in LlamaTree's own words; null when every kind was kept whole. What was left out, what was
+    /// not replaced and why, and that the journal refused: each says what it means for replying and for running again.
+    /// </summary>
+    public string? Why
+    {
+        get
+        {
+            var said = new List<string>();
+            foreach (var left in LeftOut)
+                said.Add($"Of what was read ({left.Kind}), at least {left.AtLeast.ToString(System.Globalization.CultureInfo.InvariantCulture)} could not be kept for acting on: the journal keeps {WatchSubjects.Max.ToString(System.Globalization.CultureInfo.InvariantCulture)} of a kind (unresolved threads first, then the newest). Nothing is done to the ones left out until a later reading has them among those.");
+            if (Refused != null) said.Add($"The journal did not take what this reading read ({Refused}), so what may be acted on is what an earlier reading had.");
+            else if (NotReplaced.Count > 0) said.Add($"Not all was read this time ({string.Join(", ", NotReplaced)}), so what may be acted on there is what the last whole reading had.");
+            return said.Count == 0 ? null : string.Join(" ", said);
+        }
+    }
 }
 
+/// <summary>
+/// The kinds of thing a reading has ids of, in the watch's own words. Which set of the journal's each goes into is said in one
+/// place (<see cref="PullRequestWatch.JournalKind"/>), so a kind the journal splits or adds is one line there.
+/// </summary>
 internal static class PrSubjectKind
 {
     public const string Thread = "thread", ReviewComment = "reviewComment", ConversationComment = "conversationComment", Run = "run";
+    /// <summary>The pull request itself, by its node id: what a comment on the conversation is addressed to.</summary>
     public const string PullRequest = "pullRequest";
 }
 

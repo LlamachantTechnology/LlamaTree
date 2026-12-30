@@ -485,16 +485,24 @@ internal sealed record GitHubSubjects(IReadOnlyList<string> Threads, IReadOnlyLi
     /// <summary>Whether these are all the ids there are: every source they come from was read whole, and none was cut at <see cref="Max"/>.</summary>
     public bool Whole => NotWhole.Count == 0 && Capped.Count == 0;
 
+    /// <summary>An id as the number it is; below every number when it is none.</summary>
+    internal static long Number(string id) => long.TryParse(id, System.Globalization.NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : -1;
+
+    /// <summary>
+    /// Runs are kept newest first by their own number, which GitHub counts up, and never by where its list had them (that it lists
+    /// the newest first is UNVERIFIED, and nothing here stands on it). The other kinds are kept as listed, the oldest first, and of
+    /// more than <see cref="Max"/> the last listed stay (that those lists begin with the oldest is UNVERIFIED too).
+    /// </summary>
     public static GitHubSubjects Of(IEnumerable<string> threads, IEnumerable<string> reviewComments, IEnumerable<string> conversation, IEnumerable<string> reviews, IEnumerable<string> runs, IEnumerable<string> notWhole)
     {
         var capped = new List<string>();
-        IReadOnlyList<string> Some(IEnumerable<string> ids, string kind)
+        IReadOnlyList<string> Some(IEnumerable<string> ids, string kind, bool byNumber = false)
         {
             var all = ids.Distinct(StringComparer.Ordinal).ToList();
             if (all.Count > Max) capped.Add(kind);
-            return [.. all.TakeLast(Max)];   // the newest: GitHub lists the oldest first
+            return byNumber ? [.. all.OrderByDescending(Number).ThenByDescending(id => id, StringComparer.Ordinal).Take(Max)] : [.. all.TakeLast(Max)];
         }
-        return new(Some(threads, "threads"), Some(reviewComments, "reviewComments"), Some(conversation, "conversation"), Some(reviews, "reviews"), Some(runs, "runs"), [.. notWhole], capped);
+        return new(Some(threads, "threads"), Some(reviewComments, "reviewComments"), Some(conversation, "conversation"), Some(reviews, "reviews"), Some(runs, "runs", byNumber: true), [.. notWhole], capped);
     }
 }
 
