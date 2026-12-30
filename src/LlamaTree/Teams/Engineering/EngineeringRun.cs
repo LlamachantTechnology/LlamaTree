@@ -948,6 +948,15 @@ internal sealed class EngineeringRun
     /// </summary>
     public Dictionary<string, EngineeringReceipt> Receipts { get; set; } = [];
 
+    /// <summary>
+    /// What the run keeps of a linked pull request, of the scenarios approved for its running application with what was
+    /// seen of them, and of the runs started to repair what it published: by reference only, and changed only through
+    /// <see cref="ReferenceCommand"/>s in the run's own turn. Null on a run nothing of the kind was set up for, and so on
+    /// every run kept before this was: it is then not written at all, asked nothing, and given credit for nothing.
+    /// (Format 4, like the fields above; the part has a version of its own, <see cref="RunReferences.CurrentVersion"/>.)
+    /// </summary>
+    public RunReferences? References { get; set; }
+
     /// <summary>What an answer to <paramref name="actor"/>'s request <paramref name="requestId"/> is kept under.</summary>
     public static string ReceiptKey(string actor, string requestId) => actor + "|" + requestId;
 

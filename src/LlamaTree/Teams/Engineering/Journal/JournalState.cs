@@ -1,0 +1,300 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using LlamaTree.Teams.Engineering.ApplicationTests;
+using LlamaTree.Teams.Engineering.Facts;
+using LlamaTree.Teams.Engineering.PullRequests;
+
+namespace LlamaTree.Teams.Engineering.Journal;
+
+/// <summary>Why the journal didn't do what was asked. An agent or the host can act on the word; the answer's message says it for a person.</summary>
+internal static class JournalCode
+{
+    /// <summary>Another window or process has the journal's file this moment, and kept it longer than this one waits.</summary>
+    public const string Busy = "busy";
+    /// <summary>The journal's folder or file can't be written here.</summary>
+    public const string Denied = "denied";
+    /// <summary>The change couldn't be kept, so it wasn't made as far as this caller may go by: read the journal before doing anything again.</summary>
+    public const string NotSaved = "not_saved";
+    /// <summary>A newer LlamaTree wrote the journal. It is read by nobody older and written by nobody older.</summary>
+    public const string Newer = "newer_journal";
+    /// <summary>Neither the journal nor the copy before it can be read. Nothing is written until a person says to start afresh.</summary>
+    public const string Damaged = "damaged";
+    /// <summary>The journal has changed since the revision the caller read.</summary>
+    public const string StaleRevision = "stale_revision";
+    /// <summary>The request id was used before for something else.</summary>
+    public const string RequestReused = "request_reused";
+    /// <summary>Someone else holds the lease, and it hasn't run out.</summary>
+    public const string LeaseHeld = "lease_held";
+    /// <summary>The lease the caller acts under is no longer its own: it ran out and another took it, or it was given back.</summary>
+    public const string LeaseLost = "lease_lost";
+    /// <summary>What was given isn't a whole record, or isn't one the journal keeps.</summary>
+    public const string Invalid = "invalid";
+    /// <summary>Nothing is kept under that id.</summary>
+    public const string Unknown = "unknown";
+    /// <summary>The id is kept already for something else: the same id with other contents is never taken for the same thing.</summary>
+    public const string Conflict = "conflict";
+    /// <summary>It can't go from where it stands to there. For a dispatch or a start that was already noted: it is never noted, or done, a second time.</summary>
+    public const string WrongState = "wrong_state";
+    /// <summary>A repair for the same pull request and head that overlaps this one is still outstanding.</summary>
+    public const string Outstanding = "outstanding";
+    /// <summary>What came is older than what is kept (a reading that arrived after a later one).</summary>
+    public const string Late = "late";
+    /// <summary>The journal holds as much as it may.</summary>
+    public const string Full = "full";
+    /// <summary>What was given has the shape of a credential. None is ever kept here.</summary>
+    public const string Sensitive = "sensitive";
+}
+
+/// <summary>What the journal answered: done, or refused with a <see cref="JournalCode"/> and why in words.</summary>
+/// <param name="Revision">The journal's revision once this was answered.</param>
+/// <param name="Replayed">Whether this is what is kept already (the same request sent again, the same record reserved again): nothing was changed for it.</param>
+/// <param name="Subject">The id of what the answer is about: for something kept already, the id it is kept under.</param>
+/// <param name="Lease">For a lease that was taken or renewed: what to act under from now.</param>
+internal sealed record JournalAnswer(bool Ok, string? Code, string? Message, long Revision, bool Replayed = false, string? Subject = null, JournalLease? Lease = null);
+
+/// <summary>A lease as its holder keeps it: the name, who holds it, and the number it was given out under, which no other holding of any lease ever has.</summary>
+internal sealed record JournalLease(string Name, string Holder, long Epoch);
+
+/// <summary>How a change is asked for.</summary>
+/// <param name="Actor">Who asks, as LlamaTree knows them; with <paramref name="RequestId"/>, the same request sent again is answered as it was and changes nothing, and the same id with other contents is refused.</param>
+/// <param name="Expected">The revision the caller read: the change is made only while the journal is still at it.</param>
+/// <param name="Under">The lease the caller acts under: the change is made only while that lease is still its own.</param>
+internal sealed record JournalWrite(string? Actor = null, string? RequestId = null, long? Expected = null, JournalLease? Under = null);
+
+/// <summary>A lease as the journal keeps it.</summary>
+/// <param name="Renewals">How many times its holder has renewed it: with <paramref name="Epoch"/>, what someone waiting watches for a sign of life.</param>
+/// <param name="RenewedAt">When it was taken or last renewed, by the holder's clock. Only gone by when nobody has watched it for its whole length.</param>
+internal sealed record LeaseEntry(string Name, string Holder, long Epoch, long Renewals, DateTime RenewedAt, int TtlSeconds);
+
+/// <summary>Whether a linked pull request is read.</summary>
+internal static class WatchState
+{
+    public const string Watching = "watching", Paused = "paused";
+    /// <summary>Reading stopped (unlinked, closed, access lost): <see cref="WatchEntry.Why"/> says which. Kept, so that when it stopped is known.</summary>
+    public const string Stopped = "stopped";
+    public static readonly IReadOnlyList<string> All = [Watching, Paused, Stopped];
+}
+
+/// <summary>A pull request the person linked, and whether it is read.</summary>
+/// <param name="State">A <see cref="WatchState"/>.</param>
+/// <param name="Policy">A <see cref="PrPolicy"/>: how much may be done about it.</param>
+/// <param name="Why">Why it is paused or stopped, in words; null while it is watched.</param>
+internal sealed record WatchEntry(PrLink Link, string State, string Policy, string? Why);
+
+/// <summary>Where a reading got to: an opaque value from the host (a validator, a page's cursor) with the number of the reading it came from.</summary>
+internal sealed record CursorEntry(string Name, long Sequence, string Value);
+
+/// <summary>Where one go of a driver at a scenario stands.</summary>
+internal static class InvocationState
+{
+    /// <summary>Kept, with the id the go will have: nothing was started.</summary>
+    public const string Reserved = "reserved";
+    /// <summary>The go was started. Noted before it is: found so after a restart, it was interrupted and is never started again under this reservation.</summary>
+    public const string Started = "started";
+    /// <summary>It ended, and its evidence is named.</summary>
+    public const string Finished = "finished";
+    /// <summary>It didn't end, or whether it was started isn't known: <see cref="AppInvocation.Why"/> says. It says nothing of the application.</summary>
+    public const string Interrupted = "interrupted";
+    public static readonly IReadOnlyList<string> All = [Reserved, Started, Finished, Interrupted];
+}
+
+/// <summary>
+/// One go of a driver at one scenario, reserved before it is started: for exactly one run, task, go at the task,
+/// purpose, commit and approved scenario, and which go at that it is. The same need reserved again is this
+/// reservation (<see cref="Need"/>), so two windows asking for the same thing start it once.
+/// </summary>
+/// <param name="Reservation">The host's id for the reservation.</param>
+/// <param name="InvocationId">The id the driver's go has (<see cref="AppEvidence.InvocationId"/>).</param>
+/// <param name="Purpose">A <see cref="CheckPurpose"/>.</param>
+/// <param name="Spec">The scenario's <see cref="AppSpec.Digest"/> as approved.</param>
+/// <param name="Go">Which go at this need, from 1: a go that was interrupted is followed by another reservation, with the next number.</param>
+/// <param name="State">An <see cref="InvocationState"/>.</param>
+/// <param name="EvidenceId">For a finished go: its evidence, with <paramref name="Evidence"/> the evidence's fingerprint.</param>
+/// <param name="Why">For an interrupted go: why, in words.</param>
+internal sealed record AppInvocation(string Reservation, string InvocationId, string RunId, string TaskId, string AttemptId, string Purpose, string Commit, string Scenario, int ScenarioVersion, string Spec,
+    string? LandingId, int Go, string State, string? EvidenceId, string? Evidence, string? Why)
+{
+    public const string Record = "appInvocation";
+
+    /// <summary>What keeps this from being a whole reservation, in words; null when it is one.</summary>
+    public string? Problem =>
+        !FactRules.Id(Reservation) || !FactRules.Id(InvocationId) || !FactRules.Id(RunId) || !FactRules.Id(TaskId) || !FactRules.Id(AttemptId) ? "The reservation, the driver's go, the run, the task and the go at the task are each named by an id."
+        : !CheckPurpose.All.Contains(Purpose) ? $"\"{Purpose}\" is not something a go is for."
+        : !GitIds.Full(Commit) ? "The commit is not a full object id: a short name or a branch is not an identity."
+        : !FactRules.Name(Scenario) || ScenarioVersion <= 0 || !Canonical.IsDigest(Spec) ? "The scenario is named with a version of 1 or more and by its digest as approved."
+        : LandingId != null && !FactRules.Id(LandingId) ? "The landing is not named by its id."
+        : Purpose == CheckPurpose.Landing != (LandingId != null) ? "Which landing it is of is said exactly for a go at what would land."
+        : Go <= 0 ? "Which go it is has to be 1 or more."
+        : !InvocationState.All.Contains(State) ? $"\"{State}\" is not somewhere a go stands."
+        : State == InvocationState.Finished != (EvidenceId != null) || EvidenceId == null != (Evidence == null) ? "A go's evidence is named, by its id and its fingerprint, exactly when it is finished."
+        : EvidenceId != null && (!FactRules.Id(EvidenceId) || !Canonical.IsDigest(Evidence)) ? "The evidence is named by its id and its fingerprint."
+        : State == InvocationState.Interrupted != (Why != null) ? "Why it was interrupted is said exactly when it was."
+        : Why != null && !FactRules.Words(Why) ? "Why it was interrupted is not said in words."
+        : null;
+
+    private JsonObject Needed() => new()
+    {
+        ["run"] = RunId, ["task"] = TaskId, ["attempt"] = AttemptId, ["purpose"] = Purpose, ["commit"] = Commit, ["scenario"] = Scenario, ["scenarioVersion"] = ScenarioVersion, ["spec"] = Spec,
+        ["landingId"] = LandingId, ["go"] = Go,
+    };
+
+    /// <summary>A digest of what the go is needed for, and of nothing that happened since: the same need asked for again comes to the same.</summary>
+    public string Need => Canonical.Digest(Record + ".need", Needed());
+
+    public JsonObject ToJson()
+    {
+        var o = Needed();
+        o["reservation"] = Reservation;
+        o["invocation"] = InvocationId;
+        o["state"] = State;
+        o["evidenceId"] = EvidenceId;
+        o["evidence"] = Evidence;
+        o["why"] = Why;
+        return o;
+    }
+
+    public static AppInvocation Read(FactObject o)
+    {
+        var invocation = new AppInvocation(o.Text("reservation"), o.Text("invocation"), o.Text("run"), o.Text("task"), o.Text("attempt"), o.Text("purpose"), o.Text("commit"), o.Text("scenario"),
+            o.Int("scenarioVersion", int.MinValue), o.Text("spec"), o.TextOrNull("landingId"), o.Int("go", int.MinValue), o.Text("state"), o.TextOrNull("evidenceId"), o.TextOrNull("evidence"), o.TextOrNull("why"));
+        return invocation.Problem is { } problem ? throw o.NotWhole(problem) : invocation;
+    }
+}
+
+/// <summary>An answer already given, kept so that the same request sent again gets it and changes nothing. What was asked is kept as a digest only.</summary>
+/// <param name="Body">A digest of what was asked.</param>
+/// <param name="Subject">What the answer was about.</param>
+/// <param name="Revision">The journal's revision once it was answered.</param>
+internal sealed record JournalReceipt(string Actor, string RequestId, string Body, string? Subject, long Revision);
+
+/// <summary>
+/// Everything the journal of one project holds at one revision. Never changed: a change is another state, written
+/// whole in place of this one.
+/// </summary>
+/// <param name="Revision">Goes up by one with every change that was kept.</param>
+/// <param name="Epoch">The number the last lease was given out under. Only ever goes up, also when a lease is given back.</param>
+/// <param name="Recovered">Null, or what was done when the journal was last brought back from the copy before it, in words: what that copy could not know was marked unknown, never assumed.</param>
+internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<LeaseEntry> Leases, IReadOnlyList<WatchEntry> Watches, IReadOnlyList<CursorEntry> Cursors, IReadOnlyList<RepairIntent> Repairs,
+    IReadOnlyList<ActionIntent> Actions, IReadOnlyList<AppInvocation> Invocations, IReadOnlyList<JournalReceipt> Receipts, string? Recovered)
+{
+    /// <summary>What the file says it is, so that no other JSON file is ever taken for a journal.</summary>
+    public const string Kind = "llamatree-engineering-journal";
+
+    /// <summary>The most of each thing a journal holds. A change that would go over is refused (<see cref="JournalCode.Full"/>); receipts alone are dropped oldest first.</summary>
+    public const int MaxLeases = 50, MaxWatches = 200, MaxCursors = 2000, MaxRepairs = 1000, MaxActions = 1000, MaxInvocations = 2000, MaxReceipts = 1000;
+
+    /// <summary>The longest name of a lease or a cursor, and the longest value of a cursor.</summary>
+    public const int MaxName = 200, MaxValue = 1000;
+
+    public static readonly JournalState Empty = new(0, 0, [], [], [], [], [], [], [], null);
+
+    public LeaseEntry? Lease(string name) => Leases.FirstOrDefault(l => l.Name == name);
+    public WatchEntry? Watch(string link) => Watches.FirstOrDefault(w => w.Link.Fingerprint == link);
+    public CursorEntry? Cursor(string name) => Cursors.FirstOrDefault(c => c.Name == name);
+    public RepairIntent? Repair(string intentId) => Repairs.FirstOrDefault(r => r.IntentId == intentId);
+    public ActionIntent? Action(string operationId) => Actions.FirstOrDefault(a => a.OperationId == operationId);
+    public AppInvocation? Invocation(string reservation) => Invocations.FirstOrDefault(i => i.Reservation == reservation);
+
+    /// <summary>
+    /// What was left unfinished, each with the one thing that may be done about it next (a <see cref="JournalNext"/>):
+    /// worked out from what is kept, before anything is done again.
+    /// </summary>
+    public IReadOnlyList<(string Kind, string Id, string Next)> Unfinished() =>
+    [
+        .. Repairs.Where(r => r.Outcome == RepairOutcome.Reserved).Select(r => (RepairIntent.Record, r.IntentId, JournalNext.FindOrStartChild)),
+        .. Actions.Where(a => JournalNext.Of(a) != JournalNext.Nothing).Select(a => (ActionIntent.Record, a.OperationId, JournalNext.Of(a))),
+        .. Invocations.Where(i => i.State is InvocationState.Reserved or InvocationState.Started).Select(i => (AppInvocation.Record, i.Reservation, i.State == InvocationState.Reserved ? JournalNext.Start : JournalNext.MarkInterrupted)),
+    ];
+
+    private static JsonArray Sorted<T>(IEnumerable<T> items, Func<T, string> key, Func<T, JsonNode> write) => new([.. items.OrderBy(key, StringComparer.Ordinal).Select(write)]);
+
+    /// <summary>As it is kept, but for its digest: every property written, what is absent as null, every list in one order.</summary>
+    private JsonObject Said() => new()
+    {
+        ["schema"] = EngineeringJournal.Version, ["journal"] = Kind, ["revision"] = Revision, ["epoch"] = Epoch, ["recovered"] = Recovered,
+        ["leases"] = Sorted(Leases, l => l.Name, l => new JsonObject
+        {
+            ["name"] = l.Name, ["holder"] = l.Holder, ["epoch"] = l.Epoch, ["renewals"] = l.Renewals, ["renewedAt"] = FactRules.Time(l.RenewedAt), ["ttlSeconds"] = l.TtlSeconds,
+        }),
+        ["watches"] = Sorted(Watches, w => w.Link.Fingerprint, w => new JsonObject { ["link"] = w.Link.ToJson(), ["state"] = w.State, ["policy"] = w.Policy, ["why"] = w.Why }),
+        ["cursors"] = Sorted(Cursors, c => c.Name, c => new JsonObject { ["name"] = c.Name, ["sequence"] = c.Sequence, ["value"] = c.Value }),
+        ["repairs"] = Sorted(Repairs, r => r.IntentId, r => r.ToJson()),
+        ["actions"] = Sorted(Actions, a => a.OperationId, a => a.ToJson()),
+        ["invocations"] = Sorted(Invocations, i => i.Reservation, i => i.ToJson()),
+        // In the order they were given: the oldest are the first to go.
+        ["receipts"] = new JsonArray([.. Receipts.Select(r => (JsonNode)new JsonObject { ["actor"] = r.Actor, ["requestId"] = r.RequestId, ["body"] = r.Body, ["subject"] = r.Subject, ["revision"] = r.Revision })]),
+    };
+
+    /// <summary>The file's text: what it holds, and a digest of that (<see cref="Canonical.Digest"/>), by which a file that was cut short or changed by hand is known.</summary>
+    public string ToText()
+    {
+        var o = Said();
+        o["digest"] = Canonical.Digest(Kind, o);
+        return o.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    /// <summary>A part of the journal that is a record of its own, as the text that record reads.</summary>
+    private static string Raw(FactObject part)
+    {
+        var o = new JsonObject();
+        foreach (var p in part.Rest()) o[p.Name] = JsonNode.Parse(p.Value.GetRawText());
+        return o.ToJsonString();
+    }
+
+    /// <summary>A record kept inside the journal: one a newer LlamaTree wrote makes the whole journal a newer one, and any other that can't be read makes it one that isn't whole.</summary>
+    private static T Part<T>(FactObject at, FactRead<T> read) where T : class =>
+        read.Value ?? throw (read.Problem == FactProblem.Newer ? new FactRefused(FactProblem.Newer, read.Why!) : at.NotWhole(read.Why!));
+
+    /// <summary>The journal kept as <paramref name="json"/>, or why it isn't read: <see cref="FactProblem.Newer"/> for one a newer LlamaTree wrote, anything else for one that isn't whole.</summary>
+    public static FactRead<JournalState> Read(string? json) => FactObject.Read(json, "The engineering journal", EngineeringJournal.Version, o =>
+    {
+        if (o.Text("journal") != Kind) throw o.NotWhole("It doesn't say it is an engineering journal.");
+        var (revision, epoch, recovered) = (o.Long("revision"), o.Long("epoch"), o.TextOrNull("recovered"));
+        var leases = o.List("leases", l => new LeaseEntry(l.Text("name", MaxName), l.Text("holder", MaxName), l.Long("epoch", 1), l.Long("renewals"), l.Time("renewedAt"), l.Int("ttlSeconds", 1, EngineeringJournal.MaxLeaseSeconds)));
+        var watches = o.List("watches", w =>
+        {
+            var (state, policy, why) = (w.Text("state"), w.Text("policy"), w.TextOrNull("why"));
+            if (!WatchState.All.Contains(state) || !PrPolicy.All.Contains(policy)) throw w.NotWhole("A watch says a state or a policy there isn't.");
+            var link = w.Object("link");
+            return new WatchEntry(Part(link, PrLink.Read(Raw(link))), state, policy, why);
+        });
+        var cursors = o.List("cursors", c => new CursorEntry(c.Text("name", MaxName), c.Long("sequence"), c.Text("value", MaxValue)));
+        var repairs = o.List("repairs", r => Part(r, RepairIntent.Read(Raw(r))));
+        var actions = o.List("actions", a => Part(a, ActionIntent.Read(Raw(a))));
+        var invocations = o.List("invocations", AppInvocation.Read);
+        var receipts = o.List("receipts", r => new JournalReceipt(r.Text("actor", MaxName), r.Text("requestId", MaxName), r.Text("body", 80), r.TextOrNull("subject"), r.Long("revision")));
+        var digest = o.Text("digest", 80);
+        var state = new JournalState(revision, epoch, leases, watches, cursors, repairs, actions, invocations, receipts, recovered);
+        // What it holds, written again in the one form, must come to the digest kept with it: a file that parses and was cut, joined or edited doesn't.
+        var said = state.Said();
+        if (Canonical.Digest(Kind, said) != digest) throw new FactRefused(FactProblem.Fingerprint, "The engineering journal doesn't hold what its digest was made of: it was cut short or changed since it was written.");
+        var twice = FactRules.Twice(leases, l => l.Name) ?? FactRules.Twice(watches, w => w.Link.Fingerprint) ?? FactRules.Twice(cursors, c => c.Name) ?? FactRules.Twice(repairs, r => r.IntentId)
+            ?? FactRules.Twice(actions, a => a.OperationId) ?? FactRules.Twice(invocations, i => i.Reservation);
+        if (twice != null) throw o.NotWhole($"{twice} is kept twice.");
+        return state;
+    });
+}
+
+/// <summary>The one thing that may be done next about something left unfinished.</summary>
+internal static class JournalNext
+{
+    /// <summary>Nothing: it is settled.</summary>
+    public const string Nothing = "nothing";
+    /// <summary>An action that was kept and never noted as sent: note it as sent (<see cref="EngineeringJournal.Dispatching"/>), and only when that was kept, send it.</summary>
+    public const string Send = "send";
+    /// <summary>An action that was noted as sent, or of which that isn't known: read the host first. It is never sent again on what is kept alone.</summary>
+    public const string ReadBack = "readBack";
+    /// <summary>A repair that was reserved: look for the run with the id reserved for it, and start that run only if there is none.</summary>
+    public const string FindOrStartChild = "findOrStartChild";
+    /// <summary>A driver's go that was reserved: note it as started (<see cref="EngineeringJournal.BeginInvocation"/>), and only when that was kept, start it.</summary>
+    public const string Start = "start";
+    /// <summary>A driver's go that was noted as started and has no end: it was interrupted. Say so; another go needs a reservation of its own.</summary>
+    public const string MarkInterrupted = "markInterrupted";
+
+    public static string Of(ActionIntent action) => action.Status switch
+    {
+        DispatchStatus.Prepared => Send,
+        DispatchStatus.Dispatched or DispatchStatus.Unknown => ReadBack,
+        _ => Nothing,
+    };
+}

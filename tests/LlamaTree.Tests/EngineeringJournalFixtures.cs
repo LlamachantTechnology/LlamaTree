@@ -1,0 +1,250 @@
+using LlamaTree.Teams.Engineering;
+using LlamaTree.Teams.Engineering.ApplicationTests;
+using LlamaTree.Teams.Engineering.Journal;
+using LlamaTree.Teams.Engineering.PullRequests;
+
+namespace LlamaTree.Tests;
+
+/// <summary>
+/// Two clocks a test moves by hand, as a machine has them: the time of day, which someone can set to anything, and
+/// the count of time passed, which only goes forward. Time passing moves both; setting the time of day moves one.
+/// </summary>
+internal sealed class JournalClock(DateTime at) : TimeProvider
+{
+    private long passed;
+
+    public DateTime Wall { get; private set; } = at;
+
+    public override DateTimeOffset GetUtcNow() => new(Wall, TimeSpan.Zero);
+    public override long GetTimestamp() => passed;
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+    /// <summary>Time passes.</summary>
+    public void Pass(TimeSpan by)
+    {
+        passed += by.Ticks;
+        Wall += by;
+    }
+
+    /// <summary>Someone sets the time of day, forwards or backwards. No time has passed.</summary>
+    public void Set(DateTime wall) => Wall = wall;
+}
+
+/// <summary>The process ending at one point: nothing after it runs, and what is on disk is all there is.</summary>
+internal sealed class Crash(string at) : Exception("The process ended " + at + ".");
+
+/// <summary>
+/// The points at which a piece of work can be cut off, counted as they are passed: before and after every file
+/// written and every file put in place, and before and after every save of a run. With <see cref="CrashAt"/>, the
+/// process ends at that point.
+/// </summary>
+internal sealed class FaultPlan
+{
+    public List<string> Points { get; } = [];
+    public int? CrashAt { get; set; }
+    /// <summary>Given a point's name: something to fail with there (a write that is denied), or null.</summary>
+    public Func<string, Exception?>? Fail { get; set; }
+    public bool Crashed { get; private set; }
+
+    public void At(string point)
+    {
+        Points.Add(point);
+        if (Points.Count - 1 == CrashAt)
+        {
+            Crashed = true;
+            throw new Crash(point);
+        }
+        if (Fail?.Invoke(point) is { } failure) throw failure;
+    }
+
+    /// <summary>For a step whose caller turns every failure into an answer (a coordinator's save): the process still ended.</summary>
+    public void ThrowIfCrashed()
+    {
+        if (Crashed) throw new Crash(Points[^1]);
+    }
+
+    /// <summary>A run's save with a point on either side of it.</summary>
+    public Func<EngineeringRun, Task> Around(EngineeringStore store) => run =>
+    {
+        At($"before save {run.RunId}");
+        store.Save(run);
+        At($"after save {run.RunId}");
+        return Task.CompletedTask;
+    };
+}
+
+/// <summary>The journal's steps on disk with a point on either side of each write and each move.</summary>
+internal sealed class FaultyFiles(FaultPlan plan) : JournalFiles
+{
+    public FaultPlan Plan { get; } = plan;
+
+    public override void Write(string path, byte[] bytes)
+    {
+        Plan.At("before write " + Path.GetFileName(path));
+        base.Write(path, bytes);
+        Plan.At("after write " + Path.GetFileName(path));
+    }
+
+    public override void Replace(string temp, string path, string? backup)
+    {
+        Plan.At("before move " + Path.GetFileName(path));
+        base.Replace(temp, path, backup);
+        Plan.At("after move " + Path.GetFileName(path));
+    }
+}
+
+/// <summary>
+/// The journal's files as another process has them: nothing of this process's own keeps it out, only the lock on
+/// the file itself, which is all two processes share.
+/// </summary>
+internal sealed class OtherProcessFiles : JournalFiles
+{
+    public override IDisposable? Lock(string path) => LockFile(path);
+}
+
+/// <summary>A host that counts what is sent to it: one branch, moved forward by a push. What a real one is asked is read back, never assumed.</summary>
+internal sealed class FakeRemote(string @ref, string at)
+{
+    public Dictionary<string, string> Refs { get; } = new() { [@ref] = at };
+    /// <summary>How many pushes reached the host.</summary>
+    public int Sends { get; private set; }
+    /// <summary>The process ends just before the push leaves, or just after the host took it.</summary>
+    public bool CrashBeforeSend { get; set; }
+    public bool CrashAfterSend { get; set; }
+    /// <summary>The host takes the push and its answer never arrives.</summary>
+    public bool LoseAnswer { get; set; }
+
+    public void Push(ActionIntent action)
+    {
+        if (CrashBeforeSend) throw new Crash("before the push was sent");
+        Sends++;
+        var old = action.Expected.Single(e => e.What == RemoteWhat.Ref && e.Name == action.Destination.Ref).Value;
+        if (Refs.GetValueOrDefault(action.Destination.Ref!) == old) Refs[action.Destination.Ref!] = action.Commit!;
+        if (CrashAfterSend) throw new Crash("after the host took the push");
+        if (LoseAnswer) throw new IOException("The connection was closed before the host answered.");
+    }
+
+    /// <summary>What the host holds for the action, when that is what the action was to make it.</summary>
+    public RemoteReceipt? Read(ActionIntent action, DateTime now) =>
+        Refs.GetValueOrDefault(action.Destination.Ref!) == action.Commit ? new RemoteReceipt(RemoteWhat.Ref, action.Destination.Ref!, action.Commit!, now) : null;
+}
+
+/// <summary>A driver that counts its goes, and keeps what each saw where evidence is kept (which is not the journal).</summary>
+internal sealed class FakeDriver
+{
+    public int Runs { get; private set; }
+    public Dictionary<string, AppEvidence> Kept { get; } = [];
+    public bool CrashBeforeRun { get; set; }
+    public bool CrashAfterRun { get; set; }
+
+    public AppEvidence Run(AppInvocation go, string runId)
+    {
+        if (CrashBeforeRun) throw new Crash("before the driver was started");
+        Runs++;
+        var evidence = FactFixtures.Evidence() with
+        {
+            EvidenceId = "evidence-" + go.InvocationId, RunId = runId, TaskId = go.TaskId, AttemptId = go.AttemptId, InvocationId = go.InvocationId, Purpose = go.Purpose, Commit = go.Commit,
+            Scenario = go.Scenario, ScenarioVersion = go.ScenarioVersion, Spec = go.Spec,
+        };
+        Kept[evidence.EvidenceId] = evidence;
+        if (CrashAfterRun) throw new Crash("after the driver ended");
+        return evidence;
+    }
+}
+
+/// <summary>What the tests of the journal share.</summary>
+internal static class Journals
+{
+    public const string Project = "project1";
+    public static readonly DateTime T0 = new(2030, 1, 15, 8, 0, 0, DateTimeKind.Utc);
+
+    public static EngineeringJournal Open(TempFolder temp, TimeProvider? clock = null, JournalFiles? files = null, TimeSpan? wait = null) => new(temp.Path, Project, clock, files, wait);
+
+    public static JournalAnswer Ok(JournalAnswer answer)
+    {
+        Assert.True(answer.Ok, answer.Code + ": " + answer.Message);
+        return answer;
+    }
+
+    /// <summary>The answer was a refusal with <paramref name="code"/>, said in words too.</summary>
+    public static JournalAnswer Refused(string code, JournalAnswer answer)
+    {
+        Assert.False(answer.Ok);
+        Assert.Equal(code, answer.Code);
+        Assert.False(string.IsNullOrWhiteSpace(answer.Message));
+        return answer;
+    }
+
+    public static EngineeringResult Ok(EngineeringResult result)
+    {
+        Assert.True(result.Ok, result.Code + ": " + result.Message);
+        return result;
+    }
+
+    public static EngineeringResult Refused(string code, EngineeringResult result)
+    {
+        Assert.False(result.Ok);
+        Assert.Equal(code, result.Code);
+        Assert.False(string.IsNullOrWhiteSpace(result.Message));
+        return result;
+    }
+
+    public static EngineeringScheduler Scheduler(int from = 0)
+    {
+        var (n, h) = (from, from);
+        return new EngineeringScheduler(() => "t" + ++n, () => "h" + ++h);
+    }
+
+    /// <summary>A run with someone who writes, someone who reviews and has a place already, and a plan of one task under way.</summary>
+    public static EngineeringRun NewRun(string id = "run1") => new()
+    {
+        RunId = id, LeadSessionId = "lead", BaseCommit = FactFixtures.Evidence().Base,
+        Roles = [new EngineeringRole { Id = "writer", Title = "Writer", Writes = true, Max = 2 }, new EngineeringRole { Id = "reviewer", Title = "Reviewer", Reviews = true }],
+        Workers = [new EngineeringWorker { Id = "designer", RoleId = "reviewer" }],
+    };
+
+    public static PlanProposal Plan(params string[] keys) => new()
+    {
+        Tasks = [.. keys.Select(k => new PlannedTask { Key = k, Title = "Do " + k, AllowedRoleIds = ["writer"], WriteScopes = [k + "/"], Acceptance = [k + " works"] })],
+    };
+
+    /// <summary>The go under way at the task called <paramref name="key"/>.</summary>
+    public static EngineeringAttempt Go(EngineeringRun run, string key = "a") => run.Attempt(run.Tasks.Single(t => t.Key == key).CurrentAttemptId)!;
+
+    /// <summary>The booking scenario as approved, by reference.</summary>
+    public static ScenarioRef Scenario(Func<AppSpec, AppSpec>? change = null)
+    {
+        var spec = FactFixtures.Spec(FactFixtures.PinnedSpec);
+        var (reference, problem) = ScenarioRef.Of(change?.Invoke(spec) ?? spec);
+        Assert.True(reference != null, problem);
+        return reference!;
+    }
+
+    /// <summary>Evidence of the booking scenario for the go under way in <paramref name="run"/>, by reference.</summary>
+    public static AppEvidenceRef Evidence(EngineeringRun run, Func<AppEvidence, AppEvidence>? change = null, string key = "a")
+    {
+        var go = Go(run, key);
+        var evidence = FactFixtures.Evidence() with { RunId = run.RunId, TaskId = go.TaskId, AttemptId = go.AttemptId, Spec = Scenario().Digest };
+        var (reference, problem) = AppEvidenceRef.Of(change?.Invoke(evidence) ?? evidence);
+        Assert.True(reference != null, problem);
+        return reference!;
+    }
+
+    /// <summary>A reservation of one go of the driver at the booking scenario, for the go under way in <paramref name="run"/>.</summary>
+    public static AppInvocation Invocation(EngineeringRun run, string reservation = "reservation-app-1", string invocation = "invocation-1", int go = 1)
+    {
+        var (attempt, evidence) = (Go(run), FactFixtures.Evidence());
+        return new AppInvocation(reservation, invocation, run.RunId, attempt.TaskId, attempt.AttemptId, CheckPurpose.Candidate, evidence.Commit, evidence.Scenario, evidence.ScenarioVersion, Scenario().Digest,
+            null, go, InvocationState.Reserved, null, null, null);
+    }
+
+    /// <summary>The run kept under <paramref name="id"/>, as LlamaTree finds it when it starts again.</summary>
+    public static async Task<EngineeringCoordinator> ReopenAsync(EngineeringStore store, string id, Func<EngineeringRun, Task>? save = null)
+    {
+        var (runs, problems) = store.Load();
+        Assert.Empty(problems);
+        var coordinator = new EngineeringCoordinator(runs.Single(r => r.RunId == id), Scheduler(100), save: save ?? store.SaveAsync);
+        Ok(await coordinator.SendAsync(new Restarted()));
+        return coordinator;
+    }
+}

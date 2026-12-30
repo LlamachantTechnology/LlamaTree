@@ -293,6 +293,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         // Confirming is a step of its own, with answers of its own: kept apart from everything else the worker asks, so
         // that the id it confirms under (the hand-in's own) is no id it could have used, or may yet use, for anything else.
         ConfirmResult c => Confirming + c.WorkerId,
+        // About the run's references: from whoever the host that took the call says, which each kind then holds to those it is taken from.
+        ReferenceCommand c => c.Actor,
         _ => "app",
     };
 
@@ -411,6 +413,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Tick => Overdue(run, now),
             RaiseBudget c => Raised(run, c, now),
             BudgetHeld c => HeldForBudget(run, c),
+            ReferenceCommand c => EngineeringReferences.Apply(run, c, now),
             _ => No("unknown_command", "LlamaTree doesn't know that command."),
         };
         // Refused, and nothing to keep. A refusal about a request between tasks can leave the request changed (an
