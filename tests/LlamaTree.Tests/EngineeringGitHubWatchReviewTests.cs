@@ -342,14 +342,17 @@ public sealed partial class EngineeringGitHubWatchTests
         first.Shutdown();
         owner!.Release();
 
-        // Numbers in the journal, and nothing else of it.
+        // Numbers in the journal, who it was read as (a name that says nothing of the credential), and nothing else of it.
         var cursor = Journal().Read().State.Cursors.Single(c => c.Name.StartsWith("github.watch."));
-        Assert.Equal($"v1 {asked} 0 -", cursor.Value);
+        Assert.Matches($"^v2 {asked} 0 - credential-[0-9a-f]{{16}}$", cursor.Value);
+        Assert.DoesNotContain(FakeCredentials.Token[4..], cursor.Value);
 
         var second = Watch(out var next, new PullRequestWatchOptions { MaxRequests = asked + 5 }, window: "window-2");
         second.Start();
-        Watching(await second.RefreshAsync());   // five were left, and a reading is begun while any are
-        Assert.True(second.Requests >= 2 * asked - 2, second.Requests.ToString());
+        // Five were left: the reading that is begun sends those five and not one more, and is given up.
+        Ended(await second.RefreshAsync(), PrWatchState.Stopped, PrWatchReason.BudgetExhausted);
+        Assert.Equal((asked + 5, asked + 5), (second.Requests, (long)scene.GitHub.Seen.Count));
+        Assert.Null(second.Status.Snapshot);
         second.Shutdown();
         next!.Release();
 

@@ -50,9 +50,10 @@ internal static class GitHubText
     /// <summary>
     /// What a name of GitHub's (a check's, a status's context, a required check's) is known by, exactly as GitHub gave it:
     /// <see cref="PrCheck.DigestOfName"/>. <see cref="Line"/> takes out what doesn't show, so "test" and "test" with a letter of no
-    /// width in it show the same; their digests differ.
+    /// width in it show the same; their digests differ. Null for a name GitHub did not give: that is not known, and is never the
+    /// digest of an empty name (which is a name, and has one).
     /// </summary>
-    public static string NameDigest(string? raw) => PrCheck.DigestOfName(raw);
+    public static string? NameDigest(string? raw) => raw == null ? null : PrCheck.DigestOfName(raw);
 
     /// <summary>A word of GitHub's that is kept as it is when it is a plain one (a path, an event, a slug), else null.</summary>
     public static string? Plain(string? text, int max = 400) => text is { Length: > 0 } && text.Length <= max && text.All(c => c > ' ' && c != 0x7f) && GitHubJson.Shown(text, max) == text ? text : null;
@@ -118,7 +119,7 @@ internal static class GitHubWords
 /// <param name="Mergeable">Whether GitHub says it can be merged without conflict; null while it hasn't worked that out.</param>
 internal sealed record GitHubPullState(GitHubPull Pull, string? MergeCommit, bool? Mergeable)
 {
-    /// <summary>The pull request's description (<c>body</c>), as someone else's text: bounded, shown only, never an instruction. Null when it was not read.</summary>
+    /// <summary>The pull request's description (<c>body</c>), as someone else's text: bounded, shown only, never an instruction. Null when GitHub gave none, or gave it as something that is no text: not known, which is not an empty one.</summary>
     public GitHubBody? Body { get; init; }
 }
 
@@ -207,7 +208,7 @@ internal sealed record GitHubReviewComment(string Id, string? ReviewId, string? 
     public int? StartLine { get; init; }
     /// <summary>The side that first line is on (<c>start_side</c>): "LEFT" or "RIGHT"; null when GitHub says neither.</summary>
     public string? StartSide { get; init; }
-    /// <summary>The piece of the diff the comment was made on (<c>diff_hunk</c>), as someone else's text: bounded like a body, shown only. Null when it was not read.</summary>
+    /// <summary>The piece of the diff the comment was made on (<c>diff_hunk</c>), as someone else's text: bounded like a body, shown only. Null when GitHub gave none, or gave it as something that is no text.</summary>
     public GitHubBody? DiffHunk { get; init; }
     /// <summary>When it was written (<c>created_at</c>), in UTC; null when GitHub doesn't say.</summary>
     public DateTime? CreatedAt { get; init; }
@@ -326,9 +327,16 @@ internal sealed record PrProjectList(IReadOnlyList<string> Checks)
         || producer is { Length: > 4 and <= 24 } && (producer.StartsWith("app:", StringComparison.Ordinal) || producer.StartsWith("user:", StringComparison.Ordinal))
             && producer[(producer.IndexOf(':') + 1)..] is { Length: > 0 } id && id[0] != '0' && id.All(char.IsAsciiDigit);
 
-    /// <summary>What keeps the list from being gone by, in words; null when nothing does.</summary>
+    /// <summary>
+    /// What keeps the list from being gone by, in words of LlamaTree's own (never a name from the list); null when nothing does. A list
+    /// that expects nothing, a check with no name or with one no check is shown under, and a producer said for a check that is not
+    /// expected, said twice or of no known form are each one: such a list is never a complete source.
+    /// </summary>
     public string? Problem =>
-        Producers.Any(p => !Checks.Contains(p.Check)) ? "A producer is said for a check the list doesn't expect."
+        Checks == null || Checks.Count == 0 ? "It expects no check at all, which says nothing of a pull request."
+        : Checks.Any(string.IsNullOrWhiteSpace) ? "A check it expects has no name."
+        : Checks.Any(c => GitHubJson.Shown(c) != c) ? $"A check it expects has a name no check is shown under: one with something in it that doesn't show, a space at an end, or more than {GitHubJson.MaxTitle.ToString(CultureInfo.InvariantCulture)} characters."
+        : Producers.Any(p => !Checks.Contains(p.Check)) ? "A producer is said for a check the list doesn't expect."
         : FactRules.Twice(Producers, p => p.Check) != null ? "Two producers are said for one check."
         : Producers.Any(p => !IsProducer(p.Producer)) ? "A producer is not \"workflows\", \"app:\" with an app's number or \"user:\" with an account's number."
         : null;
@@ -433,7 +441,7 @@ internal static class GitHubReadsJson
         : GitHubAuthor.None;
 
     /// <param name="maxBody">How much of the description (<c>body</c>) is kept.</param>
-    public static GitHubPullState Pull(JsonElement o, int maxBody) => new(GitHubJson.Pull(o), Commit(o, "merge_commit_sha"), Bool(o, "mergeable")) { Body = GitHubBody.Of(SoftWord(o, "body"), maxBody) };
+    public static GitHubPullState Pull(JsonElement o, int maxBody) => new(GitHubJson.Pull(o), Commit(o, "merge_commit_sha"), Bool(o, "mergeable")) { Body = SoftWord(o, "body") is { } said ? GitHubBody.Of(said, maxBody) : null };
 
     /// <summary>A commit's parents, in git's order.</summary>
     public static IReadOnlyList<string> Parents(JsonElement o) => [.. List(o, "parents").Select(p => Commit(p, "sha") ?? throw Left("sha"))];
@@ -496,7 +504,7 @@ internal static class GitHubReadsJson
             Int(o, "line"), Int(o, "original_line"), Full(Word(o, "commit_id")), Full(Word(o, "original_commit_id")), Int(o, "position"), Int(o, "original_position"), Time(o, "updated_at"), GitHubBody.Of(Word(o, "body"), maxBody))
         {
             StartLine = SoftCount(o, "start_line"), StartSide = SoftWord(o, "start_side") is "LEFT" or "RIGHT" ? SoftWord(o, "start_side") : null,
-            DiffHunk = GitHubBody.Of(SoftWord(o, "diff_hunk"), maxBody, indented: true), CreatedAt = SoftTime(o, "created_at"),
+            DiffHunk = SoftWord(o, "diff_hunk") is { } hunk ? GitHubBody.Of(hunk, maxBody, indented: true) : null, CreatedAt = SoftTime(o, "created_at"),
         };
     }
 

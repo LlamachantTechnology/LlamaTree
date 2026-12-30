@@ -83,7 +83,15 @@ internal sealed record PrReading(string Outcome, string Reason, string Why, long
 /// for at most so many pages, requests, bytes and so long; one that wasn't read to its end, or that GitHub itself
 /// counts more of than were read, is said to be cut short, and so is one that was refused. A page read before is
 /// asked for only unless it changed, and "not changed" is gone by only for the very page that was kept: the same
-/// address, the same reader, the validator GitHub gave it, and an answer that is still what its digest says.
+/// address, the same reader, the validator GitHub gave it, and an answer that is still what its digest says. The
+/// last kept page of a list, when it is full, is asked for in full and never unless changed: that it has not changed
+/// says nothing of whether a page came after it (the same number of requests, one of them an answer in full where
+/// "not changed" would have done).
+/// </para>
+/// <para>
+/// One reading is one reader's: every request after the first is asked as whoever the first was asked as, or not at
+/// all, and a reading under which the credential changed or went is of two readers and none of it is kept
+/// (<see cref="PrReadOutcome.Moved"/>, "principal").
 /// </para>
 /// <para>Everything read is someone else's text. It is cut to a length and kept as data; nothing in it is run, followed or put into a sentence of LlamaTree's own.</para>
 /// </summary>
@@ -173,6 +181,42 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             : bytes >= options.MaxBytes ? ByteLimit
             : null;
 
+        /// <summary>Whether a kept page holds as many things as a page holds at most (or can't be told to hold fewer): then another may have come after it.</summary>
+        private static bool Full(GitHubResource resource, string body)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(body, new JsonDocumentOptions { MaxDepth = 64 });
+                var list = doc.RootElement;
+                if (resource.Items != null)
+                {
+                    if (list.ValueKind != JsonValueKind.Object || !list.TryGetProperty(resource.Items, out var inner)) return true;
+                    list = inner;
+                }
+                return list.ValueKind != JsonValueKind.Array || list.GetArrayLength() >= resource.PerPage;
+            }
+            catch (JsonException) { return true; }
+        }
+
+        /// <summary>
+        /// Holds an answer to the one reader a reading has. A request that was not sent because the credential is no longer the one
+        /// the reading began with, and an answer given to someone else, end the reading: it is of two readers. The first request has
+        /// nobody to be held to: when that one could not be asked for want of a credential store, it is a reading that failed.
+        /// </summary>
+        private void Reader(GitHubPage answer)
+        {
+            const string why = "The credential changed, or went, while the pull request was read: what was read is of two readers, and none of it is kept.";
+            if (answer.Status == GitHubClient.CredentialUnavailable)
+            {
+                requests--;   // nothing was sent
+                if (principal != null) throw new MovedException("principal", why);
+                return;
+            }
+            if (!answer.Authenticated && answer.Status is GitHubStatus.NotAllowed or GitHubStatus.NameRefused) return;
+            if (principal != null && principal != answer.Principal) throw new MovedException("principal", why);
+            principal = answer.Principal;
+        }
+
         private static string Words(string limit) => limit switch
         {
             RateLimit => "GitHub had said to stop asking for a while.",
@@ -193,9 +237,11 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             var url = next ?? resource.First;
             var have = seen.GetValueOrDefault(url) ?? kept.GetValueOrDefault(url);
             if (have != null && (have.Resource != resource.Name || have.Page != page)) have = null;
+            // The last page that was kept, and full: unchanged, it would end the list here for ever, whatever came after it. Asked for in full.
+            if (have != null && have.Next == null && !resource.Single && Full(resource, have.Body)) have = null;
             Sending();
-            var answer = await client.ReadAsync(at.Host, resource, next, have == null ? null : new GitHubCondition(have.ETag, have.Principal), ct);
-            if (answer.Authenticated || answer.Status is not (GitHubStatus.NotAllowed or GitHubStatus.NameRefused)) principal = answer.Principal;
+            var answer = await client.ReadAsync(at.Host, resource, next, have == null ? null : new GitHubCondition(have.ETag, have.Principal), ct, principal);
+            Reader(answer);
             if (answer.Status == GitHubStatus.NotModified)
             {
                 // Not changed, said to the very reader the page was kept for, of the very validator it was kept with.
@@ -206,7 +252,8 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                     return new(GitHubStatus.Ok, answer.Message, have.Body, have.Next != null && resource.Continues(have.Next) ? have.Next : null);
                 }
                 Sending();
-                answer = await client.ReadAsync(at.Host, resource, next, null, ct);
+                answer = await client.ReadAsync(at.Host, resource, next, null, ct, principal);
+                Reader(answer);
             }
             if (answer.Status == GitHubStatus.RateLimited)
             {
@@ -581,13 +628,15 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             Listed Cut(string state, string reason, string why) => new(state, reason, why, []);
             string? after = null;
             long? total = null;
+            var longer = false;
             for (var page = 1; ; page++)
             {
                 ct.ThrowIfCancellationRequested();
                 if (page > options.MaxPages) return (Cut(PrSourceState.Truncated, "pageLimit", "Review threads were not read to the end: there are more pages of them than one reading follows."), threads);
                 if (Halt() is { } halt) return (Short(new(halt, Words(halt)), what, [], page > 1), page > 1 ? threads : Unknown());
                 Sending();
-                var answer = await client.ReviewThreadsAsync(at.Host, at.Owner, at.Repo, at.Number, after, ct);
+                var answer = await client.ReviewThreadsAsync(at.Host, at.Owner, at.Repo, at.Number, after, ct, principal);
+                Reader(answer);
                 if (answer.Status == GitHubStatus.Unauthorized && !answer.Authenticated)
                 {
                     requests--;   // nothing was sent
@@ -625,6 +674,8 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                     {
                         var inside = GitHubReadsJson.Object(node, "comments");
                         IReadOnlyList<string> ids = inside is { } c ? [.. GitHubReadsJson.List(c, "nodes").Select(n => GitHubReadsJson.IdOrNull(n, "databaseId")).OfType<string>()] : [];
+                        // More comments in the thread than were given (a hundred are asked for): what the thread holds, and so its version, is not all of it.
+                        if (inside is { } given && GitHubReadsJson.Int(given, "totalCount") > ids.Count) longer = true;
                         threads.Add(new(GitHubReadsJson.Id(node, "id"), ids.FirstOrDefault(), ids, GitHubReadsJson.Bool(node, "isResolved"), GitHubReadsJson.Bool(node, "isOutdated"),
                             VersionOf(ids, inside is { } counted ? GitHubReadsJson.Int(counted, "totalCount") : null, byId)));
                     }
@@ -636,10 +687,15 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                 if (after == null) break;
             }
             threads = Once(threads, t => t.Id);
-            return (total > threads.Count ? Cut(PrSourceState.Truncated, "serviceLimit", $"Review threads were not read to the end: GitHub counts {total.Value.ToString(CultureInfo.InvariantCulture)} and gave {threads.Count.ToString(CultureInfo.InvariantCulture)}.") : Done, threads);
+            return (total > threads.Count ? Cut(PrSourceState.Truncated, "serviceLimit", $"Review threads were not read to the end: GitHub counts {total.Value.ToString(CultureInfo.InvariantCulture)} and gave {threads.Count.ToString(CultureInfo.InvariantCulture)}.")
+                : longer ? Cut(PrSourceState.Truncated, "commentLimit", "Review threads were not read whole: one of them has more comments than are read of one thread, so what was said in it later is not known.")
+                : Done, threads);
         }
 
         // ---------------------------------------------------------------- what the branch requires
+
+        /// <summary>The most required checks that are kept of one branch.</summary>
+        private const int MaxRequiredChecks = 500;
 
         private async Task<(Listed, GitHubHostPolicy?)> PolicyAsync(string branch)
         {
@@ -651,11 +707,29 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             static string? App(JsonElement o, string name) => o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var id) && id > 0 ? id.ToString(CultureInfo.InvariantCulture) : null;
             void Approvals(int? n) => approvals = n == null ? approvals : Math.Max(approvals ?? 0, n.Value);
             void Strict(bool? s) => strict = s == null ? strict : strict == true || s.Value;
+            // What is asked of reviews beyond a number of approvals: on when either way of requiring says so, off when one says so and none says on.
+            bool? codeOwners = null, lastPush = null, resolved = null, dismiss = null;
+            static bool? Either(bool? was, bool? now) => now == null ? was : was == true || now.Value;
+            var blocks = new List<string>();
+            void Blocks(string what)
+            {
+                if (!blocks.Contains(what) && blocks.Count < 100) blocks.Add(what);
+            }
+            // Whether a value turns something on: anything but false, nothing, zero, an empty text or list, or an object that says it is not enabled.
+            static bool On(JsonElement v) => v.ValueKind switch
+            {
+                JsonValueKind.False or JsonValueKind.Null or JsonValueKind.Undefined => false,
+                JsonValueKind.Number => !(v.TryGetInt64(out var n) && n == 0),
+                JsonValueKind.String => v.GetString()!.Length > 0,
+                JsonValueKind.Array => v.GetArrayLength() > 0,
+                JsonValueKind.Object => !v.TryGetProperty("enabled", out var enabled) || enabled.ValueKind is not (JsonValueKind.False or JsonValueKind.Null),
+                _ => true,
+            };
             var unknown = new List<string>();
             // Only a plain word of GitHub's is repeated in a sentence; anything else is "unknown".
             void Unknown(string type)
             {
-                var word = type.Length <= 60 && type.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or ':') ? type : GitHubAuthor.Unknown;
+                var word = type.Length <= 100 && type.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or ':') ? type : GitHubAuthor.Unknown;
                 if (!unknown.Contains(word)) unknown.Add(word);
             }
 
@@ -670,13 +744,32 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                     if (!types.Contains(type) && types.Count < 100) types.Add(type);
                     // Which kinds are understood is said in one place (GitHubRules); any other, listed there as not understood or not listed at all, is not.
                     if (!GitHubRules.Understood(type)) Unknown(type);
+                    else if (GitHubRules.MayBlockMerge.Contains(type)) Blocks(type);
                     if (GitHubReadsJson.Object(rule, "parameters") is not { } parameters) continue;
+                    // Of the two kinds that are read, every parameter has a place or is known to ask nothing; one that is on and has neither is a requirement that is not read.
                     if (type == "required_status_checks")
                     {
+                        foreach (var parameter in parameters.EnumerateObject())
+                            if (parameter.Name is not ("strict_required_status_checks_policy" or "required_status_checks" or "do_not_enforce_on_create") && On(parameter.Value)) Unknown(type + ":" + parameter.Name);
                         Strict(GitHubReadsJson.Bool(parameters, "strict_required_status_checks_policy"));
                         checks.AddRange(GitHubReadsJson.List(parameters, "required_status_checks").Select(c => new GitHubRequiredCheck(GitHubText.Line(GitHubReadsJson.Word(c, "context"), "(no name)"), App(c, "integration_id"), "rules") { NameDigest = GitHubText.NameDigest(GitHubReadsJson.Word(c, "context")) }));
                     }
-                    else if (type == "pull_request") Approvals(GitHubReadsJson.Int(parameters, "required_approving_review_count"));
+                    else if (type == "pull_request")
+                    {
+                        Approvals(GitHubReadsJson.Int(parameters, "required_approving_review_count"));
+                        codeOwners = Either(codeOwners, GitHubReadsJson.Bool(parameters, "require_code_owner_review"));
+                        lastPush = Either(lastPush, GitHubReadsJson.Bool(parameters, "require_last_push_approval"));
+                        resolved = Either(resolved, GitHubReadsJson.Bool(parameters, "required_review_thread_resolution"));
+                        dismiss = Either(dismiss, GitHubReadsJson.Bool(parameters, "dismiss_stale_reviews_on_push"));
+                        foreach (var parameter in parameters.EnumerateObject())
+                        {
+                            if (parameter.Name is "required_approving_review_count" or "require_code_owner_review" or "require_last_push_approval" or "required_review_thread_resolution" or "dismiss_stale_reviews_on_push" || !On(parameter.Value)) continue;
+                            // UNVERIFIED: that the ways a pull request may be merged are given as a list of "merge", "squash" and "rebase". One that leaves a way out asks no check and no review, and may refuse a merge.
+                            if (parameter.Name != "allowed_merge_methods") Unknown(type + ":" + parameter.Name);
+                            else if (parameter.Value.ValueKind != JsonValueKind.Array || new[] { "merge", "squash", "rebase" }.Any(way => !parameter.Value.EnumerateArray().Any(m => m.ValueKind == JsonValueKind.String && m.GetString() == way)))
+                                Blocks("pull_request:allowed_merge_methods");
+                        }
+                    }
                 }
                 if (about.Root is { } b)
                 {
@@ -694,13 +787,28 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                             var named = GitHubReadsJson.List(required, "checks").Select(c => new GitHubRequiredCheck(GitHubText.Line(GitHubReadsJson.Word(c, "context"), "(no name)"), App(c, "app_id"), "protection") { NameDigest = GitHubText.NameDigest(GitHubReadsJson.Word(c, "context")) }).ToList();
                             checks.AddRange(named.Count > 0 ? named : GitHubReadsJson.List(required, "contexts").Where(c => c.ValueKind == JsonValueKind.String).Select(c => new GitHubRequiredCheck(GitHubText.Line(c.GetString(), "(no name)"), null, "protection") { NameDigest = GitHubText.NameDigest(c.GetString()) }));
                         }
-                        if (GitHubReadsJson.Object(p, "required_pull_request_reviews") is { } reviews) Approvals(GitHubReadsJson.Int(reviews, "required_approving_review_count"));
-                        // Everything else a protection turns on. What is known to ask nothing of a pull request's checks or approvals is passed over; the rest is a requirement that is not read.
+                        if (GitHubReadsJson.Object(p, "required_pull_request_reviews") is { } reviews)
+                        {
+                            Approvals(GitHubReadsJson.Int(reviews, "required_approving_review_count"));
+                            codeOwners = Either(codeOwners, GitHubReadsJson.Bool(reviews, "require_code_owner_reviews"));
+                            lastPush = Either(lastPush, GitHubReadsJson.Bool(reviews, "require_last_push_approval"));
+                            dismiss = Either(dismiss, GitHubReadsJson.Bool(reviews, "dismiss_stale_reviews"));
+                            // Who may dismiss a review or pass the requirement by asks nothing of the pull request; anything else that is on and has no place is not read.
+                            foreach (var asked in reviews.EnumerateObject())
+                                if (asked.Name is not ("url" or "required_approving_review_count" or "require_code_owner_reviews" or "require_last_push_approval" or "dismiss_stale_reviews" or "dismissal_restrictions" or "bypass_pull_request_allowances") && On(asked.Value))
+                                    Unknown("protection:required_pull_request_reviews:" + asked.Name);
+                        }
+                        // Everything else a protection turns on. What is known to ask nothing of a pull request is passed over; what has a place is put there
+                        // (threads resolved; what may keep a merge back without asking a check or a review, as the same thing is said of a ruleset); the rest is a requirement that is not read.
                         foreach (var setting in p.EnumerateObject())
                         {
                             if (setting.Name is "required_status_checks" or "required_pull_request_reviews" or "enforce_admins" or "allow_force_pushes" or "allow_deletions" or "block_creations" or "allow_fork_syncing") continue;
-                            var on = setting.Value.ValueKind == JsonValueKind.Object && (!setting.Value.TryGetProperty("enabled", out var enabled) || enabled.ValueKind != JsonValueKind.False && enabled.ValueKind != JsonValueKind.Null);
-                            if (on) Unknown("protection:" + setting.Name);
+                            if (setting.Value.ValueKind != JsonValueKind.Object) continue;
+                            var on = On(setting.Value);
+                            if (setting.Name == "required_conversation_resolution") resolved = Either(resolved, on);
+                            else if (!on) continue;
+                            else if (setting.Name is "required_signatures" or "required_linear_history" or "lock_branch" or "restrictions") Blocks("protection:" + setting.Name);
+                            else Unknown("protection:" + setting.Name);
                         }
                     }
                 }
@@ -711,7 +819,13 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             if (read.Whole && unknown.Count > 0)
                 read = new(PrSourceState.Unsupported, "unknownRule", $"The branch has rules of kinds LlamaTree does not read ({string.Join(", ", unknown.Take(20))}{(unknown.Count > 20 ? ", and more" : "")}), and what those require is not known.", []);
             // What is said here is what was read. When not all of it was, the source says so, and nothing is taken to be all GitHub requires.
-            var policy = new GitHubHostPolicy(isProtected, [.. checks.Distinct().Take(500)], strict, approvals, types);
+            var all = checks.Distinct().ToList();
+            if (read.Whole && all.Count > MaxRequiredChecks)
+                read = new(PrSourceState.Truncated, "checkLimit", $"GitHub requires more checks of the branch than are kept ({MaxRequiredChecks.ToString(CultureInfo.InvariantCulture)}), so not all of them are known here.", []);
+            var policy = new GitHubHostPolicy(isProtected, [.. all.Take(MaxRequiredChecks)], strict, approvals, types)
+            {
+                CodeOwnerReview = codeOwners, LastPushApproval = lastPush, ThreadResolution = resolved, DismissStaleReviews = dismiss, MayBlockMerge = blocks,
+            };
             return (read.Whole ? read : read with { Why = $"{what} is not known. {read.Why}" }, policy);
         }
     }

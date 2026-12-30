@@ -34,7 +34,7 @@ public sealed partial class EngineeringGitHubWatchTests
     [Fact]
     public async Task A_watch_the_person_unlinked_and_then_forgot_is_not_kept_again_by_the_window_that_reads()
     {
-        var a = Watch(window: "window-1");
+        var a = Watch(out var ownerA, window: "window-1");
         var b = Watch(window: "window-2");
         a.Start();
         b.Start();
@@ -60,6 +60,7 @@ public sealed partial class EngineeringGitHubWatchTests
         Assert.Null(Kept());
 
         // Linked anew, it is a new watch, and that one is first kept.
+        ownerA!.Release();
         var anew = Watch(window: "window-1");
         Watching(anew.Start());
         Assert.Equal(WatchState.Watching, Kept()!.State);
@@ -236,7 +237,7 @@ public sealed partial class EngineeringGitHubWatchTests
     public async Task While_no_credential_can_be_had_nothing_is_asked_without_one_and_the_watch_waits(bool theStoreFails)
     {
         var store = new Store();
-        var watch = Watch(signedIn: store);
+        var watch = Watch(out var owner, signedIn: store);
         watch.Start();
         Assert.NotNull((await watch.RefreshAsync()).Snapshot);
         var asked = scene.GitHub.Seen.Count;
@@ -253,6 +254,7 @@ public sealed partial class EngineeringGitHubWatchTests
 
         // After a restart it is still known that this pull request was read with a credential.
         watch.Shutdown();
+        owner!.Release();
         var next = Watch(signedIn: store);
         next.Start();
         clock.Pass(TimeSpan.FromMinutes(2));

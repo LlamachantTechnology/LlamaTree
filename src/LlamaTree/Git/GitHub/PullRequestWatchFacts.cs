@@ -128,7 +128,8 @@ internal sealed record PullRequestWatchOptions
     /// The most that may be done about the pull request (a <see cref="PrPolicy"/>) as far as this window is concerned. What the
     /// journal keeps is the authority: this can only lower it, never raise it (raising is the person's, <see cref="PullRequestWatch.SetPolicy"/>).
     /// A watch the journal has nothing of yet is first kept with this, and with no more than <see cref="PrPolicy.Observe"/>: leave to repair
-    /// is the person's to give. Under <see cref="PrPolicy.Off"/> nothing is read.
+    /// is the person's to give, and is kept in the journal. A watch made with no journal (no <see cref="PullRequestWatchOwner"/>) has nowhere
+    /// to keep it, and so never has more than leave to observe, whatever is said here. Under <see cref="PrPolicy.Off"/> nothing is read.
     /// </summary>
     public string Policy { get; init; } = PrPolicy.Observe;
     /// <summary>The project's own list of expected checks, when it keeps one.</summary>
@@ -293,7 +294,7 @@ internal sealed class PullRequestWatchOwner
     /// <summary>The same for no watch in particular. False when the lease is no longer this window's.</summary>
     public bool Renew() => Renew(null) != JournalCode.LeaseLost;
 
-    /// <summary>Gives the lease back.</summary>
+    /// <summary>Gives the lease back: called by the host once, when the window closes, after every watch under this owner was shut down (<see cref="PullRequestWatch.Shutdown"/> does not).</summary>
     public void Release()
     {
         lock (gate)

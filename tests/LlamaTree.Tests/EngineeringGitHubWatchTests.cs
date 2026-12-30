@@ -263,11 +263,20 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
         clock.Pass(TimeSpan.FromSeconds(1));
         var twice = await watch.RefreshAsync();
         Assert.Equal((2, Now + TimeSpan.FromSeconds(67.5)), (twice.Failures, twice.NextRefreshAt));
-        for (var i = 0; i < 12; i++) twice = await watch.RefreshAsync(manual: true);
+        // The person's asking does not cut that wait short: each further failure comes only once the one before was waited out.
+        asked = scene.GitHub.Seen.Count;
+        Assert.Equal(2, (await watch.RefreshAsync(manual: true)).Failures);
+        Assert.Equal(asked, scene.GitHub.Seen.Count);
+        for (var i = 0; i < 12; i++)
+        {
+            clock.Pass(twice.NextRefreshAt!.Value - Now);
+            twice = await watch.RefreshAsync(manual: true);
+        }
         Assert.Equal((14, Now + TimeSpan.FromMinutes(30 * 1.125)), (twice.Failures, twice.NextRefreshAt));   // and no longer than that
 
         // Back again, it is read, and the wait is the usual one.
         scene.GitHub.Always = null;
+        clock.Pass(twice.NextRefreshAt!.Value - Now);
         var back = await watch.RefreshAsync(manual: true);
         Watching(back);
         Assert.Equal((PrFreshness.Current, 0, Now + TimeSpan.FromSeconds(60), Now), (back.Freshness, back.Failures, back.NextRefreshAt, back.ObservedAt));
@@ -330,12 +339,14 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
         Watching(once, PrWatchReason.Refused);
         Assert.Equal((PrFreshness.Stale, 1, Now + TimeSpan.FromSeconds(33.75), seen.Snapshot!.Fingerprint), (once.Freshness, once.Failures, once.NextRefreshAt, once.Snapshot!.Fingerprint));
         Assert.Equal(WatchState.Watching, Kept()!.State);
+        clock.Pass(TimeSpan.FromSeconds(34));
         Watching(await watch.RefreshAsync(manual: true), PrWatchReason.Refused);
         // Three in a row is access lost.
+        clock.Pass(TimeSpan.FromSeconds(68));
         var paused = await watch.RefreshAsync(manual: true);
 
         Ended(paused, PrWatchState.Paused, PrWatchReason.AccessLost);
-        Assert.Equal((PrFreshness.Stale, seen.Snapshot!.Fingerprint, TimeSpan.FromMinutes(2)), (paused.Freshness, paused.Snapshot!.Fingerprint, paused.Age(Now)));
+        Assert.Equal((PrFreshness.Stale, seen.Snapshot!.Fingerprint, TimeSpan.FromSeconds(120 + 34 + 68)), (paused.Freshness, paused.Snapshot!.Fingerprint, paused.Age(Now)));
         Assert.Empty(credentials.Forgotten);
         Assert.Equal(WatchState.Paused, Kept()!.State);
         Assert.DoesNotContain("EVILMARKER", Everything(paused, Kept()));

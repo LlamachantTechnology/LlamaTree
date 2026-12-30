@@ -148,6 +148,8 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
 
     public string? Save(string scope, long sequence, IReadOnlyList<GitHubKeptPage> pages)
     {
+        // Under the watcher's lease or not at all: a store made with no owner, or whose owner does not hold the lease now, keeps nothing in the journal.
+        if (Owner?.Lease is not { } lease) return IGitHubPageStore.NotOwner;
         var before = Cursor(scope);
         string id = Nothing, digest = Nothing;
         try
@@ -174,7 +176,7 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
 
         // Written for the watch (the scope is its link's fingerprint): the journal refuses it once the person paused or stopped that watch.
         JournalAnswer answer;
-        try { answer = Journal.Cursor(CursorName(scope), sequence, $"v1 {id} {digest}", new JournalWrite(Under: Owner?.Lease, Watch: scope)); }
+        try { answer = Journal.Cursor(CursorName(scope), sequence, $"v1 {id} {digest}", new JournalWrite(Under: lease, Watch: scope)); }
         catch (JournalUnavailableException) { answer = new JournalAnswer(false, JournalCode.Unavailable, null, 0); }
         if (answer.Ok)
         {

@@ -27,6 +27,8 @@ public sealed partial class EngineeringGitHubWatchTests
     private PullRequestWatch WatchOn(PullRequestWatchOwner owner, PullRequestWatchOptions? options = null)
     {
         var client = new GitHubClient(scene.GitHub, credentials, clock);
+        options ??= new();
+        if (manualEvery is { } every) options = options with { ManualEvery = every };
         return new PullRequestWatch(Link, new LinkedPullRequest(new PullRequestLinker(client), new PrLocal(repo.Root, "main", "repo-identity-1", "run1")),
             new GitHubReads(client, new JournalPageStore(owner, new EngineeringTempStore(data.Path, clock)), null, GitHubHostSecret.Kept(data.Path)), options, owner, clock, () => 0.5);
     }
@@ -128,7 +130,7 @@ public sealed partial class EngineeringGitHubWatchTests
         Assert.DoesNotContain(cursors, c => c.Name.StartsWith("github.pages."));
         // Unlinked, nothing of it is named any more. Paused, what was asked is still counted in the journal, so a restart does not give the watch its requests back.
         if (unlink) Assert.Empty(cursors);
-        else Assert.Equal($"v1 {scene.GitHub.Seen.Count} 0 -", cursors.Single(c => c.Name.StartsWith("github.watch.")).Value);
+        else Assert.Matches($"^v2 {scene.GitHub.Seen.Count} 0 - (-|credential-[0-9a-f]{{16}})$", cursors.Single(c => c.Name.StartsWith("github.watch.")).Value);
         if (timeToRenew) Assert.Equal(asked, scene.GitHub.Seen.Count);
         // The lease is the reading window's still: it reads the project's other pull requests.
         Assert.NotNull(owner!.Lease);

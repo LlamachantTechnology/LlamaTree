@@ -33,6 +33,13 @@ namespace LlamaTree.Git.GitHub;
 /// again when a reading is next due and pauses nothing (<see cref="PrWatchReason.JournalBusy"/>); one there is none of
 /// now pauses the watch for that (<see cref="PrWatchReason.JournalUnavailable"/>).
 /// </para>
+/// <para>
+/// A watch is first kept in the journal by <see cref="Start()"/> and by nothing else. One that was kept and that the journal has
+/// nothing of any more (the person unlinked it and forgot the stopped watch) stops as <see cref="PrWatchReason.Forgotten"/>: it reads
+/// nothing more, shows nothing, and writes nothing. The life's budget of requests is looked at before every request, a reading that
+/// runs into it is given up, and a reading is made as one reader: who the credential store gives when it begins, or nobody
+/// (<see cref="PrWatchReason.NoCredential"/>) while a pull request that was read with a credential has none.
+/// </para>
 /// <para><see cref="Changed"/> is raised on whichever thread the change happened on (a reading runs on the thread pool); a listener that throws is passed over.</para>
 /// </summary>
 internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identity, GitHubReads reads, PullRequestWatchOptions? options = null, PullRequestWatchOwner? owner = null, TimeProvider? time = null, Func<double>? random = null)
@@ -66,8 +73,16 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     private string? limitedFor, principal;
     private (DateTimeOffset Until, string? For)? keptLimit;   // a wait taken up from the journal, not yet known to be this credential's
     private bool owned, lostLease, fenced, started;
+    private bool known;                     // the journal was seen to keep this watch, or this watch kept it there: from then on it is never first kept again
     private string? journalPolicy, keptAs;
+    private string? readAs;                 // who it was last read as, when that was with a credential: from then on nothing is asked without one
     private TimeSpan renewed;
+    private int absences;                   // answers in a row that there is no such pull request
+    private TimeSpan absentSince, failedUntil, lastBegan;
+    private bool begun;
+
+    /// <summary>The life's budget is spent: thrown where a request was about to be sent, so that it is not, and the reading under way is given up.</summary>
+    private sealed class SpentException() : Exception("This watch has asked GitHub as often as one watch may.");
 
     /// <summary>Where the watch stands.</summary>
     public PrWatchStatus Status
@@ -130,9 +145,13 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         PrWatchReason.JournalBusy => "The journal could not be read or changed just now: another window or process is at it. It is asked again when a reading is next due.",
         PrWatchReason.Held => "Held back when the journal was recovered. Only the person sets it going again.",
         PrWatchReason.WaitTooLong => "GitHub said not to ask again for longer than a watch waits. It is set going again by the person.",
+        PrWatchReason.Renamed => "GitHub says the repository is somewhere else now: it was renamed or moved. Point the checkout's remote at where it is now, then link the pull request again.",
+        PrWatchReason.Forgotten => "The journal keeps nothing of this watch any more: the pull request was unlinked and forgotten. It is watched again only when it is linked again.",
+        PrWatchReason.Missing => "GitHub answered that there is no such pull request. One such answer is not believed: it is asked again later.",
+        PrWatchReason.NoCredential => "No credential for GitHub can be had now, and this pull request was read with one, so nothing is asked without it. Sign in to GitHub again if this goes on.",
         PrWatchReason.Closed => "The pull request was closed.",
         PrWatchReason.Merged => "The pull request was merged.",
-        PrWatchReason.Deleted => "GitHub has no such pull request any more.",
+        PrWatchReason.Deleted => "GitHub has no such pull request any more: it answered so several times, some time apart.",
         PrWatchReason.Unlinked => "The pull request was unlinked.",
         PrWatchReason.Revoked => "Leave to read the pull request was taken back.",
         PrWatchReason.BudgetExhausted => "This watch has asked GitHub as often as one watch may.",
@@ -175,7 +194,8 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     /// <summary>What may be done: what the journal keeps, lowered to what this window allows. Never more than either.</summary>
     private string Lowest()
     {
-        var kept = journalPolicy ?? (Owner == null ? Options.Policy : First());
+        // Without a journal there is nowhere the person's leave to do more is kept: no more than to observe, like a watch not kept yet.
+        var kept = journalPolicy ?? First();
         return Rank(kept) < 0 || Rank(Options.Policy) < 0 ? PrPolicy.Off : Rank(kept) <= Rank(Options.Policy) ? kept : Options.Policy;
     }
 
@@ -196,23 +216,53 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         else return JournalCode.LeaseLost;
         try
         {
+            // What the journal no longer keeps is not kept again by anything the host does by itself (see Own).
+            bool was;
+            lock (gate) was = known;
+            if (by == null && was && Owner.Journal.Read() is { Problem: null } view && view.State.Watch(Link.Fingerprint) == null) return Gone;
             var answer = Owner.Journal.Watch(Link, state, policy ?? journalPolicy ?? First(), state == WatchState.Watching ? null : Kept(reason!), how);
+            if (answer.Ok) lock (gate) known = true;
             return answer.Ok ? null : answer.Code ?? JournalCode.Unknown;
         }
         catch (JournalUnavailableException) { return JournalCode.Unavailable; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return JournalCode.NotSaved; }
     }
 
+    /// <summary>What <see cref="Keep"/> answers when the journal has nothing of a watch it had: nothing was written.</summary>
+    private const string Gone = PrWatchReason.Forgotten;
+
+    /// <summary>
+    /// The journal keeps nothing of this watch any more, which it did: the person unlinked the pull request and forgot the stopped
+    /// watch (only the person forgets one). It stops here for good, what was kept of its pages and its counting is removed by whoever
+    /// can, and nothing that was read is shown: there is no watch for it to be of.
+    /// </summary>
+    private PrWatchStatus Forgotten()
+    {
+        GiveUp();
+        Forget();
+        return Set(s => s with
+        {
+            State = PrWatchState.Stopped, Reason = PrWatchReason.Forgotten, Why = Sentence(PrWatchReason.Forgotten), Freshness = PrFreshness.None, Refreshing = false, Snapshot = null, Observation = null, ObservedAt = null,
+            Sequence = 0, NextRefreshAt = null, StoppedAt = Now, NotKept = null,
+        });
+    }
+
     private static bool Fence(string? code) => code is JournalCode.PausedByPerson or JournalCode.StoppedByPerson or JournalCode.PersonOnly;
 
     private string CounterName => "github.watch." + Link.Fingerprint.Replace(':', '.');
 
-    /// <summary>Takes up how much this watch has asked in its life and how long GitHub said to wait, as the journal keeps them: numbers, and whose limit it is.</summary>
+    /// <summary>Takes up how much this watch has asked in its life, how long GitHub said to wait and who it was last read as, as the journal keeps them: numbers, and names for a credential that say nothing of it.</summary>
     private void TakeUp(JournalState state)
     {
         if (state.Cursor(CounterName) is not { } kept) return;
         keptAs = kept.Value;
         var parts = kept.Value.Split(' ');
+        // "v2" says beside the rest who the pull request was last read as, when that was with a credential.
+        if (parts is ["v2", _, _, _, var reader])
+        {
+            if (reader.StartsWith("credential-", StringComparison.Ordinal)) lock (gate) readAs = reader;
+            parts = ["v1", .. parts[1..4]];
+        }
         if (parts is not ["v1", var asked, var until, var whose] || !long.TryParse(asked, NumberStyles.None, CultureInfo.InvariantCulture, out var count)
             || !long.TryParse(until, NumberStyles.None, CultureInfo.InvariantCulture, out var seconds)) return;
         lock (gate)
@@ -240,7 +290,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         {
             if (Owner?.Lease is not { } lease) return;
             string value;
-            lock (gate) value = $"v1 {spent.ToString(CultureInfo.InvariantCulture)} {(limitedUntil > Now ? limitedUntil.ToUnixTimeSeconds() : 0).ToString(CultureInfo.InvariantCulture)} {limitedFor ?? "-"}";
+            lock (gate) value = $"v2 {spent.ToString(CultureInfo.InvariantCulture)} {(limitedUntil > Now ? limitedUntil.ToUnixTimeSeconds() : 0).ToString(CultureInfo.InvariantCulture)} {limitedFor ?? "-"} {readAs ?? "-"}";
             if (value == keptAs || Owner.Journal.Read() is not { Problem: null } view) return;
             var number = (view.State.Cursor(CounterName)?.Sequence ?? 0) + 1;
             var answer = Owner.Journal.Cursor(CounterName, number, value, new JournalWrite(Under: lease, Watch: Link.Fingerprint));
@@ -328,7 +378,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     {
         if (Owner == null)
         {
-            journalPolicy ??= Options.Policy;
+            journalPolicy ??= First();
             return Lowest() == PrPolicy.Off ? Halt(PrWatchState.Stopped, PrWatchReason.Off) : null;
         }
         JournalView view;
@@ -339,6 +389,14 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         if (view.Problem == JournalCode.Busy) return Later();
         if (view.Problem != null) return NoJournal(PrWatchReason.Journal);
         var kept = view.State.Watch(Link.Fingerprint);
+        // Only a watch the journal never had is first kept (which is Start's doing: until then nothing here saw or wrote one). One it had and has no more was forgotten by the person.
+        bool forgotten;
+        lock (gate)
+        {
+            known |= kept != null;
+            forgotten = known && kept == null;
+        }
+        if (forgotten) return Forgotten();
         var (code, at) = Parse(kept?.Why);
         journalPolicy = kept?.Policy ?? First();
         if (Lowest() == PrPolicy.Off) return Halt(PrWatchState.Stopped, PrWatchReason.Off, at);
@@ -396,6 +454,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
             JournalCode.LeaseLost or JournalCode.LeaseHeld => Waiting(),
             JournalCode.Busy => Later(),
             JournalCode.Unavailable => NoJournal(PrWatchReason.JournalUnavailable),
+            Gone => Forgotten(),
             _ => Halt(PrWatchState.Paused, PrWatchReason.Journal),
         };
     }
@@ -407,6 +466,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         {
             refusals = 0;
             started = true;
+            failedUntil = TimeSpan.Zero;
             wait = notBefore > Mono ? notBefore - Mono : TimeSpan.Zero;
         }
         return Set(s => s with
@@ -450,8 +510,10 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     }
 
     /// <summary>
-    /// Reads the pull request now if it is time, or if the person asked (<paramref name="manual"/>) and GitHub has
-    /// not said to wait. One reading at a time: asked again while one is under way, the answer is that one's.
+    /// Reads the pull request now if it is time, or if the person asked (<paramref name="manual"/>). The person's asking
+    /// cuts short the usual wait between two readings and nothing else: not a wait GitHub said, not the wait after a
+    /// reading that failed (which grows with each in a row), and not the least time between two readings
+    /// (<see cref="PullRequestWatchOptions.ManualEvery"/>). One reading at a time: asked again while one is under way, the answer is that one's.
     /// Cancelling <paramref name="ct"/> only stops this caller waiting: the reading is the watch's, and goes on.
     /// Nothing GitHub answers makes this throw.
     /// </summary>
@@ -464,7 +526,8 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
             if (underWay == null)
             {
                 var mono = Mono;
-                if (status.State != PrWatchState.Watching || mono < notBefore || !manual && mono < due) return Task.FromResult(status);
+                if (status.State != PrWatchState.Watching || mono < notBefore || mono < failedUntil || (manual ? begun && mono < lastBegan + Options.ManualEvery : mono < due)) return Task.FromResult(status);
+                (begun, lastBegan) = (true, mono);
                 var mine = underWay = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 var source = reading = new CancellationTokenSource();
                 var lived = life;
@@ -489,6 +552,8 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
                 // The lease went to another window in the middle: given up at once, and back to waiting for it.
                 ended = Over(lived) ? Status : told ? Own() ?? Set(s => s with { Refreshing = false }) : lost ? Waiting() : Set(s => s with { Refreshing = false });
             }
+            // The budget ran out where a request was about to be sent: it was not sent, what was read so far is given up, and the watch stops.
+            catch (SpentException) { ended = Over(lived) ? Status : Stop(PrWatchReason.BudgetExhausted); }
             // Nothing a reading runs into is meant to come out as anything else. Should something do, the reading failed; the watch goes on.
             catch (Exception) { ended = Over(lived) ? Status : Failed(PrWatchReason.Unread); }
         }
@@ -510,6 +575,15 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         lock (gate) return life != lived;
     }
 
+    /// <summary>Counts a request that is about to be sent against the life's budget. One the budget has nothing left for is not counted and not sent.</summary>
+    /// <exception cref="SpentException">The budget is spent.</exception>
+    private void Count()
+    {
+        if (Interlocked.Increment(ref spent) <= Options.MaxRequests) return;
+        Interlocked.Decrement(ref spent);
+        throw new SpentException();
+    }
+
     /// <summary>
     /// Every request is counted as it is sent, and between two of them the lease is renewed when it is time: for this watch, which is
     /// where a window that reads finds out, at the latest, that the person paused or stopped the watch from another window. Then the
@@ -517,7 +591,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     /// </summary>
     private void Sent(int requests = 1)
     {
-        Interlocked.Add(ref spent, requests);
+        if (requests > 0) Count();
         if (Owner == null || Mono - renewed < Options.RenewEvery) return;
         var refused = Owner.Renew(Link.Fingerprint);
         if (refused == null) renewed = Mono;
@@ -537,11 +611,12 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
 
     /// <summary>
     /// Checks the link against GitHub. What that sends is counted as it is sent, one by one (<see cref="GitHubClient.Told"/>): a check
-    /// asks more or fewer questions by what the checkout's remotes are, and stops at the first that can't be answered.
+    /// asks more or fewer questions by what the checkout's remotes are, and stops at the first that can't be answered, or at the one
+    /// the life's budget has nothing left for (<see cref="SpentException"/>).
     /// </summary>
     private async Task<PrResolution> CheckAsync(CancellationToken ct)
     {
-        GitHubClient.Told = () => Interlocked.Increment(ref spent);
+        GitHubClient.Told = Count;
         try { return await Identity.ValidateAsync(Link, ct); }
         finally { GitHubClient.Told = null; }
     }
@@ -553,13 +628,16 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         renewed = Mono;
         if (Interlocked.Read(ref spent) >= Options.MaxRequests) return Stop(PrWatchReason.BudgetExhausted);   // counted before this window began, too
 
+        // Who reads, found out from the credential store alone. Nobody, while what was read with a credential has none: then nothing is asked.
+        var who = await Reads.Client.WhoAsync(Link.Host, ct);
+        if (Over(lived)) return Status;
+        if (NoReader(who)) return Failed(PrWatchReason.NoCredential);
+
         // A wait the journal kept from before a restart holds while the credential is still the one GitHub said it to.
         (DateTimeOffset Until, string? For)? waited;
         lock (gate) (waited, keptLimit) = (keptLimit, null);
         if (waited is { } w && w.Until > Now)
         {
-            var who = await Reads.Client.PrincipalAsync(Link.Host, ct);
-            if (Over(lived)) return Status;
             if (w.For == null || w.For == who)
             {
                 lock (gate) principal = w.For;
@@ -570,10 +648,19 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
 
         for (var go = 1; go <= Math.Max(1, Options.MaxMoves); go++)
         {
+            if (go > 1)
+            {
+                who = await Reads.Client.WhoAsync(Link.Host, ct);
+                if (Over(lived)) return Status;
+                if (NoReader(who)) return Failed(PrWatchReason.NoCredential);
+            }
+            // Everything this go sends is asked as that one reader, or is not sent (it goes with the flow of this call, and ends with it).
+            GitHubClient.Only = who;
             var before = await CheckAsync(ct);
             Sent(0);
             if (Over(lived)) return Status;
             if (before.Binding is not { } bound || before.Outcome != PrOutcome.Found) return Settle(before);
+            lock (gate) absences = 0;
 
             // What the store keeps is read outside the lock: it reads files.
             var keptNumber = Reads.Store.Load(Link.Fingerprint).Sequence;
@@ -581,7 +668,12 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
             lock (gate) sequence = issued = Math.Max(Math.Max(issued, status.Sequence), keptNumber) + 1;
             var read = await Reads.ReadAsync(new PrReadRequest(Link, bound.Address, sequence, bound.Head, bound.Base, Options.Project), ct, () => Sent());
             if (Over(lived)) return Status;
-            if (read.Principal != null) lock (gate) principal = read.Principal;
+            if (read.Principal != null)
+                lock (gate)
+                {
+                    principal = read.Principal;
+                    if (read.Principal != GitHubClient.Anonymous) readAs = read.Principal;
+                }
 
             switch (read.Outcome)
             {
@@ -605,6 +697,8 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
                     return read.Reason switch
                     {
                         GitHubStatus.Forbidden => Refused(),
+                        GitHubClient.CredentialUnavailable => Failed(PrWatchReason.NoCredential),
+                        GitHubStatus.Redirected => PauseHere(PrWatchReason.Renamed),
                         GitHubStatus.Unauthorized => PauseHere(PrWatchReason.CredentialRejected),
                         GitHubStatus.RateLimited => Limited(read.ResetAt, fresh: false),
                         GitHubStatus.Offline or GitHubStatus.TimedOut or GitHubStatus.ServerError => Failed(PrWatchReason.Offline),
@@ -621,7 +715,8 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     private PrWatchStatus Settle(PrResolution not) => (not.Outcome, not.Reason) switch
     {
         (PrOutcome.Unsupported, PrReason.NotOpen) => Stop(not.Candidates.FirstOrDefault()?.State == "merged" ? PrWatchReason.Merged : PrWatchReason.Closed),
-        (PrOutcome.Absent, _) => Stop(PrWatchReason.Deleted),
+        (PrOutcome.Absent, _) => Absent(),
+        (PrOutcome.Incomplete, PrReason.Redirected) => PauseHere(PrWatchReason.Renamed),
         (PrOutcome.AccessUnknown, PrReason.CredentialRejected) => PauseHere(PrWatchReason.CredentialRejected),
         (PrOutcome.AccessUnknown, PrReason.Refused) => Refused(),
         (PrOutcome.AccessUnknown, _) => PauseHere(PrWatchReason.AccessLost),
@@ -631,6 +726,30 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         (PrOutcome.Incomplete, PrReason.RepositoryChanged or PrReason.PullRequestChanged or PrReason.LocalIdentity) or (PrOutcome.Unsupported or PrOutcome.Ambiguous, _) => PauseHere(PrWatchReason.IdentityChanged),
         _ => Failed(PrWatchReason.Unread),
     };
+
+    /// <summary>Whether nothing may be asked as <paramref name="who"/>: the credential store could not be asked (null), or gives no credential for a pull request that is read with one.</summary>
+    private bool NoReader(string? who)
+    {
+        lock (gate) return who == null || who == GitHubClient.Anonymous && (Options.WithCredential || readAs != null);
+    }
+
+    /// <summary>
+    /// GitHub answered that there is no pull request of that number, in a repository it shows. Nobody deletes a pull request but GitHub
+    /// itself, so this is far more often GitHub being wrong for a moment than the pull request being gone: a failure, waited out like any
+    /// other, until as many readings in a row as <see cref="PullRequestWatchOptions.AbsencesBeforeStop"/> said so, the first and the last
+    /// of them at least <see cref="PullRequestWatchOptions.AbsenceSpan"/> apart. Then the watch stops, and says why.
+    /// </summary>
+    private PrWatchStatus Absent()
+    {
+        int count;
+        TimeSpan over;
+        lock (gate)
+        {
+            if (absences++ == 0) absentSince = Mono;
+            (count, over) = (absences, Mono - absentSince);
+        }
+        return count >= Math.Max(1, Options.AbsencesBeforeStop) && over >= Options.AbsenceSpan ? Stop(PrWatchReason.Deleted) : Failed(PrWatchReason.Missing);
+    }
 
     /// <summary>How long to wait after the <paramref name="failures"/>th failure in a row: doubling from the base to the longest, and up to <see cref="PullRequestWatchOptions.Jitter"/> of that more, at random.</summary>
     internal TimeSpan Backoff(int failures)
@@ -645,9 +764,13 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         return double.IsFinite(drawn) ? Math.Clamp(drawn, 0, 1) : 0;
     }
 
-    /// <summary>A reading that could not be made: the watch goes on, later each time.</summary>
-    private PrWatchStatus Failed(string reason) =>
-        Set(s => s with { Reason = reason, Why = Sentence(reason), Freshness = Shown(s), Refreshing = false, Failures = s.Failures + 1, NextRefreshAt = DueIn(Backoff(s.Failures + 1)) });
+    /// <summary>A reading that could not be made: the watch goes on, later each time, and until then nothing is read whoever asks.</summary>
+    private PrWatchStatus Failed(string reason) => Set(s =>
+    {
+        var wait = Backoff(s.Failures + 1);
+        failedUntil = Mono + wait;
+        return s with { Reason = reason, Why = Sentence(reason), Freshness = Shown(s), Refreshing = false, Failures = s.Failures + 1, NextRefreshAt = DueIn(wait) };
+    });
 
     /// <summary>
     /// A 403 that doesn't say whether it is for permission or for asking too fast. One is waited out; as many in a
@@ -706,6 +829,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
             taken = true;
             issued = Math.Max(issued, read.Sequence);
             refusals = 0;
+            failedUntil = TimeSpan.Zero;
             return s with
             {
                 Snapshot = snapshot, Observation = read.Observation, ObservedAt = Now, Sequence = read.Sequence, Freshness = PrFreshness.Current, Failures = limited ? s.Failures : 0,
@@ -725,6 +849,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     {
         GiveUp();
         var refused = Keep(WatchState.Paused, reason);
+        if (refused == Gone) return Forgotten();
         if (refused is JournalCode.LeaseLost or JournalCode.LeaseHeld) return Waiting();
         return Fence(refused) ? Own() ?? Halt(PrWatchState.Paused, reason) : Halt(PrWatchState.Paused, reason);
     }
@@ -768,25 +893,49 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
 
     /// <summary>
     /// The person sets what may be done about the pull request (a <see cref="PrPolicy"/>): the one way it is raised.
-    /// Kept in the journal as the person's; what this window allows (<see cref="PullRequestWatchOptions.Policy"/>) still caps it here.
+    /// What this window allows (<see cref="PullRequestWatchOptions.Policy"/>) still caps it here.
+    /// <para>
+    /// The policy is written and nothing else: where the watch stands, why, and whose doing that is stay as the journal has them, and it
+    /// is written only while the journal is still at the revision that was read (read again and tried again, a few times). The journal
+    /// writes a policy together with the rest of a watch, so: for a watch that is watched, or that the person paused or stopped, it is
+    /// written as the person's with the rest repeated; for one LlamaTree paused or stopped, less is written as anyone may (the pause stays
+    /// LlamaTree's), and more is not written at all (<see cref="PolicyNotAlone"/>): written as the person's it would make the pause the
+    /// person's, which LlamaTree then never ends by itself. Nor is anything written for a watch a recovery holds.
+    /// </para>
+    /// <para>Without a journal there is nowhere to keep that the person allowed more: less is taken, more is not (<see cref="JournalCode.Unavailable"/>).</para>
     /// </summary>
     public PrWatchStatus SetPolicy(PrPersonAct by, string policy)
     {
         ArgumentNullException.ThrowIfNull(by);
         if (!PrPolicy.All.Contains(policy)) throw new ArgumentException("That is not a policy there is.", nameof(policy));
         string? refused = null;
-        if (Owner != null)
+        if (Owner == null)
+        {
+            if (Rank(policy) > Rank(PrPolicy.Observe)) refused = JournalCode.Unavailable;
+        }
+        else
         {
             try
             {
-                var view = Owner.Journal.Read();
-                if (view.Problem != null) refused = view.Problem;
-                // Said of a watch the journal keeps: one it has nothing of yet is first kept by Start, with leave to observe.
-                else if (view.State.Watch(Link.Fingerprint) is not { } kept) refused = JournalCode.Unknown;
-                else
+                for (var go = 1; ; go++)
                 {
-                    var answer = Owner.Journal.Watch(Link, kept.State, policy, kept.Why, new JournalWrite(Actor: ReferenceActor.Person));
-                    refused = answer.Ok ? null : answer.Code ?? JournalCode.Unknown;
+                    var view = Owner.Journal.Read();
+                    if (view.Problem != null) refused = view.Problem;
+                    // Said of a watch the journal keeps: one it has nothing of yet is first kept by Start, with leave to observe.
+                    else if (view.State.Watch(Link.Fingerprint) is not { } kept) refused = JournalCode.Unknown;
+                    else if (kept.Policy != policy)
+                    {
+                        var person = !kept.PersonOnly && (kept.State == WatchState.Watching || kept.By == ReferenceActor.Person);
+                        if (!person && (kept.State == WatchState.Held || Rank(policy) > Rank(kept.Policy))) refused = PolicyNotAlone;
+                        else
+                        {
+                            var answer = Owner.Journal.Watch(Link, kept.State, policy, kept.Why, new JournalWrite(Actor: person ? ReferenceActor.Person : ReferenceActor.Host, Expected: view.State.Revision));
+                            // The journal changed between the reading and the writing: what was read is not what would be repeated. Read again.
+                            if (answer.Code == JournalCode.StaleRevision && go < 3) continue;
+                            refused = answer.Ok ? null : answer.Code ?? JournalCode.Unknown;
+                        }
+                    }
+                    break;
                 }
             }
             catch (JournalUnavailableException) { refused = JournalCode.Unavailable; }
@@ -819,14 +968,18 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         if (reason == PrWatchReason.Shutdown) return Shutdown();
         if (Status.State == PrWatchState.Stopped) return Status;
         GiveUp();
-        Keep(WatchState.Stopped, reason);
-        return Halt(PrWatchState.Stopped, reason);
+        return Keep(WatchState.Stopped, reason) == Gone ? Forgotten() : Halt(PrWatchState.Stopped, reason);
     }
 
     /// <summary>
     /// LlamaTree is closing: the reading under way is given up, and the journal keeps that the watch stopped here and
     /// is to be gone on with (paused, for the reason "shutdown"), which the next <see cref="Start()"/> takes up. A watch
     /// that was paused or stopped already stays as the journal has it.
+    /// <para>
+    /// The lease is not given back here: it is the window's, for every watch of the project in it (<see cref="PullRequestWatchOwner"/>).
+    /// The host shuts down each of its watches and then calls <see cref="PullRequestWatchOwner.Release"/> once, so that another window
+    /// reads at once; where it doesn't, another window reads when the lease has run out.
+    /// </para>
     /// </summary>
     public PrWatchStatus Shutdown()
     {
