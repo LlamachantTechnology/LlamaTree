@@ -164,7 +164,7 @@ internal sealed class EngineeringJournal
     public static string ProjectKey(string repository, string mainCheckout)
     {
         var key = ProjectKey(repository);
-        if (JournalPaths.Main(mainCheckout, out var why) is not { } main)
+        if (JournalPaths.MainCheckout(mainCheckout, out var why) is not { } main)
             throw new JournalUnavailableException($"{why} So the repository's main checkout can't be gone by, and there is no journal to go by until it can.");
         if (OperatingSystem.IsWindows()) main = main.ToLowerInvariant();
         if (key != Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(main)))[..24])

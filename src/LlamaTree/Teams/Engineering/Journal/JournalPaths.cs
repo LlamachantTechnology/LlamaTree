@@ -181,7 +181,7 @@ internal static class JournalPaths
     /// a folder inside a checkout, or no checkout), or that can't be told now. For the folder the host itself knows
     /// as the repository's main checkout, never one that work under test names.
     /// </summary>
-    public static string? Main(string folder, out string? why)
+    public static string? MainCheckout(string folder, out string? why)
     {
         why = null;
         string full;
