@@ -566,4 +566,37 @@ public partial class EngineeringApplicationSessionTests
         Assert.True(Directory.Exists(GitNothing), "The session's git commands were not given the host's options: the folder with no hooks in it was not made where they say.");
         NothingLeft(host, session.Collect());
     }
+
+    [BookingSampleFact]
+    public async Task A_reserved_go_is_started_only_under_the_lease_its_caller_holds()
+    {
+        var journal = new EngineeringJournal(Path.Combine(temp.Path, "data"), "sessions-test");
+        var host = Host(journal);
+        var request = await CandidateAsync("reservation-1");
+        Assert.True(journal.ReserveInvocation(Reserved(request, "reservation-1")).Ok);
+        string? Kept() => journal.Read().State.Invocation("reservation-1")?.State;
+
+        // With no lease said, nothing is prepared: the journal would give no leave, so nothing is copied or built for a go that could not be started.
+        var none = await RefusedAsync(host, request with { Under = null });
+        Assert.Equal((AppSessionReason.NotReserved, InvocationState.Reserved), (none.Reason, Kept()));
+        Assert.Null(none.Build);
+        var watchOnly = await RefusedAsync(host, request with { Under = new JournalWrite(Watch: "a-watch") });
+        Assert.Equal((AppSessionReason.NotReserved, InvocationState.Reserved), (watchOnly.Reason, Kept()));
+        Assert.Null(watchOnly.Build);
+
+        // A lease the journal doesn't know as the caller's (another holder's name, or a number it had before): the session takes nobody's word for
+        // it and asks the journal, which refuses, and the go stays reserved and unstarted.
+        var held = request.Under!.Under!;
+        foreach (var notTheirs in new[] { held with { Holder = "someone-else" }, held with { Epoch = held.Epoch + 7 }, new JournalLease("a-lease-nobody-took", held.Holder, held.Epoch) })
+        {
+            var refused = await RefusedAsync(host, request with { Under = new JournalWrite(Under: notTheirs) });
+            Assert.Equal((AppSessionReason.NotReserved, InvocationState.Reserved), (refused.Reason, Kept()));
+            Assert.Contains(JournalCode.LeaseLost, refused.Why);
+        }
+
+        // Under the lease its caller holds, it is started, and the journal has it as started.
+        var report = await RunAsync(host, request, (_, _) => Task.CompletedTask);
+        Assert.NotNull(report.Launch);
+        Assert.Equal(InvocationState.Started, Kept());
+    }
 }

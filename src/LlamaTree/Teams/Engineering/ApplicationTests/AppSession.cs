@@ -129,6 +129,12 @@ internal sealed record AppSessionRequest(string Repo, string Commit, AppPinned P
     /// without it. Null only for a go a person asked for to look at something (<see cref="CheckPurpose.Diagnostic"/>).
     /// </summary>
     public string? Reservation { get; init; }
+    /// <summary>
+    /// How the journal is asked leave to start the go: under the lease its caller holds
+    /// (<see cref="JournalWrite.Under"/>) and, where the go is started for a pull request that is watched, naming
+    /// that watch (<see cref="JournalWrite.Watch"/>). Null only for a go with no <see cref="Reservation"/>.
+    /// </summary>
+    public JournalWrite? Under { get; init; }
     /// <summary>The packages already on this computer, offered to the builder to read from (<see cref="AppSessionEnvironment.For"/>). It writes its own in the session's folder.</summary>
     public string? PackageCache { get; init; }
     /// <summary>The port given for "{port}": 0 for one the system picks as the application starts, which is the usual and the safe way.</summary>

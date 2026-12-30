@@ -1419,8 +1419,18 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
     private static AppInvocation Reserved(AppSessionRequest request, string reservation) => new(reservation, request.InvocationId, request.RunId!, request.TaskId!, request.AttemptId!, request.Purpose!, request.Commit,
         request.Pinned.Spec.Id, request.Pinned.Spec.Version, request.Pinned.Spec.Digest, null, 1, InvocationState.Reserved, null, null, null);
 
+    private JournalWrite? lease;
+
+    /// <summary>
+    /// The lease whoever asks for these goes holds in the tests' journal, taken once through a window of its own on
+    /// the same folder (so nothing a test does to its own window, files made to fail included, is in its way).
+    /// </summary>
+    private JournalWrite Lease() => lease ??= new JournalWrite(Under: new EngineeringJournal(Path.Combine(temp.Path, "data"), "sessions-test")
+        .Acquire("run-1", "a-test-host", TimeSpan.FromSeconds(EngineeringJournal.MaxLeaseSeconds)).Lease ?? throw new InvalidOperationException("The test's journal gave no lease."));
+
+    /// <summary>A go for a candidate, under a reservation and the lease of whoever asks. Each reservation is for a go of its own: the journal keeps one for one need.</summary>
     private async Task<AppSessionRequest> CandidateAsync(string reservation, string variant = "correction") =>
-        (await RequestAsync(variant)) with { Reservation = reservation, Purpose = CheckPurpose.Candidate, RunId = "run-1", TaskId = "task-1", AttemptId = "attempt-of-" + reservation };   // each reservation for a go of its own: the journal keeps one for one need
+        (await RequestAsync(variant)) with { Reservation = reservation, Purpose = CheckPurpose.Candidate, RunId = "run-1", TaskId = "task-1", AttemptId = "attempt-of-" + reservation, Under = Lease() };
 
     /// <summary>Files that can be made to refuse every write: a journal on a disk that has gone away.</summary>
     private sealed class Refusing : JournalFiles
