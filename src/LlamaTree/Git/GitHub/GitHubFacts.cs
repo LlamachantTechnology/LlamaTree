@@ -191,10 +191,15 @@ internal static class GitHubJson
     /// Text to show that someone else wrote, or that has such text in it: the one way anything GitHub sent reaches
     /// the screen. On one line; nothing that isn't seen (control characters, the marks that turn the direction of
     /// writing round, every other character that only formats, in whichever plane, half a surrogate pair, and the
-    /// letters and marks that are known to show as nothing: <see cref="Filler"/>); every kind of space is a plain
-    /// space; no longer than <paramref name="max"/>. The two joiners that scripts and emoji are written with are kept,
-    /// and so is the mark that makes an emoji of a character. A character made to look like another (a Cyrillic "а")
-    /// is not told apart here: what is shown is checked by its ids, not by how names read.
+    /// letters and marks that are known to show as nothing: <see cref="Filler"/>); every kind of space and every end
+    /// of a line is a plain space; no longer than <paramref name="max"/>. What isn't seen is taken out, never made a
+    /// space: a word split by it ("to", U+200B, "ken") is one word again here, so whoever looks for something in what
+    /// is shown looks at what a reader sees. The two joiners that scripts and emoji are written with (U+200C, U+200D)
+    /// are kept, since Persian and joined emoji are not written without them, and so is the mark that makes an emoji
+    /// of a character; so a word split by a joiner is still split here, and a detector that must not be fooled by
+    /// that takes them out for itself. For a name use <see cref="ShownName"/>, which keeps neither. A character made
+    /// to look like another (a Cyrillic "а") is not told apart here: what is shown is checked by its ids, not by how
+    /// names read.
     /// The credential is not looked for here: the client takes it out of an answer as it reads it
     /// (<see cref="CredentialScrub"/>), which is the only place that knows it.
     /// </summary>
@@ -208,16 +213,29 @@ internal static class GitHubJson
     private static bool Filler(int c) => c is 0x034F or 0x115F or 0x1160 or 0x17B4 or 0x17B5 or (>= 0x180B and <= 0x180F) or 0x2800 or 0x3164 or 0xFFA0
         or (>= 0xFE00 and <= 0xFE0D) or (>= 0xE0100 and <= 0xE01EF);
 
-    internal static string ShownName(string? text, int max = MaxTitle) => Shown(text, max);
+    internal static string Shown(string? text, int max = MaxTitle) => Seen(text, max, joiners: true);
 
-    internal static string Shown(string? text, int max = MaxTitle)
+    /// <summary>
+    /// A name GitHub sent, to show and to match (a check, a workflow, a login, a branch): as <see cref="Shown"/>, and
+    /// without the two joiners (U+200C, U+200D) too, which show as nothing between Latin letters and would make
+    /// another name of the same letters. A name written in a script that needs them, or with a joined emoji, shows
+    /// without the joining: its letters and its emoji are all there, side by side.
+    /// </summary>
+    internal static string ShownName(string? text, int max = MaxTitle) => Seen(text, max, joiners: false);
+
+    private static string Seen(string? text, int max, bool joiners)
     {
-        static bool Unseen(System.Text.Rune r) => Filler(r.Value) || r.Value is not (0x200C or 0x200D) && System.Text.Rune.GetUnicodeCategory(r) is System.Globalization.UnicodeCategory.Control or System.Globalization.UnicodeCategory.Format
+        static bool Unseen(System.Text.Rune r) => Filler(r.Value) || System.Text.Rune.GetUnicodeCategory(r) is System.Globalization.UnicodeCategory.Control or System.Globalization.UnicodeCategory.Format
             or System.Globalization.UnicodeCategory.LineSeparator or System.Globalization.UnicodeCategory.ParagraphSeparator or System.Globalization.UnicodeCategory.PrivateUse
             or System.Globalization.UnicodeCategory.Surrogate or System.Globalization.UnicodeCategory.OtherNotAssigned or System.Globalization.UnicodeCategory.SpaceSeparator;
         var kept = new System.Text.StringBuilder();
         // By whole characters: half a pair reads as U+FFFD here, which is shown as what it is.
-        foreach (var rune in (text ?? "").EnumerateRunes()) kept.Append(Unseen(rune) ? " " : rune.ToString());
+        foreach (var rune in (text ?? "").EnumerateRunes())
+        {
+            if (rune.Value is 0x200C or 0x200D) { if (joiners) kept.Append(rune.ToString()); }
+            else if (System.Text.Rune.IsWhiteSpace(rune)) kept.Append(' ');   // a space of any kind, a tab, an end of a line
+            else if (!Unseen(rune)) kept.Append(rune.ToString());
+        }
         var clean = kept.ToString().Trim();
         return clean.Length <= max ? clean : clean[..(char.IsHighSurrogate(clean[max - 1]) ? max - 1 : max)].TrimEnd() + "…";
     }
