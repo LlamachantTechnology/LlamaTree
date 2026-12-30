@@ -872,7 +872,7 @@ internal sealed partial class AppSession : IAsyncDisposable
 
     /// <summary>Git for the copy: with no hooks, no attributes file of the person's, no prompt and no fetch (<see cref="PullRequestHeads.GitAsync"/>), and with nothing changing a file's bytes on its way out.</summary>
     private Task<GitResult> CopyGitAsync(IEnumerable<string> args, CancellationToken ct, IReadOnlyDictionary<string, string?>? environment = null, string? stdin = null, int? max = null, TimeSpan? timeout = null) =>
-        PullRequestHeads.GitAsync(request.Repo, args, ct, timeout, max, environment, stdin, settings: [("core.autocrlf", "false"), ("core.safecrlf", "false")]);
+        PullRequestHeads.GitAsync(PullRequestHeadsOptions.Default, request.Repo, args, ct, timeout, max, environment, stdin, settings: [("core.autocrlf", "false"), ("core.safecrlf", "false")]);
 
     /// <summary>
     /// Which of the commit's files are not, in the copy, the bytes the commit holds (the first few, by name); empty
@@ -1073,11 +1073,11 @@ internal sealed partial class AppSession : IAsyncDisposable
             // identifier, re-encodes a file or passes it through a program), with the person's own setting for line endings off, and with no hook.
             index = Path.Combine(root, "copy.index");
             var env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index, ["GIT_WORK_TREE"] = made.Copy };
-            if (await PullRequestCombinations.OwnAttributesAsync(request.Repo, token) is not { } own)
+            if (await PullRequestCombinations.OwnAttributesAsync(PullRequestHeadsOptions.Default, request.Repo, token) is not { } own)
             { End(AppSessionOutcome.Unavailable, AppSessionReason.CopyFailed, "The repository's own attributes file (info/attributes in its folder) couldn't be read, so the commit's files can't be written out knowing nothing changes them."); return; }
             if (own.Count > 0)
             { Refuse(AppSessionReason.Filter, "This repository has attributes of its own in no commit (info/attributes in its folder). Git can't be told to leave them out, and they could change the commit's files as they are written out or start a program: nothing is written out here."); return; }
-            empty = await PullRequestCombinations.EmptyTreeAsync(request.Repo, token);
+            empty = await PullRequestCombinations.EmptyTreeAsync(PullRequestHeadsOptions.Default, request.Repo, token);
             if (empty == null) { End(AppSessionOutcome.Unavailable, AppSessionReason.CopyFailed, "Git couldn't be told to write the commit's files without attributes, so they are not written out."); return; }
             var read = await CopyGitAsync(["read-tree", tree!], token, env);
             if (!read.Ok) { End(AppSessionOutcome.Unavailable, AppSessionReason.CopyFailed, "The commit's files couldn't be read to be written out: " + read.Error.Trim()); return; }
