@@ -67,6 +67,15 @@ internal sealed class PrCheckout : IDisposable
     /// <summary>A command for a setting of git's that writes <paramref name="what"/> to <see cref="HookRan"/> when git runs it.</summary>
     public string Tells(string what, string then = "") => $"echo {what} >> \"{HookRan.Replace('\\', '/')}\"{then}";
 
+    /// <summary>Where the code under test keeps its folder with no hooks and its file with nothing in it.</summary>
+    public string Nothing => Path.Combine(Root, "git-nothing");
+
+    /// <summary>The address <see cref="Remote"/> stands for: the repository <see cref="Binding"/> says the pull request is into.</summary>
+    public const string Address = "https://github.com/up/repo.git";
+
+    private static bool SameFolder(string one, string other) =>
+        string.Equals(one.Replace('\\', '/').TrimEnd('/'), other.Replace('\\', '/').TrimEnd('/'), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
     public PrCheckout()
     {
         var root = Path.Combine(TestTemp.Root, "lt-pr-" + Guid.NewGuid().ToString("N")[..8]);
@@ -131,6 +140,10 @@ internal sealed class PrCheckout : IDisposable
         File.WriteAllText(Global, "[llamatree]\n\ttest = isolated\n");
         Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", Global);
         PullRequestHeads.Isolation = new Dictionary<string, string?> { ["GIT_CONFIG_GLOBAL"] = Global, ["GIT_CONFIG_NOSYSTEM"] = "1" };
+        // The folder with no hooks and the file with nothing in it are made under this fixture's folder, never under the app's data.
+        PullRequestHeads.SafeRoot = Nothing;
+        // The remote is a folder here, and stands for the repository the pull request is into where its address is asked.
+        PullRequestHeads.TakenFor = url => SameFolder(url, Remote) ? Address : url;
 
         // Then the pull request: its branch, and the two refs GitHub keeps for it. And a tag the checkout doesn't have.
         Git(Seed, "switch", "-q", "-c", "fix");
@@ -340,7 +353,7 @@ internal sealed class PrCheckout : IDisposable
 
     public void Dispose()
     {
-        PullRequestHeads.Isolation = null;
+        (PullRequestHeads.Isolation, PullRequestHeads.SafeRoot, PullRequestHeads.TakenFor) = (null, null, null);
         Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", previousGlobal);
         try { FileSystemFixtures.DeleteTree(Root); }
         catch (IOException) { }

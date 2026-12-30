@@ -13,7 +13,7 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// says is of the moment it was made; whoever sends holds the host to <see cref="ExpectedOld"/>.
 /// </para>
 /// </summary>
-internal sealed class MaySend
+internal sealed partial class MaySend
 {
     private MaySend(string commit, string branch, string expectedOld, string remote) => (Commit, Branch, ExpectedOld, Remote) = (commit, branch, expectedOld, remote);
 
@@ -224,6 +224,6 @@ internal static partial class PullRequestCombinations
     /// <param name="binding">The pull request as it is linked, read again now.</param>
     /// <param name="now">A snapshot of the pull request read now (<see cref="HeadsObservation.Of(PrSnapshot)"/>).</param>
     public static Task<PublicationCheck> BeforePublicationAsync(string repo, PullRequestPins pins, PullRequestCombination combination, string publish, IReadOnlyList<string> scope, PrBinding binding,
-        HeadsObservation now, CandidateTerms? terms = null, CancellationToken ct = default) =>
+        HeadsObservation now, CandidateTerms? terms = null, CancellationToken ct = default, DateTime? at = null) =>
         MaySend.AskAsync(repo, pins, combination, publish, scope, binding, now, terms, ct);
 }

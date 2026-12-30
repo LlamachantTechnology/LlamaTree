@@ -19,6 +19,9 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
 {
     private const string Run = PrCheckout.Run;
 
+    /// <summary>What a sweep is told is still relied on, asked when it comes to each preparation.</summary>
+    private static Func<Task<IReadOnlyCollection<string>>> Named(params string[] names) => () => Task.FromResult<IReadOnlyCollection<string>>(names);
+
     private readonly PrCheckout f = new();
     private readonly PullRequestHeads w;
     private readonly RepoTrustStore previousStore = RepoTrust.Store;
@@ -1101,7 +1104,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         var copy = Path.Combine(f.Root, "copy");
         Assert.Contains(Trust, (await PullRequestCombinations.WriteOutAsync(f.Owner, candidate, copy)).Problem);
         Assert.False(Directory.Exists(copy));
-        var swept = Assert.Single(await w.SweepAsync(f.Owner, Run, [], grace: TimeSpan.Zero));
+        var swept = Assert.Single(await w.SweepAsync(f.Owner, Run, Named(), grace: TimeSpan.Zero));
         Assert.False(swept.Removed);
         Assert.Contains(Trust, swept.Why);
         Assert.Contains(Trust, await PullRequestCombinations.PublishRefusalAsync(f.Owner, Run, "c1", candidate, f.H1));
@@ -1159,7 +1162,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
             Assert.Null((await PullRequestCombinations.WriteOutAsync(f.Owner, merge.Commit!, copy)).Problem);
             Assert.Equal("5 and 7\n", File.ReadAllText(Path.Combine(copy, "a.txt")));
             foreach (var id in new[] { "p1", "p2", "c1" }) w.Saved(Run, id);
-            Assert.Contains(await w.SweepAsync(f.Owner, Run, [], grace: TimeSpan.Zero), s => s.Removed);
+            Assert.Contains(await w.SweepAsync(f.Owner, Run, Named(), grace: TimeSpan.Zero), s => s.Removed);
         }
         finally
         {

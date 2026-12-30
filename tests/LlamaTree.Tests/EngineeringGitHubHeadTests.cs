@@ -17,6 +17,9 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
 {
     private const string Run = PrCheckout.Run;
 
+    /// <summary>What a sweep is told is still relied on, asked when it comes to each preparation.</summary>
+    private static Func<Task<IReadOnlyCollection<string>>> Named(params string[] names) => () => Task.FromResult<IReadOnlyCollection<string>>(names);
+
     private readonly PrCheckout f = new();
     private readonly RepoTrustStore previousStore = RepoTrust.Store;
 
@@ -402,6 +405,8 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
     public async Task The_remote_to_fetch_through_is_the_one_whose_address_is_the_repository_the_pull_request_is_into()
     {
         // Addresses only: nothing is fetched from them here.
+        // And the fixture's own remote is the folder it is here, standing for no repository on a host.
+        PullRequestHeads.TakenFor = null;
         f.Git(f.Owner, "remote", "add", "mine", "https://github.com/me/repo.git");
         f.Git(f.Owner, "remote", "add", "theirs", "git@github.com:UP/Repo.git");
         await f.TrustAsync();
@@ -452,7 +457,7 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
             Assert.Equal(2, kept.Length);
 
             // The other window clears up, with nothing said to be referenced: the preparation is still being worked at.
-            var swept = await second.SweepAsync(f.Owner, Run, []);
+            var swept = await second.SweepAsync(f.Owner, Run, Named());
             Assert.Equal(2, swept.Count);
             Assert.All(swept, s => Assert.False(s.Removed));
             Assert.All(swept, s => Assert.Contains("still at that preparation", s.Why));
@@ -462,12 +467,12 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
             Assert.Equal(HeadsStatus.Busy, (await second.FetchAsync(f.Owner, Run, "p1", f.Source())).Status);
             Assert.Equal(kept, f.OwnRefs());
             // The window that is at it doesn't clear it up under itself either.
-            Assert.All(await first.SweepAsync(f.Owner, Run, []), s => Assert.False(s.Removed));
+            Assert.All(await first.SweepAsync(f.Owner, Run, Named()), s => Assert.False(s.Removed));
             Assert.Equal(pins.Head.Commit, await CandidateBuilder.RetainedAsync(f.Owner, Run, PullRequestRefs.HeadName("p1")));
         }
 
         // Once nobody is at it, what nothing references goes, and no lock is left lying about.
-        var after = await second.SweepAsync(f.Owner, Run, [], grace: TimeSpan.Zero);
+        var after = await second.SweepAsync(f.Owner, Run, Named(), grace: TimeSpan.Zero);
         Assert.All(after, s => Assert.True(s.Removed, s.Why));
         Assert.Empty(f.OwnRefs());
         Assert.Empty(Locks());
@@ -497,7 +502,7 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         Assert.Equal([f.H1, combination.Ref!], referenced.Order(StringComparer.Ordinal));
         // The run was saved, and long enough ago.
         foreach (var id in new[] { "p1", "p2", "c1" }) window.Saved(Run, id);
-        var swept = await window.SweepAsync(f.Owner, Run, referenced, grace: TimeSpan.Zero);
+        var swept = await window.SweepAsync(f.Owner, Run, Named([.. referenced]), grace: TimeSpan.Zero);
 
         string Why(string name) => swept.Single(s => s.Ref == name).Why;
         Assert.Contains("still referenced", Why(pins.Head.Ref));
@@ -532,7 +537,7 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
 
         // Between the moment the refs were listed and the moment one goes, something points it somewhere else.
         var asked = new List<string>();
-        var swept = await window.SweepAsync(f.Owner, Run, [], grace: TimeSpan.Zero, beforeRemoving: name =>
+        var swept = await window.SweepAsync(f.Owner, Run, Named(), grace: TimeSpan.Zero, beforeRemoving: name =>
         {
             asked.Add(name);
             if (name == pins.Head.Ref) f.Git(f.Owner, "update-ref", name, f.B0);
@@ -576,9 +581,9 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         Assert.Equal("isolated", mine.Text.Trim());
         var where = await PullRequestHeads.GitAsync(f.Owner, ["config", "--show-origin", "--get", "llamatree.test"]);
         Assert.Contains("git-global-config", where.Text);
-        // And what it is given on top outranks the repository's own: no hooks folder that could hold one.
-        Assert.Equal("/dev/null", (await PullRequestHeads.GitAsync(f.Owner, ["config", "--get", "core.hooksPath"])).Text.Trim());
-        Assert.Equal("/dev/null", (await PullRequestHeads.GitAsync(f.Owner, ["config", "--get", "core.attributesFile"])).Text.Trim());
+        // And what it is given on top outranks the repository's own: a hooks folder and an attributes file of the app's own, with nothing in them.
+        Assert.StartsWith(f.Nothing.Replace('\\', '/'), (await PullRequestHeads.GitAsync(f.Owner, ["config", "--get", "core.hooksPath"])).Text.Trim());
+        Assert.StartsWith(f.Nothing.Replace('\\', '/'), (await PullRequestHeads.GitAsync(f.Owner, ["config", "--get", "core.attributesFile"])).Text.Trim());
     }
 
     // ---- a name once given ----
@@ -638,19 +643,19 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
         Assert.Equal(5, made.Length);
 
         // Another window clears up meanwhile, told that nothing is referenced and to wait for nothing.
-        var early = await other.SweepAsync(f.Owner, Run, [], grace: TimeSpan.Zero);
+        var early = await other.SweepAsync(f.Owner, Run, Named(), grace: TimeSpan.Zero);
         Assert.Equal(5, early.Count);
         Assert.All(early, s => Assert.False(s.Removed, s.Ref));
         Assert.All(early, s => Assert.Contains("still at that preparation", s.Why));
         Assert.Equal(made, f.OwnRefs());
-        Assert.All(await maker.SweepAsync(f.Owner, Run, [], grace: TimeSpan.Zero), s => Assert.False(s.Removed, s.Ref));
+        Assert.All(await maker.SweepAsync(f.Owner, Run, Named(), grace: TimeSpan.Zero), s => Assert.False(s.Removed, s.Ref));
         Assert.Equal(["pr-run1.c1.lock", "pr-run1.p1.lock"], Locks());
 
         // The run is saved. From then on what it names decides, and what is young is left whatever is said.
         maker.Saved(Run, "p1");
         maker.Saved(Run, "c1");
         Assert.Empty(Locks());
-        var young = await other.SweepAsync(f.Owner, Run, []);
+        var young = await other.SweepAsync(f.Owner, Run, Named());
         Assert.All(young, s => Assert.False(s.Removed, s.Ref));
         Assert.All(young, s => Assert.Contains("less than 10 minutes ago", s.Why));
         Assert.Equal(made, f.OwnRefs());
@@ -658,7 +663,7 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
 
         // Later, with a run that names the merge and its combination: those stay, the rest goes.
         var run = new EngineeringRun { RunId = Run, RepoIdentity = f.Owner, BaseCommit = f.B0 };
-        var later = await other.SweepAsync(f.Owner, Run, PullRequestHeads.Referenced(run, [merge, combination.Ref]), now: DateTime.UtcNow + PullRequestHeads.SweepGrace + TimeSpan.FromMinutes(1));
+        var later = await other.SweepAsync(f.Owner, Run, Named([.. PullRequestHeads.Referenced(run, [merge, combination.Ref])]), now: DateTime.UtcNow + PullRequestHeads.SweepGrace + TimeSpan.FromMinutes(1));
         Assert.Equal(
             [
                 $"refs/llamatree/disposable/{Run}/c1 {combination.Commit}",
@@ -669,7 +674,7 @@ public sealed class EngineeringGitHubHeadTests : IDisposable
             f.OwnRefs());
         Assert.Equal(pins.Head.Ref, Assert.Single(later, s => s.Removed).Ref);
         // What couldn't be read whole removes nothing.
-        Assert.All(await other.SweepAsync(f.Owner, Run, [PullRequestHeads.Everything], grace: TimeSpan.Zero), s => Assert.False(s.Removed));
+        Assert.All(await other.SweepAsync(f.Owner, Run, Named(PullRequestHeads.Everything), grace: TimeSpan.Zero), s => Assert.False(s.Removed));
         Assert.Equal(4, f.OwnRefs().Length);
         Assert.Empty(Locks());
         f.Untouched(before);

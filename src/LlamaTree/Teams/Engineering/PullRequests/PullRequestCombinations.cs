@@ -547,7 +547,7 @@ internal static partial class PullRequestCombinations
     }
 
     /// <summary>Takes away what a go at writing out left: the folder when it was made for it, else only what is in it (it was empty before).</summary>
-    private static void Unwrite(string folder, bool made)
+    internal static void Unwrite(string folder, bool made)
     {
         if (made) { Discard(folder); return; }
         try
