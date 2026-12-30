@@ -76,20 +76,23 @@ public partial class EngineeringGitHubSnapshotTests
     }
 
     [Fact]
-    public async Task Pages_that_no_cursor_names_are_removed_by_the_window_that_keeps_pages_and_nothing_else_is()
+    public async Task Pages_of_a_pull_request_that_its_cursor_does_not_name_are_removed_when_its_pages_are_next_kept_and_nothing_else_is()
     {
         using var temp = new TempFolder();
         var clock = new JournalClock(T0);
         var owner = Watched(temp, clock);
         var store = new EngineeringTempStore(temp.Path, clock);
-        // Left by a window that ended in the middle of keeping pages, before this was put right; and something else of the profile's.
-        var left = store.Put(JournalPageStore.Purpose, Encoding.UTF8.GetBytes("""{"schema":1,"scope":"another","pages":[]}"""), JournalPageStore.Lifetime);
+        // Left by a window that ended after putting this pull request's new pages away and before removing the ones before; pages of
+        // another pull request (another project's, it may be: the store is the profile's); and something else of the profile's.
+        var left = store.Put(JournalPageStore.Purpose, Encoding.UTF8.GetBytes(new System.Text.Json.Nodes.JsonObject { ["schema"] = 1, ["scope"] = Link.Fingerprint, ["pages"] = new System.Text.Json.Nodes.JsonArray() }.ToJsonString()), JournalPageStore.Lifetime);
+        var another = store.Put(JournalPageStore.Purpose, Encoding.UTF8.GetBytes("""{"schema":1,"scope":"another","pages":[]}"""), JournalPageStore.Lifetime);
         var others = store.Put("something-else", Encoding.UTF8.GetBytes("not pages"), JournalPageStore.Lifetime);
 
         Read(await Reads(new PrScene(), new JournalPageStore(owner, store), time: clock).ReadAsync(Request(1)));
 
         Assert.Null(store.Find(left.Id));
+        Assert.NotNull(store.Find(another.Id));
         Assert.NotNull(store.Find(others.Id));
-        Assert.Equal(2, Directory.GetFiles(store.Folder, "*.entry").Length);
+        Assert.Equal(3, Directory.GetFiles(store.Folder, "*.entry").Length);
     }
 }

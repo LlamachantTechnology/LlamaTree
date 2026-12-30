@@ -61,6 +61,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     private CancellationTokenSource? reading;
     private int life;                       // changes whenever a reading under way is no longer wanted
     private long issued, spent;
+    private long basis;                     // what the journal counted of this watch's requests when this window last read or wrote that: spent - basis is asked and not yet written
     private int refusals;                   // refusals in a row that didn't say why
     // When a reading is next due and before when nobody asks (GitHub said so), on the clock that only goes forward.
     private TimeSpan due, notBefore;
@@ -201,11 +202,11 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     /// (<see cref="JournalCode.Busy"/> when it could not be changed just now, <see cref="JournalCode.PausedByPerson"/>,
     /// <see cref="JournalCode.StoppedByPerson"/> or <see cref="JournalCode.PersonOnly"/> when it is the person's to do).
     /// </summary>
-    private string? Keep(string state, string? reason, PrPersonAct? by = null, string? policy = null)
+    private string? Keep(string state, string? reason, PrPersonAct? by = null, string? policy = null, long? expected = null)
     {
         if (Owner == null) return null;
         JournalWrite how;
-        if (by != null) how = JournalWrite.ByPerson(by.By);
+        if (by != null) how = JournalWrite.ByPerson(by.By, expected: expected);
         else if (Owner.Lease is { } lease) how = new(Actor: ReferenceActor.Host, Under: lease);
         else if (state == WatchState.Stopped) how = new(Actor: ReferenceActor.Host);
         else return JournalCode.LeaseLost;
@@ -265,7 +266,6 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
             || !long.TryParse(until, NumberStyles.None, CultureInfo.InvariantCulture, out var seconds)) return;
         lock (gate)
         {
-            if (count > spent) spent = count;
             var now = Now;
             // Never longer than a watch waits, whatever is written there.
             if (seconds > now.ToUnixTimeSeconds() && seconds < 253402300800)
@@ -276,24 +276,61 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         }
     }
 
+    /// <summary>How many requests the journal counts for this watch; none when it keeps no count.</summary>
+    private long Counted(JournalState state) =>
+        state.Cursor(CounterName)?.Value.Split(' ') is ["v1" or "v2", var asked, ..] && long.TryParse(asked, NumberStyles.None, CultureInfo.InvariantCulture, out var count) ? count : 0;
+
+    /// <summary>
+    /// Takes up what the journal counts now: that, and beside it what this window asked and has not written yet (never the larger of
+    /// the two). So a window that lost the lease in the middle of a reading and has it again adds what it asked to what whoever read
+    /// meanwhile wrote, and nothing either of them asked is given back.
+    /// </summary>
+    private void Merge(JournalState state)
+    {
+        var count = Counted(state);
+        lock (gate)
+        {
+            if (count == basis) return;
+            Interlocked.Add(ref spent, count - basis);
+            basis = count;
+        }
+    }
+
     /// <summary>
     /// Keeps them, when they changed and this window holds the lease: written under it and for the watch, which is the one way the
-    /// journal keeps a watched link's cursor. While the person has the watch paused (or a recovery holds it) the journal keeps nothing
-    /// for it, so the numbers stay in this window and are written with the next write the journal takes (after the person's resume).
-    /// What that costs: when the window is closed or dies while the person's pause stands, the requests sent since the last write
-    /// that was taken are given back to the watch at the next start. That is at most what one reading sends (the one the pause cut
-    /// short): a pause made in this window writes the count first (<see cref="Pause"/>), and every reading that ends writes it.
+    /// journal keeps a watched link's cursor. While the person has the watch paused (or a recovery holds it), and while another window
+    /// has the lease, nothing is written, so what was asked meanwhile stays counted in this window; it is written with the first write
+    /// the journal takes after that: when the watch is set going again (<see cref="Going"/>), when a reading begins under the lease
+    /// that was taken again, when a reading ends, and before a pause made in this window (<see cref="Pause"/>). What is written is what
+    /// the journal counts now and this window's own unwritten part beside it (<see cref="Merge"/>).
+    /// <para>
+    /// What can still be given back to a watch: what a window asked and had not written when it was closed or died while the person's
+    /// pause stood or another window had the lease. That is at most what one reading sends, the one that was cut short.
+    /// </para>
     /// </summary>
-    private void Persist()
+    /// <param name="unwritten">Only when requests were asked that the journal does not count yet: nothing is written to say a wait or a reader alone.</param>
+    private void Persist(bool unwritten = false)
     {
         try
         {
             if (Owner?.Lease is not { } lease) return;
-            string value;
-            lock (gate) value = $"v2 {spent.ToString(CultureInfo.InvariantCulture)} {(limitedUntil > Now ? limitedUntil.ToUnixTimeSeconds() : 0).ToString(CultureInfo.InvariantCulture)} {limitedFor ?? "-"} {readAs ?? "-"}";
-            if (value == keptAs || Owner.Journal.Read() is not { Problem: null } view) return;
+            (string Value, long Count) Now()
+            {
+                lock (gate)
+                {
+                    var count = Interlocked.Read(ref spent);
+                    return ($"v2 {count.ToString(CultureInfo.InvariantCulture)} {(limitedUntil > this.Now ? limitedUntil.ToUnixTimeSeconds() : 0).ToString(CultureInfo.InvariantCulture)} {limitedFor ?? "-"} {readAs ?? "-"}", count);
+                }
+            }
+            bool nothing;
+            lock (gate) nothing = Interlocked.Read(ref spent) == basis;
+            if (unwritten && nothing || Now().Value == keptAs || Owner.Journal.Read() is not { Problem: null } view) return;
+            Merge(view.State);
+            var (value, counted) = Now();
             var number = (view.State.Cursor(CounterName)?.Sequence ?? 0) + 1;
-            if (Owner.Journal.Cursor(CounterName, number, value, new JournalWrite(Under: lease, Watch: Link.Fingerprint)).Ok) keptAs = value;
+            if (!Owner.Journal.Cursor(CounterName, number, value, new JournalWrite(Under: lease, Watch: Link.Fingerprint)).Ok) return;
+            keptAs = value;
+            lock (gate) basis = counted;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { }
     }
@@ -399,13 +436,15 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         if (forgotten && !(relink && by != null)) return Forgotten();
         var (code, at) = Parse(kept?.Why);
         journalPolicy = kept?.Policy ?? First();
-        if (Lowest() == PrPolicy.Off) return Halt(PrWatchState.Stopped, PrWatchReason.Off, at);
+        // Turned off, nothing is read and nothing is set going. A watch that stands paused for something only the person ends, or held,
+        // is shown as that all the same: it is what the journal has, and what the person would find in any other window.
+        var off = Lowest() == PrPolicy.Off;
 
         var write = kept == null;
         switch (kept?.State)
         {
             case WatchState.Held:
-                if (!resume || by == null) return Halt(PrWatchState.Paused, PrWatchReason.Held, at);
+                if (off || !resume || by == null) return Halt(PrWatchState.Paused, PrWatchReason.Held, at);
                 write = true;
                 break;
             case WatchState.Stopped:
@@ -416,15 +455,17 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
                 }
                 write = true;
                 break;
-            case WatchState.Paused when code == PrWatchReason.Shutdown:
+            case WatchState.Paused when code == PrWatchReason.Shutdown && kept.By != ReferenceActor.Person:
                 write = true;   // closed while watching: gone on with
                 break;
             case WatchState.Paused:
-                var reason = code != null && PrWatchReason.Pauses.Contains(code) ? code : PrWatchReason.ByPerson;
-                if (!resume || by == null && PrWatchReason.PersonOnly.Contains(reason)) return Halt(PrWatchState.Paused, reason, at);
+                var reason = code != null && PrWatchReason.Pauses.Contains(code) && kept.By != ReferenceActor.Person ? code : PrWatchReason.ByPerson;
+                if (off && (kept.By == ReferenceActor.Person || kept.PersonOnly || PrWatchReason.PersonOnly.Contains(reason))) return Halt(PrWatchState.Paused, reason, at);
+                if (!off && (!resume || by == null && PrWatchReason.PersonOnly.Contains(reason))) return Halt(PrWatchState.Paused, reason, at);
                 write = true;
                 break;
         }
+        if (off) return Halt(PrWatchState.Stopped, PrWatchReason.Off, at);
         // What the person did is kept whoever holds the lease, and before the lease is asked for.
         if (write && by != null)
         {
@@ -442,6 +483,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         bool first;
         lock (gate) (first, owned) = (!owned, true);
         if (first) TakeUp(view.State);
+        Merge(view.State);
         if (!write) return null;
         return Keep(WatchState.Watching, null) switch
         {
@@ -469,6 +511,8 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
             failedUntil = TimeSpan.Zero;
             wait = notBefore > Mono ? notBefore - Mono : TimeSpan.Zero;
         }
+        // Set going (again): what was asked while nothing could be written is written now, with the first write the journal takes.
+        Persist(unwritten: true);
         return Set(s => s with
         {
             State = PrWatchState.Watching, Reason = null, Why = s.Snapshot == null ? NothingYet : null, Freshness = Shown(s), Refreshing = false, NextRefreshAt = DueIn(wait), Failures = 0, StoppedAt = null, NotKept = null,
@@ -548,7 +592,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
             {
                 bool lost, told;
                 lock (gate) (lost, lostLease, told, fenced) = (lostLease, false, fenced, false);
-                // The person paused or stopped this watch from another window, or a recovery holds it: the journal says which, and the watch stands as it says.
+                // The person paused or stopped this watch from another window, a recovery holds it, or the journal can't be gone by any more: the journal says which, and the watch stands as it says.
                 // The lease went to another window in the middle: given up at once, and back to waiting for it.
                 ended = Over(lived) ? Status : told ? Own() ?? Set(s => s with { Refreshing = false }) : lost ? Waiting() : Set(s => s with { Refreshing = false });
             }
@@ -587,7 +631,9 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     /// <summary>
     /// Every request is counted as it is sent, and between two of them the lease is renewed when it is time: for this watch, which is
     /// where a window that reads finds out, at the latest, that the person paused or stopped the watch from another window. Then the
-    /// reading ends here and the lease stays. A journal that was busy says nothing: the next request asks again.
+    /// reading ends here and the lease stays. So it does when the journal is found damaged, a newer program's, another project's or
+    /// gone (<see cref="Broken"/>): nothing is read under a journal that can't be gone by, and the watch pauses for that. A journal that
+    /// was busy, or could not be written just now, says nothing: the next request asks again.
     /// </summary>
     private void Sent(int requests = 1)
     {
@@ -601,13 +647,16 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
             lock (gate) lostLease = true;
             throw new OperationCanceledException("The watcher's lease is another window's now.");
         }
-        else if (Fence(refused))
+        else if (Fence(refused) || Broken(refused))
         {
             Interlocked.Add(ref spent, -requests);
             lock (gate) fenced = true;
-            throw new OperationCanceledException("The person paused or stopped this watch, or a recovery holds it.");
+            throw new OperationCanceledException("The person paused or stopped this watch, a recovery holds it, or the journal can't be gone by.");
         }
     }
+
+    /// <summary>Whether the journal answered that it can't be gone by at all: damaged, written by a newer program, another project's, or not to be found now.</summary>
+    private static bool Broken(string? code) => code is JournalCode.Damaged or JournalCode.Newer or JournalCode.OtherProject or JournalCode.Unavailable;
 
     /// <summary>
     /// Checks the link against GitHub. What that sends is counted as it is sent, one by one (<see cref="GitHubClient.Told"/>): a check
@@ -626,6 +675,8 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         if (Interlocked.Read(ref spent) >= Options.MaxRequests) return Stop(PrWatchReason.BudgetExhausted);
         if (Own() is { } not) return not;
         renewed = Mono;
+        // Under the lease (taken again, it may be): what this window asked and could not write is written before anything more is asked.
+        Persist(unwritten: true);
         if (Interlocked.Read(ref spent) >= Options.MaxRequests) return Stop(PrWatchReason.BudgetExhausted);   // counted before this window began, too
 
         // Who reads, found out from the credential store alone. Nobody, while what was read with a credential has none: then nothing is asked.
@@ -691,7 +742,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
                 case PrReadOutcome.Late:
                     return Unshown(PrWatchReason.Late);
                 case PrReadOutcome.NotKept:
-                    // Not kept because the person paused or stopped the watch meanwhile (or a recovery holds it): it stands as the journal says, and nothing of the reading is shown.
+                    // Not kept because the person paused or stopped the watch meanwhile, a recovery holds it, or the journal can't be gone by any more: it stands as the journal says, and nothing of the reading is shown.
                     return read.Reason == IGitHubPageStore.NotOwner ? Waiting() : read.Reason == IGitHubPageStore.Fenced ? Own() ?? Failed(PrWatchReason.Unread) : Failed(PrWatchReason.Unread);
                 default:
                     return read.Reason switch
@@ -858,6 +909,11 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     /// The person pauses the watch: reading stops until the person resumes it, and the reading under way is given
     /// up. Written to the journal as the person's, whichever window holds the lease, so the window that reads stops
     /// at its next reading; when the journal does not keep it, <see cref="PrWatchStatus.NotKept"/> says so.
+    /// <para>
+    /// The journal is read first, and the pause is written only while the journal is still as it was read: a window that has not heard
+    /// that the person unlinked the pull request elsewhere (or forgot it) does not undo that by pausing. Then the watch stands as the
+    /// journal says, stopped, and nothing is written.
+    /// </para>
     /// </summary>
     public PrWatchStatus Pause(PrPersonAct by)
     {
@@ -865,7 +921,27 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         if (Status.State is not (PrWatchState.Watching or PrWatchState.Paused)) return Status;
         GiveUp();
         Persist();   // before the pause is kept: after it, the journal keeps nothing for this watch until the person resumes
-        return Halt(PrWatchState.Paused, PrWatchReason.ByPerson, notKept: Keep(WatchState.Paused, PrWatchReason.ByPerson, by));
+        string? refused;
+        for (var go = 1; ; go++)
+        {
+            long? revision = null;
+            try
+            {
+                if (Owner?.Journal.Read() is { Problem: null } view)
+                {
+                    revision = view.State.Revision;
+                    var kept = view.State.Watch(Link.Fingerprint);
+                    bool was;
+                    lock (gate) was = known;
+                    if (kept?.State == WatchState.Stopped || kept == null && (was || view.State.WatchForgotten(Link.Fingerprint))) return Own() ?? Status;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            refused = Keep(WatchState.Paused, PrWatchReason.ByPerson, by, expected: revision);
+            // The journal changed between the reading and the writing: read again, and decide again.
+            if (refused != JournalCode.StaleRevision || go >= 3) break;
+        }
+        return Halt(PrWatchState.Paused, PrWatchReason.ByPerson, notKept: refused);
     }
 
     /// <summary>
@@ -901,6 +977,11 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     /// written back, so there is nothing to be stale about.
     /// </para>
     /// <para>Without a journal there is nowhere to keep that the person allowed more: less is taken, more is not (<see cref="JournalCode.Unavailable"/>).</para>
+    /// <para>
+    /// Turned off (<see cref="PrPolicy.Off"/>), the watch stops, and the journal keeps that as the host's stop; except where the person
+    /// paused the watch or a recovery holds it, which nobody but the person moves: then the policy is kept, the watch is shown as the
+    /// journal has it (paused, and reading nothing), and <see cref="PrWatchStatus.NotKept"/> says the stop was not kept.
+    /// </para>
     /// </summary>
     public PrWatchStatus SetPolicy(PrPersonAct by, string policy)
     {
@@ -925,7 +1006,16 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         if (refused == JournalCode.ForgottenByPerson) return Forgotten();
         if (refused == null) lock (gate) journalPolicy = policy;
         var now = Set(s => s with { NotKept = refused });
-        return refused == null && Lowest() == PrPolicy.Off && now.State is PrWatchState.Watching or PrWatchState.Paused ? Stop(PrWatchReason.Off) : now;
+        if (refused != null || Lowest() != PrPolicy.Off || now.State is not (PrWatchState.Watching or PrWatchState.Paused)) return now;
+        // Turned off: nothing is read any more. The stop is the host's to keep, which the journal takes for a watch that is watched or
+        // that LlamaTree paused. For one the person paused, or a recovery holds, it does not: that watch stands as the journal has it
+        // (paused, under a policy that reads nothing), and the status says the stop was not kept.
+        GiveUp();
+        var stop = Keep(WatchState.Stopped, PrWatchReason.Off);
+        if (stop == Gone) return Forgotten();
+        if (!Fence(stop)) return Halt(PrWatchState.Stopped, PrWatchReason.Off, notKept: stop);
+        var stands = Own() ?? Status;
+        return stands.State == PrWatchState.Paused ? Set(s => s with { NotKept = stop }) : stands;
     }
 
     /// <summary>

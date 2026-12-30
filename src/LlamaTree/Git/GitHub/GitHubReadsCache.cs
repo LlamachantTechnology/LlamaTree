@@ -52,7 +52,7 @@ internal interface IGitHubPageStore
     void Forget(string scope, JournalPerson? by);
 
     public const string Late = "late", NotOwner = "notOwner", NotSaved = "notSaved";
-    /// <summary>Not kept because the person paused, stopped or forgot the watch the pages are of, a recovery holds it, or the journal keeps no such watch: whoever reads for it stops and looks at what the journal says.</summary>
+    /// <summary>Not kept because the person paused, stopped or forgot the watch the pages are of, a recovery holds it, the journal keeps no such watch, or the journal can't be gone by any more (damaged, a newer program's, another project's, none): whoever reads for it stops and looks at what the journal says.</summary>
     public const string Fenced = "fenced";
 }
 
@@ -96,8 +96,19 @@ internal sealed class MemoryPageStore : IGitHubPageStore
 /// paused, stopped or forgotten it. So pages are kept for a watched pull request and for nothing else, and a reading
 /// made for no watch is not kept (<see cref="IGitHubPageStore.Fenced"/>). A reading that ends after a
 /// later one was kept is refused there (<see cref="JournalCode.Late"/>). Nothing GitHub sent is in the journal:
-/// not a validator, not an address, not a word. When the pull request is unlinked the cursor is removed. (Before the
-/// journal could remove one, a cursor was left with the value "v1 none none": one still there is read as no pages.)
+/// not a validator, not an address, not a word. When the pull request is unlinked the cursor is removed.
+/// <para>
+/// The journal first: the cursor names the pages by their digest ("v2 digest") and is written before anything is put
+/// in the temporary store, so a window that ends between the two leaves a cursor that names nothing, which is read as
+/// no pages, and never pages that nothing names. Pages a refused cursor would have named are not put anywhere. What
+/// the cursor named before is removed once the new pages are in; should a window end before that, the next time pages
+/// of the same pull request are kept, everything of that pull request's in the temporary store but the new pages is
+/// removed (looked for once for each pull request by each store, by what the entries themselves say they are of, so
+/// nothing of another pull request or another project is touched). Pages are found again by their digest: the store
+/// makes its own ids, which are not known before it is given the pages. Pages that are the very ones kept before are not
+/// put a second time; they go when their time in the temporary store is up, and are then read again.
+/// </para>
+/// <para>Cursors of earlier forms are read: "v1 id digest" names the store's id too, and "none" in either is no pages.</para>
 /// </summary>
 internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringTempStore temp, PullRequestWatchOwner? owner = null) : IGitHubPageStore
 {
@@ -109,6 +120,12 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
     /// <summary>How long pages are kept: as long as the temporary store keeps anything.</summary>
     public static readonly TimeSpan Lifetime = EngineeringTempStore.MaxLifetime;
     private const string Nothing = "none";
+    private const string Entries = "*.entry";
+
+    /// <summary>The temporary store's ids of pages, by their digest, as this store put or found them: what saves looking through the store.</summary>
+    private readonly Dictionary<string, string> ids = new(StringComparer.Ordinal);
+    /// <summary>The pull requests whose leftovers were looked for already.</summary>
+    private readonly HashSet<string> cleared = new(StringComparer.Ordinal);
 
     /// <exception cref="JournalUnavailableException">There is none to go by now.</exception>
     public EngineeringJournal Journal => journal ?? Owner?.Journal ?? throw new JournalUnavailableException("No journal was given to keep pages under.");
@@ -124,13 +141,70 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
         try { view = Journal.Read(); }
         catch (JournalUnavailableException) { return (0, null, null); }
         if (view.Problem != null || view.State.Cursor(CursorName(scope)) is not { } cursor) return (0, null, null);
-        var parts = cursor.Value.Split(' ');
-        return parts is ["v1", var id, var digest] && id != Nothing ? (cursor.Sequence, id, digest) : (cursor.Sequence, null, null);
+        return cursor.Value.Split(' ') switch
+        {
+            ["v2", var digest] when digest != Nothing => (cursor.Sequence, null, digest),
+            ["v1", var id, var digest] when id != Nothing && digest != Nothing => (cursor.Sequence, id, digest),
+            _ => (cursor.Sequence, null, null),
+        };
+    }
+
+    /// <summary>Everything of pages that the temporary store holds whole and within its time, whichever pull request and project it is of.</summary>
+    private List<TempEntry> Held()
+    {
+        var held = new List<TempEntry>();
+        try
+        {
+            if (!Directory.Exists(Temp.Folder)) return held;
+            foreach (var file in Directory.GetFiles(Temp.Folder, Entries))
+            {
+                try
+                {
+                    if (Temp.Find(Path.GetFileNameWithoutExtension(file)) is { Purpose: Purpose } entry) held.Add(entry);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        return held;
+    }
+
+    /// <summary>The temporary store's id of the pages with <paramref name="digest"/>; null when it holds none.</summary>
+    private string? IdOf(string digest)
+    {
+        string? known;
+        lock (ids) ids.TryGetValue(digest, out known);
+        try
+        {
+            if (known != null && Temp.Find(known)?.Digest == digest) return known;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+        var found = Held().FirstOrDefault(e => e.Digest == digest)?.Id;
+        lock (ids)
+        {
+            if (found == null) ids.Remove(digest);
+            else ids[digest] = found;
+        }
+        return found;
+    }
+
+    /// <summary>The pull request the pages in an entry say they are of; null when it can't be read as pages.</summary>
+    private string? ScopeOf(string id)
+    {
+        try
+        {
+            if (Temp.Read(id) is not { } bytes) return null;
+            using var doc = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 8 });
+            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("scope", out var scope) && scope.ValueKind == JsonValueKind.String ? scope.GetString() : null;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException) { return null; }
     }
 
     public GitHubKept Load(string scope)
     {
         var (sequence, id, digest) = Cursor(scope);
+        if (digest == null) return new(sequence, []);
+        id ??= IdOf(digest);
         if (id == null) return new(sequence, []);
         try
         {
@@ -155,52 +229,85 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
         // Under the watcher's lease or not at all: a store made with no owner, or whose owner does not hold the lease now, keeps nothing in the journal.
         if (Owner?.Lease is not { } lease) return IGitHubPageStore.NotOwner;
         var before = Cursor(scope);
-        string id = Nothing, digest = Nothing;
+        // As many pages as one thing in the temporary store holds; the rest are read again next time.
+        var list = new JsonArray();
+        long size = 1000;
+        foreach (var p in pages)
+        {
+            var one = new JsonObject
+            {
+                ["host"] = p.Host, ["repository"] = p.Repository, ["resource"] = p.Resource, ["principal"] = p.Principal, ["page"] = p.Page, ["url"] = p.Url, ["etag"] = p.ETag, ["digest"] = p.Digest, ["body"] = p.Body, ["next"] = p.Next, ["seal"] = p.Seal,
+            };
+            var length = Encoding.UTF8.GetByteCount(one.ToJsonString());
+            if (size + length + 1 > EngineeringTempStore.MaxEntry) continue;
+            size += length + 1;
+            list.Add(one);
+        }
+        var bytes = Encoding.UTF8.GetBytes(new JsonObject { ["schema"] = 1, ["scope"] = scope, ["pages"] = list }.ToJsonString());
+        // As the temporary store says what an entry holds.
+        var digest = "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+
+        // The journal first. Written for the watch (the scope is its link's fingerprint): the journal refuses it once the person paused or
+        // stopped that watch, and then nothing was put anywhere.
+        JournalAnswer answer;
+        try { answer = Journal.Cursor(CursorName(scope), sequence, $"v2 {digest}", new JournalWrite(Under: lease, Watch: scope)); }
+        catch (JournalUnavailableException) { answer = new JournalAnswer(false, JournalCode.Unavailable, null, 0); }
+        if (!answer.Ok)
+            return answer.Code switch
+            {
+                JournalCode.Late => IGitHubPageStore.Late,
+                JournalCode.LeaseLost => IGitHubPageStore.NotOwner,
+                JournalCode.PausedByPerson or JournalCode.StoppedByPerson or JournalCode.ForgottenByPerson or JournalCode.PersonOnly or JournalCode.Unknown
+                    or JournalCode.Damaged or JournalCode.Newer or JournalCode.OtherProject or JournalCode.Unavailable => IGitHubPageStore.Fenced,
+                _ => IGitHubPageStore.NotSaved,
+            };
+
+        string? id = null;
         try
         {
-            // As many pages as one thing in the temporary store holds; the rest are read again next time.
-            var list = new JsonArray();
-            long size = 1000;
-            foreach (var p in pages)
+            // The very pages that were kept before, and still there: they are the ones the cursor names, and are not put a second time.
+            if (digest == before.Digest) id = IdOf(digest);
+            if (id == null)
             {
-                var one = new JsonObject
+                var entry = Temp.Put(Purpose, bytes, Lifetime);
+                if (entry.Digest == digest) id = entry.Id;
+                else Temp.Remove(entry.Id);   // not what the cursor names: nothing would ever find it
+                lock (ids)
                 {
-                    ["host"] = p.Host, ["repository"] = p.Repository, ["resource"] = p.Resource, ["principal"] = p.Principal, ["page"] = p.Page, ["url"] = p.Url, ["etag"] = p.ETag, ["digest"] = p.Digest, ["body"] = p.Body, ["next"] = p.Next, ["seal"] = p.Seal,
-                };
-                var length = Encoding.UTF8.GetByteCount(one.ToJsonString());
-                if (size + length + 1 > EngineeringTempStore.MaxEntry) continue;
-                size += length + 1;
-                list.Add(one);
+                    if (id != null) ids[digest] = id;
+                }
             }
-            var entry = Temp.Put(Purpose, Encoding.UTF8.GetBytes(new JsonObject { ["schema"] = 1, ["scope"] = scope, ["pages"] = list }.ToJsonString()), Lifetime);
-            (id, digest) = (entry.Id, entry.Digest);
         }
         // The pages not being kept only means they are read again. The reading's number is kept all the same.
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException) { }
+        Clear(scope, before, id);
+        return null;
+    }
 
-        // Written for the watch (the scope is its link's fingerprint): the journal refuses it once the person paused or stopped that watch.
-        JournalAnswer answer;
-        try { answer = Journal.Cursor(CursorName(scope), sequence, $"v1 {id} {digest}", new JournalWrite(Under: lease, Watch: scope)); }
-        catch (JournalUnavailableException) { answer = new JournalAnswer(false, JournalCode.Unavailable, null, 0); }
-        if (answer.Ok)
+    /// <summary>
+    /// Removes what the temporary store still holds of <paramref name="scope"/>'s pages beside the ones just put (<paramref name="keep"/>):
+    /// what the cursor named before, and, the first time this store keeps pages of that pull request, everything else that says it is of it
+    /// (what a window that ended in the middle left).
+    /// </summary>
+    private void Clear(string scope, (long Sequence, string? Id, string? Digest) before, string? keep)
+    {
+        try
         {
-            if (before.Id != null && before.Id != id) Temp.Remove(before.Id);
-            return null;
+            if ((before.Id ?? (before.Digest == null ? null : IdOf(before.Digest))) is { } old && old != keep) Temp.Remove(old);
+            bool first;
+            lock (ids) first = cleared.Add(scope);
+            if (!first) return;
+            foreach (var entry in Held())
+                if (entry.Id != keep && ScopeOf(entry.Id) == scope) Temp.Remove(entry.Id);
         }
-        if (id != Nothing) Temp.Remove(id);
-        return answer.Code switch
-        {
-            JournalCode.Late => IGitHubPageStore.Late,
-            JournalCode.LeaseLost => IGitHubPageStore.NotOwner,
-            JournalCode.PausedByPerson or JournalCode.StoppedByPerson or JournalCode.ForgottenByPerson or JournalCode.PersonOnly or JournalCode.Unknown => IGitHubPageStore.Fenced,
-            _ => IGitHubPageStore.NotSaved,
-        };
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
     /// <summary>Forgets the pages. The cursor stays as it is, with the number of the last reading: it names pages that are no longer there, which is read as none.</summary>
     public void Drop(string scope)
     {
-        var (_, id, _) = Cursor(scope);
+        var (_, id, digest) = Cursor(scope);
+        id ??= digest == null ? null : IdOf(digest);
         if (id == null) return;
         try { Temp.Remove(id); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
