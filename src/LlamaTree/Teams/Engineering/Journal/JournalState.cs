@@ -256,12 +256,21 @@ internal static class WatchState
 /// <param name="Why">Why it is paused or stopped, in words; null while it is watched.</param>
 /// <param name="By">"person" when the person put it where it stands; null when LlamaTree did.</param>
 /// <param name="PersonOnly">It was held back by a recovery and the person has not acted on it since: whatever it stands as now, only the person sets it going.</param>
+/// <param name="Held">
+/// A <see cref="WatchHeld"/>: why it was held, from when it is held until the person acts on it (it stays through a
+/// stop of LlamaTree's, as <paramref name="PersonOnly"/> does). Null on a watch that is not held back; also on one
+/// held by a journal written before this was said, which is then told apart as before (a watch held for a lost
+/// journal has <paramref name="PersonOnly"/> while its state is <see cref="WatchState.Held"/>).
+/// </param>
 internal sealed record WatchEntry(PrLink Link, string State, string Policy, string? Why, string? By = null, bool PersonOnly = false, string? Held = null);
 
-/// <summary>Why a watch is held. A shape only as yet: nothing says it.</summary>
+/// <summary>Why a watch is held (<see cref="WatchEntry.Held"/>): the two ways the journal holds one back.</summary>
 internal static class WatchHeld
 {
-    public const string LostJournal = "lostJournal", Recovered = "recovered";
+    /// <summary>The journal was lost (gone, or started afresh) and the watch was first kept after that by someone other than the person: what the person had chosen for it is not known.</summary>
+    public const string LostJournal = "lostJournal";
+    /// <summary>The journal was brought back from the copy before it, which may not know that the watch was paused, stopped or allowed less since.</summary>
+    public const string Recovered = "recovered";
     public static readonly IReadOnlyList<string> All = [LostJournal, Recovered];
 }
 
@@ -621,6 +630,7 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
         var o = new JsonObject { ["link"] = w.Link.ToJson(), ["state"] = w.State, ["policy"] = w.Policy, ["why"] = w.Why };
         if (w.By != null) o["by"] = w.By;
         if (w.PersonOnly) o["personOnly"] = "yes";
+        if (w.Held != null) o["held"] = w.Held;
         return o;
     }
 
@@ -707,10 +717,10 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
         {
             var (state, policy, why) = (w.Text("state"), w.Text("policy"), w.TextOrNull("why"));
             if (!WatchState.All.Contains(state) || !PrPolicy.All.Contains(policy)) throw w.NotWhole("A watch says a state or a policy there isn't.");
-            var (by, personOnly) = (w.TextIfAny("by", 40), w.TextIfAny("personOnly", 10));
-            if (by is not (null or ReferenceActor.Person) || personOnly is not (null or "yes")) throw w.NotWhole("A watch says who put it where it stands in a way that isn't known.");
+            var (by, personOnly, held) = (w.TextIfAny("by", 40), w.TextIfAny("personOnly", 10), w.TextIfAny("held", 40));
+            if (by is not (null or ReferenceActor.Person) || personOnly is not (null or "yes") || held != null && !WatchHeld.All.Contains(held)) throw w.NotWhole("A watch says who put it where it stands in a way that isn't known.");
             var link = w.Object("link");
-            return new WatchEntry(Part(link, PrLink.Read(Raw(link))), state, policy, why, by, personOnly != null);
+            return new WatchEntry(Part(link, PrLink.Read(Raw(link))), state, policy, why, by, personOnly != null, held);
         });
         var cursors = o.List("cursors", c => new CursorEntry(c.Text("name", MaxName), c.Long("sequence"), c.Text("value", MaxValue), c.TextIfAny("link", 400)));
         var repairs = o.List("repairs", r => Part(r, RepairIntent.Read(Raw(r))));

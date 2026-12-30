@@ -45,6 +45,11 @@ internal static partial class JournalSecrets
     /// webhook's address, and the first line of a key block. For whoever keeps a list of its own (the scenario
     /// store, the quoting of what a host said) to ask instead.
     /// </summary>
+    /// <remarks>
+    /// This, <see cref="Kind"/> and <see cref="Armoured"/> are asked by other components (the scenario store and the
+    /// quoting): their names, parameters and what they return stay as they are. Shapes are added to the pattern;
+    /// none is taken out or narrowed without those callers.
+    /// </remarks>
     public static Regex IssuedShapes => Issued();
 
     /// <summary>Whether <paramref name="text"/> has one of <see cref="IssuedShapes"/> in it.</summary>

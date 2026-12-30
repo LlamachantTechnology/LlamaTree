@@ -299,7 +299,7 @@ internal sealed class EngineeringJournal
             Revision = revision,
             Epoch = Math.Max(copy.Epoch, seen?.Epoch ?? 0) + 1,
             // The lost change may have been the person pausing or stopping a watch, or allowing it less: none goes on by itself.
-            Watches = [.. copy.Watches.Select(w => w.State is WatchState.Watching or WatchState.Paused ? w with { State = WatchState.Held, Why = HeldBack } : w)],
+            Watches = [.. copy.Watches.Select(w => w.State is WatchState.Watching or WatchState.Paused ? w with { State = WatchState.Held, Why = HeldBack, Held = WatchHeld.Recovered } : w)],
             // It may have been a repair being reserved, which a run then holds and this copy has never heard of: none is reserved until the runs were asked.
             Unreconciled = true,
             Actions = [.. copy.Actions.Select(a => a.Status is DispatchStatus.Prepared or DispatchStatus.Dispatched ? a with { Status = DispatchStatus.Unknown } : a)],
@@ -992,7 +992,7 @@ internal sealed class EngineeringJournal
                 // While a loss is not yet seen by the person, and after one that lost the watches until the person says they are
                 // as wanted: nobody else keeps a watch as watching. It is kept, held, and the answer is no.
                 if (Unsettled(s) || s.WatchesLostAt != null)
-                    return KeptNo(s with { Watches = [.. s.Watches, entry with { State = WatchState.Held, Why = WatchesLost, PersonOnly = true }] }, JournalCode.PersonOnly, WatchesLost, key);
+                    return KeptNo(s with { Watches = [.. s.Watches, entry with { State = WatchState.Held, Why = WatchesLost, PersonOnly = true, Held = WatchHeld.LostJournal }] }, JournalCode.PersonOnly, WatchesLost, key);
                 return To(s with { Watches = [.. s.Watches, entry] }, key);
             }
             if (kept.State == state && kept.Policy == policy && kept.Why == why) return Same(key);
@@ -1015,7 +1015,7 @@ internal sealed class EngineeringJournal
                     return No(JournalCode.PausedByPerson, "The person paused this watch. Only the person sets it going again; nothing was changed.", key);
             }
             // Stopped by anyone, it is still the person's stop if it was; and that it was held is not forgotten by stopping it.
-            var next = entry with { By = state == WatchState.Stopped && kept.State == WatchState.Stopped ? kept.By : null, PersonOnly = kept.PersonOnly || kept.State == WatchState.Held };
+            var next = entry with { By = state == WatchState.Stopped && kept.State == WatchState.Stopped ? kept.By : null, PersonOnly = kept.PersonOnly || kept.State == WatchState.Held, Held = kept.Held };
             return To(s with { Watches = [.. s.Watches.Where(w => w.Link.Fingerprint != key), next] }, key);
         });
     }
@@ -1057,8 +1057,40 @@ internal sealed class EngineeringJournal
         });
     }
 
-    /// <summary>A shape only as yet: not answered.</summary>
-    public JournalAnswer SetWatchState(string link, string state, string? why, JournalPerson by, long? expected = null) => Refuse(JournalCode.Invalid, "Not answered yet.");
+    /// <summary>
+    /// The person pauses a kept watch or sets it going, and nothing else of it: what it may do
+    /// (<see cref="WatchEntry.Policy"/>) stays as kept. So the control need not know the policy when the person
+    /// clicks, and a policy changed in another window meanwhile wastes no act; <see cref="Watch"/> writes the whole
+    /// entry and is for a first keep and a relink.
+    /// </summary>
+    /// <param name="link">The fingerprint of the watch's link.</param>
+    /// <param name="state"><see cref="WatchState.Watching"/> or <see cref="WatchState.Paused"/>. Stopping is <see cref="EndWatch"/>.</param>
+    /// <param name="why">Why it is paused, in a few words on one line; null for watching.</param>
+    /// <param name="by">The person's act: <see cref="JournalActs.SetState"/> on <see cref="JournalActs.StateOf"/>.</param>
+    /// <param name="expected">The journal's revision as the caller read it: on another, <see cref="JournalCode.StaleRevision"/>.</param>
+    /// <remarks>
+    /// The watch is then the person's (<see cref="WatchEntry.By"/>), and nothing of a hold is left on it
+    /// (<see cref="WatchEntry.PersonOnly"/>, <see cref="WatchEntry.Held"/>): this is how the person sets a held or a
+    /// stopped watch going. A watch that is not kept is <see cref="JournalCode.Unknown"/>, or
+    /// <see cref="JournalCode.ForgottenByPerson"/> where the person forgot it: nothing is kept by this.
+    /// </remarks>
+    public JournalAnswer SetWatchState(string link, string state, string? why, JournalPerson by, long? expected = null)
+    {
+        if (by == null) return NotThePerson;
+        if (SecretWords(why)) return SensitiveAnswer;
+        if (JournalSecrets.Personal(why)) return PersonalAnswer;
+        if (!FactRules.Id(link) || state is not (WatchState.Watching or WatchState.Paused) || state == WatchState.Watching != (why == null) || why != null && !Line(why, JournalState.MaxWhy))
+            return Refuse(JournalCode.Invalid, $"A kept watch is set to watching or paused by its link's fingerprint, saying why in a few words on one line (at most {JournalState.MaxWhy} characters) exactly when it is paused. Stopping it is ending it.");
+        return Change(As(by, null) with { Expected = expected }, JournalActs.SetState, new JsonObject { ["link"] = link, ["state"] = state, ["why"] = why }, subject: JournalActs.StateOf(link, state), change: s =>
+        {
+            if (s.Watch(link) is not { } kept)
+                return s.GoneWatches.Contains(link)
+                    ? No(JournalCode.ForgottenByPerson, "The person forgot this watch. Nothing is kept of it to change.", link)
+                    : No(JournalCode.Unknown, "No such watch is kept.", link);
+            var next = kept with { State = state, Why = why, By = ReferenceActor.Person, PersonOnly = false, Held = null };
+            return next == kept ? Same(link) : To(s with { Watches = [.. s.Watches.Select(w => w.Link.Fingerprint == link ? next : w)] }, link);
+        });
+    }
 
     /// <summary>
     /// The person ends a watch, in one change: stops it (which is also what unlinking is) and removes its cursors,
@@ -1069,6 +1101,14 @@ internal sealed class EngineeringJournal
     /// <param name="link">The fingerprint of the watch's link.</param>
     /// <param name="why">Why, in a few words on one line.</param>
     /// <param name="by">The person's act: <see cref="JournalActs.EndWatch"/> on <see cref="JournalActs.Ending"/>.</param>
+    /// <remarks>
+    /// A watch that was never kept: stopping it answers <see cref="JournalCode.Unknown"/> and changes nothing, since
+    /// there is nothing to stop. Forgetting it is remembered all the same (and answered as done): the person's
+    /// forget holds whether or not a window had kept the watch yet, so no window keeps it afterwards
+    /// (<see cref="JournalCode.ForgottenByPerson"/>), and cursors declared or spelled for it go with it. A watch
+    /// already forgotten: forgetting it again changes nothing and is answered as done; stopping it is
+    /// <see cref="JournalCode.ForgottenByPerson"/>.
+    /// </remarks>
     public JournalAnswer EndWatch(string link, string why, JournalPerson by, bool forget = false, long? expected = null)
     {
         if (by == null) return NotThePerson;
@@ -1077,12 +1117,14 @@ internal sealed class EngineeringJournal
         if (!FactRules.Id(link) || !Line(why, JournalState.MaxWhy)) return Refuse(JournalCode.Invalid, $"A watch is ended by its link's fingerprint, saying why in a few words on one line (at most {JournalState.MaxWhy} characters).");
         return Change(As(by, null) with { Expected = expected }, JournalActs.EndWatch, new JsonObject { ["link"] = link, ["forget"] = forget, ["why"] = why }, subject: JournalActs.Ending(link, forget), change: s =>
         {
-            if (s.Watch(link) is not { } kept)
+            if (s.Watch(link) is not { } kept && (s.GoneWatches.Contains(link) || !forget))
                 return s.GoneWatches.Contains(link) ? forget ? Same(link) : No(JournalCode.ForgottenByPerson, "The person forgot this watch. Nothing is kept of it to stop.", link) : No(JournalCode.Unknown, "No such watch is kept.", link);
+            // (Never kept and forgotten: remembered as forgotten all the same.)
+            kept = s.Watch(link);
             var cursors = s.Cursors.Where(c => c.Link != link && SpelledOf(s, c.Name) != link).ToList();
             if (!forget)
             {
-                var stopped = kept with { State = WatchState.Stopped, Why = why, By = ReferenceActor.Person, PersonOnly = false };
+                var stopped = kept! with { State = WatchState.Stopped, Why = why, By = ReferenceActor.Person, PersonOnly = false, Held = null };
                 return stopped == kept && cursors.Count == s.Cursors.Count ? Same(link) : To(s with { Watches = [.. s.Watches.Where(w => w.Link.Fingerprint != link), stopped], Cursors = cursors }, link);
             }
             var gone = s.GoneWatches.Where(g => g != link).Append(link).ToList();
