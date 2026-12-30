@@ -223,6 +223,26 @@ public sealed partial class EngineeringGitHubWatchTests
         Assert.False(Given(WatchSubjectKind.Thread)!.Has(Link.NodeId!));
     }
 
+    [Fact]
+    public async Task A_pull_request_that_answers_with_another_id_than_the_link_has_is_a_problem_shown_to_the_person_and_its_id_is_not_taken()
+    {
+        var watch = Watch();
+        watch.Start();
+        await watch.RefreshAsync();
+        // The number now answers with another pull request's id.
+        scene.Route($"{R}/pulls/7", () => { var pull = scene.PullNow(); pull["node_id"] = "PR_kwDOAnother"; return pull; });
+
+        var paused = await watch.RefreshAsync(manual: true).WaitAsync(Soon);
+
+        Ended(paused, PrWatchState.Paused, PrWatchReason.IdentityChanged);
+        Assert.NotNull(paused.Why);
+        Assert.Equal(1, paused.Sequence);
+        // The link the journal has is as it was, and nothing was given under the other id.
+        Assert.Equal("PR_kwDO7", Kept()!.Link.NodeId);
+        Assert.Equal("PR_kwDO7", watch.Link.NodeId);
+        Assert.DoesNotContain(Journal().Read().State.Subjects, s => s.Has("PR_kwDOAnother"));
+    }
+
     // ---- 6: words, a pause before the start, and a journal that went ----
 
     [Fact]
