@@ -27,10 +27,13 @@ namespace LlamaTree.Tests;
 /// variable beginning GIT_ of whatever started the tests, reads an empty file for the person's and the system's
 /// settings, and runs no hook. The code under test starts git as the app does (<see cref="GitService"/>); so that it
 /// too can only ever act in the folder it is given, the variables that would point git somewhere else are taken out
-/// of this process once (<see cref="GitService.RepositoryVariables"/>); and while a fixture lives it reads a global
-/// configuration of the fixture's own (the process's GIT_CONFIG_GLOBAL, as the trust tests do, and
-/// <see cref="PullRequestHeadsOptions.Isolation"/> in <see cref="Options"/>, which leaves the system's out as well), so that a setting of the
-/// machine's can't decide what these tests show.
+/// of this process once (<see cref="GitService.RepositoryVariables"/>). The person's settings the code under test
+/// reads are a file of the fixture's own (<see cref="Global"/>), which only what it is given carries
+/// (<see cref="PullRequestHeadsOptions.Isolation"/> in <see cref="Options"/>, which leaves the system's out as well):
+/// the process is not pointed at that file, so a test that writes a setting there shows what the options do, not
+/// what the process's variables happen to. What starts git without those options (the trust check's own reads,
+/// <see cref="GitService"/>'s question of git's version) can only be kept from the machine's settings by the
+/// process's GIT_CONFIG_GLOBAL, so while a fixture lives that names another file of the fixture's, with nothing in it.
 /// </summary>
 internal sealed class PrCheckout : IDisposable
 {
@@ -156,7 +159,9 @@ internal sealed class PrCheckout : IDisposable
 
         // The code under test reads a global configuration of the tests' own and not the system's.
         File.WriteAllText(Global, "[llamatree]\n\ttest = isolated\n");
-        Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", Global);
+        // What starts git with the process's variables reads a file with nothing in it, and never the one above.
+        File.WriteAllText(Path.Combine(Root, "git-process-config"), "");
+        Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", Path.Combine(Root, "git-process-config"));
         // What the code under test is given: that configuration, a folder under this fixture's own for the folder with
         // no hooks and the file with nothing in it (never under the app's data), a clock a test can move, and a
         // remote's addresses as git says them, but that this fixture's remote, a folder, stands for the repository

@@ -210,15 +210,27 @@ public sealed class EngineeringGitHubHeadSafetyTests : IDisposable
         var hostile = new Dictionary<string, string?>
         {
             ["GIT_ATTR_NOSYSTEM"] = "0", ["GIT_NO_LAZY_FETCH"] = null, ["GIT_NO_REPLACE_OBJECTS"] = null, ["GIT_GRAFT_FILE"] = "somewhere", ["GIT_DIR"] = "elsewhere", ["GIT_CONFIG_COUNT"] = "1",
-            ["GIT_CONFIG_KEY_0"] = "core.hooksPath", ["GIT_CONFIG_VALUE_0"] = "elsewhere", ["GIT_TRACE2_EVENT"] = "somewhere", ["GIT_TERMINAL_PROMPT"] = "1",
+            ["GIT_CONFIG_KEY_0"] = "core.hooksPath", ["GIT_CONFIG_VALUE_0"] = "elsewhere", ["GIT_TERMINAL_PROMPT"] = "1", ["GIT_REPLACE_REF_BASE"] = "refs/elsewhere/", ["GIT_SHALLOW_FILE"] = "somewhere",
+            ["GIT_EXTERNAL_DIFF"] = "a-program", ["GIT_CONFIG_PARAMETERS"] = "'core.hooksPath=elsewhere'", ["GIT_OBJECT_DIRECTORY"] = "elsewhere", ["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = "elsewhere",
         };
+        // Every variable git writes a trace by, said here and not read from the code: each named as a file to write to.
+        string[] traces =
+        [
+            "GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE_PACKET", "GIT_TRACE_PACKFILE", "GIT_TRACE_PACK_ACCESS", "GIT_TRACE_PERFORMANCE", "GIT_TRACE_SETUP",
+            "GIT_TRACE_SHALLOW", "GIT_TRACE_CURL", "GIT_TRACE_REFS", "GIT_TRACE_FSMONITOR", "GIT_TRACE_BLOOM_FILTER",
+        ];
+        foreach (var name in traces) hostile[name] = Path.Combine(f.Root, "a-trace");
         var given = new Dictionary<string, string?>(f.Options.Isolation);
         foreach (var (name, value) in hostile) given[name] = value;
         foreach (var environment in new[] { PullRequestHeads.SafeEnvironment(f.Options with { Isolation = given }), PullRequestHeads.SafeEnvironment(f.Options, hostile) })
         {
             Assert.Equal(("1", "1", "1"), (environment["GIT_ATTR_NOSYSTEM"], environment["GIT_NO_LAZY_FETCH"], environment["GIT_NO_REPLACE_OBJECTS"]));
             Assert.Null(environment["GIT_DIR"]);
-            Assert.Equal(("0", "0"), (environment["GIT_TRACE2_EVENT"], environment["GIT_TERMINAL_PROMPT"]));
+            Assert.Equal("0", environment["GIT_TERMINAL_PROMPT"]);
+            Assert.All(traces, name => Assert.Equal("0", environment[name]));
+            Assert.All(new[] { "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE", "GIT_EXTERNAL_DIFF", "GIT_CONFIG_PARAMETERS", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES" }, name => Assert.Null(environment[name]));
+            // The one setting given through the variables is not among what git is given: the count starts again.
+            Assert.DoesNotContain(Enumerable.Range(0, int.Parse(environment["GIT_CONFIG_COUNT"]!)), i => environment[$"GIT_CONFIG_VALUE_{i}"] == "elsewhere");
             Assert.StartsWith(f.Nothing, environment["GIT_GRAFT_FILE"]);
             Assert.StartsWith(f.Nothing.Replace('\\', '/'), Setting(environment, "core.hooksPath"));
             // What the tests do give is still there.
@@ -532,10 +544,9 @@ public sealed class EngineeringGitHubHeadSafetyTests : IDisposable
         var ran = File.Exists(f.HookRan) ? File.ReadAllLines(f.HookRan).Select(l => l.Trim()).Where(l => l.Length > 0).Distinct().ToArray() : [];
         Assert.DoesNotContain("merge-driver", ran);
         Assert.DoesNotContain("reference-transaction", ran);
-        // The stated limit, pinned: the checker writes the commit out with git commands of its own, which find the
-        // person's hook for an index that was written. The day the checker starts git as the preparation does, this
-        // is an empty list.
-        Assert.Equal(["post-index-change"], ran);
+        // Nor in the checker's writing of the commit out: it is started as the preparation's own git is, so the
+        // person's hook for an index that was written is not found.
+        Assert.Empty(ran);
     }
     // ---- what the third review found ----
 
@@ -563,18 +574,39 @@ public sealed class EngineeringGitHubHeadSafetyTests : IDisposable
         Assert.True(File.Exists(Path.Combine(copy.Path, "out", ".github", "workflows", "build.yml")));
     }
 
-    [Fact]
-    public async Task A_change_of_a_submodules_commit_is_seen_whatever_the_settings_say_to_ignore_of_submodules()
+    [Theory]
+    [InlineData("folder")]
+    [InlineData("person")]
+    [InlineData("repository")]
+    [InlineData("submodule")]
+    [InlineData("all")]
+    public async Task A_change_of_a_submodules_commit_is_seen_whatever_the_settings_say_to_ignore_of_submodules(string where)
     {
         var target = f.Advance("main", ("a.txt", "5\n"));
         var pins = await PinsAsync("p1", target: target);
         var module = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"), ("vendor/lib", "160000," + f.B0));
         var bumped = f.CommitOn(f.Owner, module, ("vendor/lib", "160000," + f.H1));
-        // The person's folder says to ignore that submodule, and their own settings say to ignore every one.
-        File.WriteAllText(Path.Combine(f.Owner, ".gitmodules"), "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = https://example.invalid/lib.git\n\tignore = all\n");
-        f.Git(f.Owner, "config", "--file", f.Global, "diff.ignoreSubmodules", "all");
-        f.Git(f.Owner, "config", "diff.ignoreSubmodules", "all");
+        // Each way of saying it, alone and all at once: the person's folder says to ignore that submodule, their own
+        // settings or the repository's say to ignore every one, the repository's say it of that one by name.
+        var modules = "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = https://example.invalid/lib.git\n";
+        if (where is "folder" or "all") File.WriteAllText(Path.Combine(f.Owner, ".gitmodules"), modules + "\tignore = all\n");
+        if (where is "person" or "all") f.Git(f.Owner, "config", "--file", f.Global, "diff.ignoreSubmodules", "all");
+        if (where is "repository" or "all") f.Git(f.Owner, "config", "diff.ignoreSubmodules", "all");
+        if (where is "submodule" or "all")
+        {
+            if (where == "submodule") File.WriteAllText(Path.Combine(f.Owner, ".gitmodules"), modules);
+            f.Git(f.Owner, "config", "submodule.lib.ignore", "all");
+            f.Git(f.Owner, "config", "submodule.lib.url", "https://example.invalid/lib.git");
+        }
         await f.TrustAsync();
+
+        // The diff a person decides on shows it: a change carried over a rewrite that moves the submodule says so.
+        var moving = f.CommitOn(f.Owner, f.CommitOn(f.Owner, f.H1, ("vendor/lib", "160000," + f.B0)), ("vendor/lib", "160000," + f.H1), ("b.txt", "6\n"));
+        var again = await PinsAsync("p2", head: f.Rewrite(("a.txt", "6\n"), ("notes.txt", "rewritten\n")), target: target);
+        var carried = await PullRequestCombinations.CarryAsync(w, f.Owner, Run, "p2", pins, moving, again);
+        Assert.Equal(CarryStatus.Carried, carried.Status);
+        Assert.Contains("vendor/lib", carried.Diff);
+        Assert.Contains("Subproject commit " + f.H1, carried.Diff);
 
         Assert.Contains("vendor/lib", await PullRequestCombinations.ScopeProblemAsync(f.Options, f.Owner, [new ChainCommit(bumped, [module])], ["vendor/"]));
 
@@ -591,12 +623,18 @@ public sealed class EngineeringGitHubHeadSafetyTests : IDisposable
     [Fact]
     public async Task A_landing_is_not_checked_where_an_object_stands_in_for_another()
     {
-        var target = f.Advance("main", ("b.txt", "5\n"));
+        // With a check that would run, and would say so in a file: it never does.
+        var checkRan = Path.Combine(f.Root, "check-ran");
+        var script = OperatingSystem.IsWindows() ? ("check.cmd", $"@echo off\r\necho ran>> \"{checkRan}\"\r\necho Passed: 3 tests\r\n") : ("check.sh", $"echo ran >> \"{checkRan}\"\necho \"Passed: 3 tests\"\n");
+        var step = OperatingSystem.IsWindows()
+            ? new CheckStep { Executable = "cmd", Arguments = ["/d", "/c", ".\\check.cmd"], TimeoutSeconds = 60, CountPattern = @"Passed: (\d+) tests" }
+            : new CheckStep { Executable = "sh", Arguments = ["check.sh"], TimeoutSeconds = 60, CountPattern = @"Passed: (\d+) tests" };
+        var target = f.Advance("main", ("b.txt", "5\n"), script);
         var pins = await PinsAsync("p1", target: target);
         var candidate = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"));
         var other = f.CommitOn(f.Owner, f.H1, ("a.txt", "8\n"));
         using var data = new TempFolder();
-        var run = new EngineeringRun { RunId = Run, RepoIdentity = f.Owner, BaseCommit = f.H1 };
+        var run = new EngineeringRun { RunId = Run, RepoIdentity = f.Owner, BaseCommit = f.H1, Checks = [new CheckProfile { Id = "rule", Name = "Rule", Version = 1, Steps = [step] }] };
         Task<(EngineeringLanding Landing, List<EngineeringEvidence> Evidence)> Land(string id, Func<Task<HeadsObservation?>>? current = null) =>
             PullRequestCombinations.LandingAsync(f.Options, run, pins, candidate, current ?? (() => Task.FromResult<HeadsObservation?>(PrCheckout.Seen(f.H1, target))), new CheckRunner(new EngineeringStore(data.Path)), id, DateTime.UtcNow);
 
@@ -610,12 +648,14 @@ public sealed class EngineeringGitHubHeadSafetyTests : IDisposable
         Assert.Null(replaced.Commit);
         Assert.Empty(evidence);
         Assert.Equal("", f.TryGit(f.Owner, null, "rev-parse", "--verify", "-q", CandidateBuilder.RefOf(Run, "landing-l1")).Output);
+        Assert.False(File.Exists(checkRan), "the check ran though an object stood in for another");
 
         f.Git(f.Owner, "for-each-ref", "--format=delete %(refname)", "refs/replace/").Split('\n', StringSplitOptions.RemoveEmptyEntries).ToList().ForEach(line => f.Git(f.Owner, "update-ref", "-d", line.Split(' ')[1].Trim()));
         Directory.CreateDirectory(Path.Combine(f.Owner, ".git", "info"));
         File.WriteAllText(Path.Combine(f.Owner, ".git", "info", "grafts"), $"{candidate} {f.B0}\n");
         await f.TrustAsync();
         Assert.Contains("grafts", (await Land("l2")).Landing.Note);
+        Assert.False(File.Exists(checkRan), "the check ran though a graft said other parents");
         File.WriteAllText(Path.Combine(f.Owner, ".git", "info", "grafts"), "\n");
         await f.TrustAsync();
         Assert.Null(await PullRequestCombinations.StandInsAsync(f.Options, f.Owner));
@@ -629,6 +669,14 @@ public sealed class EngineeringGitHubHeadSafetyTests : IDisposable
         Assert.Equal(LandingOutcome.Unknown, meanwhile.Outcome);
         Assert.Contains("stand in for others", meanwhile.Note);
         Assert.Empty(none);
+        Assert.Null(meanwhile.Commit);
+        // With none any more, the same landing is checked, and the check does run.
+        f.Git(f.Owner, "for-each-ref", "--format=delete %(refname)", "refs/replace/").Split('\n', StringSplitOptions.RemoveEmptyEntries).ToList().ForEach(line => f.Git(f.Owner, "update-ref", "-d", line.Split(' ')[1].Trim()));
+        await f.TrustAsync();
+        var (clean, checkedAs) = await Land("l4");
+        Assert.NotNull(clean.Commit);
+        Assert.Single(checkedAs);
+        Assert.True(File.Exists(checkRan), "the check didn't run where nothing stood in for anything");
     }
 
     [Fact]
@@ -652,7 +700,7 @@ public sealed class EngineeringGitHubHeadSafetyTests : IDisposable
         f.Git(f.Owner, "config", "remote.origin.pushurl", "git@github.com:UP/Repo.git");
         Assert.Equal("https://github.com/up/repo.git", (await AskAsync()).Permit?.PushAddress);
 
-        foreach (var wrong in new[] { elsewhere, "https://github.com/someone/repo.git", "https://github.example/up/repo.git" })
+        foreach (var wrong in new[] { elsewhere, "https://github.com/someone/repo.git", "https://github.example/up/repo.git", "https://someone:hunter2@github.com/someone/repo.git", "https://someone:hunter2@github.example/up/repo.git", "ssh://someone:hunter2@elsewhere.example/up/repo.git" })
         {
             f.Git(f.Owner, "config", "remote.origin.pushurl", wrong);
             var refused = await AskAsync();
@@ -661,6 +709,8 @@ public sealed class EngineeringGitHubHeadSafetyTests : IDisposable
             Assert.Contains("push", refused.Check.Why);
             // The address is not repeated: it may carry a password.
             Assert.DoesNotContain("someone", refused.Check.Why);
+            Assert.DoesNotContain("hunter2", refused.Check.Why);
+            Assert.DoesNotContain("hunter2", string.Join(" ", refused.Remarks));
         }
         // One push address that is the repository and one that is not: a push goes to both.
         f.Git(f.Owner, "config", "remote.origin.pushurl", "https://github.com/up/repo.git");
@@ -703,6 +753,15 @@ public sealed class EngineeringGitHubHeadSafetyTests : IDisposable
         var refused = await PullRequestHeads.PushAddressAsync(real, f.Owner, "theirs", f.Binding());
         Assert.Null(refused.Address);
         Assert.Contains("push", refused.Why);
+        // An address with a password in it, as the push address and as the only address: said nowhere.
+        f.Git(f.Owner, "config", "remote.theirs.pushurl", "https://someone:hunter2@github.com/someone/fork.git");
+        await f.TrustAsync();
+        Assert.DoesNotContain("hunter2", (await PullRequestHeads.PushAddressAsync(real, f.Owner, "theirs", f.Binding())).Why);
+        f.Git(f.Owner, "config", "--unset", "remote.theirs.pushurl");
+        f.Git(f.Owner, "config", "remote.theirs.url", "https://someone:hunter2@github.com/someone/fork.git");
+        await f.TrustAsync();
+        Assert.DoesNotContain("hunter2", (await PullRequestHeads.PushAddressAsync(real, f.Owner, "theirs", f.Binding())).Why);
+        Assert.DoesNotContain("hunter2", (await PullRequestHeads.RemotesOfAsync(real, f.Owner, f.Binding())).Why ?? "");
         // The fixture's own remote is a folder, which is no repository on a host, and one it has no remote for.
         Assert.Null((await PullRequestHeads.PushAddressAsync(real, f.Owner, "origin", f.Binding())).Address);
         Assert.Null((await PullRequestHeads.PushAddressAsync(real, f.Owner, "nobody", f.Binding())).Address);
