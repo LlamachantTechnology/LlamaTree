@@ -127,7 +127,27 @@ internal static class PrCheckLinkage
     public const string ReportedOnly = "reportedOnly";
     /// <summary>Its workflow run was started for a merge queue's group ("merge_group"): it is of that group, not of the head alone.</summary>
     public const string MergeGroup = "mergeGroup";
+    /// <summary>
+    /// Its workflow run was started by "pull_request". GitHub runs such a workflow on its own test merge of the head
+    /// into the base unless the workflow checks out something else (said from memory of GitHub's documentation, and
+    /// not proven by anything read): it is reported against the head and was most likely not run on the head alone.
+    /// </summary>
+    public const string TestMerge = "testMerge";
 }
+
+/// <summary>How a check run is tied to a workflow, which is part of what it is known by.</summary>
+internal static class PrCheckTie
+{
+    /// <summary>It is a job of a run of a workflow GitHub names by its number: known by that number, never by the workflow's display name.</summary>
+    public const string Workflow = "workflow";
+    /// <summary>It belongs to no workflow run (another app's check, a commit status): known by who made it and its name.</summary>
+    public const string None = "none";
+    /// <summary>It belongs to a workflow run, and which workflow that is was not read. Known by that one run: it is never taken for the same check in another form.</summary>
+    public const string Unknown = "unknown";
+}
+
+/// <summary>Where a workflow run comes among the runs of its workflow: GitHub's <c>run_number</c>, which counts up for each workflow. Handed over by whoever read it, until a snapshot carries it.</summary>
+internal sealed record PrRunOrder(string RunId, long Number);
 
 /// <summary>One delivery of a check: one check run or one commit status, as the snapshot has it.</summary>
 internal sealed record PrCheckDelivery(string Source, string Id, string Commit, string Status, string? Conclusion, string? RunId, int? Attempt);
@@ -153,7 +173,8 @@ internal sealed record PrCheckDelivery(string Source, string Id, string Commit, 
 /// <param name="Tested">The commit it is proven to have been run on. Nothing in a reading of GitHub proves that, so it is null: a green check never shows where a local result came from.</param>
 /// <param name="Linkage">A <see cref="PrCheckLinkage"/>.</param>
 internal sealed record PrCheckFact(string Key, string Source, string Producer, string? AppId, string Name, string? Workflow, string? Event, string State, string? Why, PrCheckDelivery? Standing,
-    IReadOnlyList<PrCheckDelivery> Deliveries, bool FailedBefore, string RequiredBy, string? Reported, string? Tested, string Linkage);
+    IReadOnlyList<PrCheckDelivery> Deliveries, bool FailedBefore, string RequiredBy, string? Reported, string? Tested, string Linkage,
+    string? WorkflowId = null, string Tie = PrCheckTie.None, bool CarriedOver = false);
 
 /// <summary>One thing that is required, and what it comes to.</summary>
 /// <param name="Name">The name it is required under.</param>
@@ -170,7 +191,16 @@ internal sealed record PrRequirementFact(string Name, string? AppId, string Requ
 /// <param name="SkippedSatisfiesHost">Whether a skipped check meets a requirement that is GitHub's alone. Off: it never does.</param>
 /// <param name="NeutralSatisfiesHost">The same for a neutral one.</param>
 /// <param name="MaxAge">How old a reading may be and still be gone by; null for any age (the watch's own word on freshness is still held to).</param>
-internal sealed record PrChecksRules(bool SkippedSatisfiesHost = false, bool NeutralSatisfiesHost = false, TimeSpan? MaxAge = null);
+/// <param name="AcceptedProducers">
+/// Whose check may meet something the project expects by name alone: each "app:" and GitHub's number for an app,
+/// "user:" and GitHub's number for whoever posts a commit status, or <see cref="OwnWorkflows"/>. Null is
+/// <see cref="OwnWorkflows"/> alone. Set by the person, never read from GitHub.
+/// </param>
+internal sealed record PrChecksRules(bool SkippedSatisfiesHost = false, bool NeutralSatisfiesHost = false, TimeSpan? MaxAge = null, IReadOnlyList<string>? AcceptedProducers = null)
+{
+    /// <summary>The jobs of the repository's own workflow runs at the head: check runs tied to a run that was read for this head.</summary>
+    public const string OwnWorkflows = "workflows";
+}
 
 /// <summary>What is asked.</summary>
 /// <param name="Snapshot">The reading; null when there is none.</param>
@@ -179,11 +209,12 @@ internal sealed record PrChecksRules(bool SkippedSatisfiesHost = false, bool Neu
 /// <param name="Head">The head that is asked about, in full, when whoever asks knows one (the candidate's parent, the link as validated); null to take the snapshot's.</param>
 /// <param name="Base">The same for the base.</param>
 /// <param name="Now">The time, from whoever asks. Only held against <see cref="PrChecksRules.MaxAge"/>.</param>
-internal sealed record PrChecksAsk(PrSnapshot? Snapshot, PrObservation? Observation, string Freshness, string? Head = null, string? Base = null, DateTimeOffset? Now = null, PrChecksRules? Rules = null)
+internal sealed record PrChecksAsk(PrSnapshot? Snapshot, PrObservation? Observation, string Freshness, string? Head = null, string? Base = null, DateTimeOffset? Now = null, PrChecksRules? Rules = null,
+    PrLink? Link = null, IReadOnlyList<PrRunOrder>? RunOrder = null)
 {
     /// <summary>What a watch shows, asked about as it is.</summary>
-    public static PrChecksAsk Of(PrWatchStatus watch, string? head = null, string? @base = null, DateTimeOffset? now = null, PrChecksRules? rules = null) =>
-        new(watch.Snapshot, watch.Observation, watch.Freshness, head, @base, now, rules);
+    public static PrChecksAsk Of(PrWatchStatus watch, PrLink link, string? head = null, string? @base = null, DateTimeOffset? now = null, PrChecksRules? rules = null, IReadOnlyList<PrRunOrder>? runOrder = null) =>
+        new(watch.Snapshot, watch.Observation, watch.Freshness, head, @base, now, rules, link, runOrder);
 }
 
 /// <summary>

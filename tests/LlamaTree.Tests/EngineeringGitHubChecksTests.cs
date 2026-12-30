@@ -192,9 +192,16 @@ public class EngineeringGitHubChecksTests
         { "statusForApp", PrCheckState.ProducerUnknown, HostedFact.Unknown },
         { "twoAppsPassAndSkip", PrCheckState.Mixed, HostedFact.Unknown },
         { "twoAppsPassAndFail", PrCheckState.Mixed, HostedFact.Failing },
-        { "twoAppsBothPass", PrCheckState.Passed, HostedFact.Passing },
+        { "twoAppsBothPass", PrCheckState.Mixed, HostedFact.Unknown },
+        { "carriedOver", PrCheckState.Passed, HostedFact.Passing },
+        { "otherAppAlone", PrCheckState.ProducerUnknown, HostedFact.Unknown },
+        { "otherAppAccepted", PrCheckState.Passed, HostedFact.Passing },
+        { "statusNotAccepted", PrCheckState.ProducerUnknown, HostedFact.Unknown },
+        { "newerRunQueued", PrCheckState.Rerunning, HostedFact.Pending },
+        { "laterRunFailed", PrCheckState.Failed, HostedFact.Failing },
+        { "laterRunPassed", PrCheckState.Passed, HostedFact.Passing },
         { "twoRunsPassAndFail", PrCheckState.Mixed, HostedFact.Failing },
-        { "twoRunsPassAndPending", PrCheckState.Pending, HostedFact.Pending },
+        { "twoRunsPassAndPending", PrCheckState.Rerunning, HostedFact.Pending },
         { "statusesLatestUnknown", PrCheckState.Unknown, HostedFact.Unknown },
     };
 
@@ -206,11 +213,11 @@ public class EngineeringGitHubChecksTests
         {
             "success" => Ran(Done, Ok),
             "failure" => Ran(Done, Bad),
-            "statusError" => c.Status("501", "test", Done, PrConclusion.Error),
-            "statusSuccess" => c.Status("501", "test", Done, Ok),
+            "statusError" => c.Accept("user:3001").Status("501", "test", Done, PrConclusion.Error),
+            "statusSuccess" => c.Accept("user:3001").Status("501", "test", Done, Ok),
             "queued" => Ran(PrCheckStatus.Queued, null),
             "inProgress" => Ran(PrCheckStatus.InProgress, null),
-            "statusWaiting" => c.Status("501", "test", PrCheckStatus.Waiting, null),
+            "statusWaiting" => c.Accept("user:3001").Status("501", "test", PrCheckStatus.Waiting, null),
             "unknownStatus" => Ran(PrCheckStatus.Unknown, null),
             "unknownConclusion" => Ran(Done, PrConclusion.Unknown),
             "neutral" => Ran(Done, PrConclusion.Neutral),
@@ -222,7 +229,15 @@ public class EngineeringGitHubChecksTests
             "absent" => c,
             "absentUnread" => c.Cut(PrSource.Checks),
             "otherCommit" => c.Run("9001", 1, Done, Ok, commit: HeadB).Job("11", "test", "9001", 1, Done, Ok, commit: HeadB),
-            "olderAttempt" => c.Run("9001", 1, Done, Ok).Run("9001", 2, Done, Ok).Job("11", "test", "9001", 1, Done, Ok),
+            "olderAttempt" => c.Run("9001", 1, Done, Ok).Run("9001", 2, Done, Bad).Job("11", "test", "9001", 1, Done, Ok),
+            // A later go that ended well and does not list the job again: taken to be a go at the failed jobs only (an assumption, said beside).
+            "carriedOver" => c.Run("9001", 1, Done, Bad).Run("9001", 2, Done, Ok).Job("11", "test", "9001", 1, Done, Ok),
+            "otherAppAlone" => c.Check("50", "test", Done, Ok),
+            "otherAppAccepted" => c.Accept("app:" + OtherApp).Check("50", "test", Done, Ok),
+            "statusNotAccepted" => c.Status("501", "test", Done, Ok),
+            "newerRunQueued" => Ran(Done, Ok).Run("9002", 1, PrCheckStatus.Queued, null),
+            "laterRunFailed" => Ran(Done, Ok).Run("9002", 1, Done, Bad).Job("31", "test", "9002", 1, Done, Bad).Ordered("9001", 4).Ordered("9002", 5),
+            "laterRunPassed" => Ran(Done, Bad).Run("9002", 1, Done, Ok).Job("31", "test", "9002", 1, Done, Ok).Ordered("9001", 4).Ordered("9002", 5),
             "rerunNoJobYet" => c.Run("9001", 1, Done, Ok).Run("9001", 2, PrCheckStatus.Queued, null).Job("11", "test", "9001", 1, Done, Ok),
             "rerunQueued" => c.Run("9001", 1, Done, Ok).Run("9001", 2, PrCheckStatus.InProgress, null).Job("11", "test", "9001", 1, Done, Ok).Job("21", "test", "9001", 2, PrCheckStatus.Queued, null),
             "wrongApp" => AppBound().Check("50", "test", Done, Ok),
@@ -233,7 +248,7 @@ public class EngineeringGitHubChecksTests
             "twoAppsBothPass" => Ran(Done, Ok).Check("50", "test", Done, Ok),
             "twoRunsPassAndFail" => Ran(Done, Ok).Run("9002", 1, Done, Bad).Job("31", "test", "9002", 1, Done, Bad),
             "twoRunsPassAndPending" => Ran(Done, Ok).Run("9002", 1, PrCheckStatus.InProgress, null).Job("31", "test", "9002", 1, PrCheckStatus.InProgress, null),
-            "statusesLatestUnknown" => c.Status("500", "test", PrCheckStatus.Waiting, null, effective: null).Status("501", "test", Done, Ok, effective: null),
+            "statusesLatestUnknown" => c.Accept("user:3001").Status("500", "test", PrCheckStatus.Waiting, null, effective: null).Status("501", "test", Done, Ok, effective: null),
             _ => throw new ArgumentOutOfRangeException(nameof(name)),
         };
 
@@ -296,6 +311,11 @@ public class EngineeringGitHubChecksTests
         data.Add("closed", HostedFact.Unknown, PrChecksReason.Closed);
         data.Add("merged", HostedFact.Unknown, PrChecksReason.Merged);
         data.Add("observationOfAnotherHead", HostedFact.Unknown, PrChecksReason.ObservationMismatch);
+        // The same head and base, and another pull request: what was read beside the snapshot has to be of the very pull request the link names.
+        data.Add("observationOfAnotherPull", HostedFact.Unknown, PrChecksReason.ObservationMismatch);
+        data.Add("observationOfAnotherRepository", HostedFact.Unknown, PrChecksReason.ObservationMismatch);
+        data.Add("noLink", HostedFact.Unknown, PrChecksReason.ObservationMismatch);
+        data.Add("linkOfAnother", HostedFact.Unknown, PrChecksReason.ObservationMismatch);
         return data;
     }
 
@@ -318,8 +338,13 @@ public class EngineeringGitHubChecksTests
             case "policyUnread": c.PolicyRead = false; c.ProjectExpects("build", "test"); ask = c.Ask(); break;
             case "policyNotHandedOver": ask = ask with { Observation = ask.Observation! with { HostPolicy = null } }; break;
             case "protectionNotSaid": c.Policy = c.Policy! with { Protected = null }; ask = c.Ask(); break;
-            case "ruleNotKnown": ask = c.Rule("a_rule_of_next_year").Ask(); break;
-            case "ruleOfWorkflows": ask = c.Rule("workflows").Ask(); break;
+            // What the reader says of a rule of a kind it does not read: the source is not whole, and says why.
+            case "ruleNotKnown": c.PolicyStatus = new(PrSource.Policy, PrSourceState.Unsupported, "unknownRule", "The branch has rules of kinds LlamaTree does not read."); ask = c.Rule("a_rule_of_next_year").Ask(); break;
+            case "ruleOfWorkflows": c.PolicyStatus = new(PrSource.Policy, PrSourceState.Unsupported, "unknownRule", "The branch has rules of kinds LlamaTree does not read."); ask = c.Rule("workflows").Ask(); break;
+            case "observationOfAnotherPull": ask = ask with { Observation = new ChecksCase { Number = 8, NodeId = "PR_kwDO8" }.Observation() }; break;
+            case "observationOfAnotherRepository": ask = ask with { Observation = ask.Observation! with { Pull = ask.Observation.Pull with { Pull = ask.Observation.Pull.Pull with { Base = ask.Observation.Pull.Pull.Base with { Repo = new(Alice.Id, Alice.Node, Alice.Owner, Alice.Name) } } } } }; break;
+            case "noLink": ask = ask with { Link = null }; break;
+            case "linkOfAnother": ask = ask with { Link = PrScene.Link with { Number = 8 } }; break;
             case "projectListIsAnother": c.ProjectExpects("build"); c.ProjectHanded = new(["lint"]); ask = c.Ask(); break;
             case "projectListNotHandedOver": c.ProjectExpects("build"); ask = c.Ask(); ask = ask with { Observation = ask.Observation! with { ProjectExpectations = null } }; break;
             case "nothingRequired": c.Policy = new(false, [], null, null, []); ask = c.Ask(); break;
@@ -485,7 +510,7 @@ public class EngineeringGitHubChecksTests
     [Fact]
     public void The_latest_status_of_a_context_stands_and_the_ones_before_it_are_kept()
     {
-        var c = new ChecksCase().Status("500", "ci/legacy", PrCheckStatus.Waiting, null, effective: false).Status("501", "ci/legacy", Done, Ok, effective: true).ProjectExpects("ci/legacy");
+        var c = new ChecksCase().Status("500", "ci/legacy", PrCheckStatus.Waiting, null, effective: false).Status("501", "ci/legacy", Done, Ok, effective: true).ProjectExpects("ci/legacy").Accept("user:3001");
 
         var d = c.Decide();
 
@@ -508,7 +533,9 @@ public class EngineeringGitHubChecksTests
 
         Assert.All(d.Checks, x => Assert.Null(x.Tested));
         Assert.Equal(PrCheckLinkage.MergeGroup, d.Checks.Single(x => x.Event == "merge_group").Linkage);
-        Assert.All(d.Checks.Where(x => x.Event != "merge_group"), x => Assert.Equal((PrCheckLinkage.ReportedOnly, HeadA), (x.Linkage, x.Reported)));
+        // A workflow started by "pull_request" is reported against the head and was most likely run on GitHub's test merge: said, and never claimed as tested.
+        Assert.All(d.Checks.Where(x => x.Event != "merge_group"), x => Assert.Equal((PrCheckLinkage.TestMerge, HeadA), (x.Linkage, x.Reported)));
+        Assert.Equal(PrCheckLinkage.ReportedOnly, new ChecksCase().Check("50", "test", Done, Ok).Decide().Named("test").Linkage);
     }
 
     // ---- bound to one head, one base, one reading ----

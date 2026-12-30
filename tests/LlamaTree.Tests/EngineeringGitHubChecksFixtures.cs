@@ -33,9 +33,22 @@ internal sealed class ChecksCase
     /// <summary>The list handed over beside the snapshot, when it is not the one the snapshot names.</summary>
     public PrProjectList? ProjectHanded { get; set; }
 
-    public ChecksCase Run(string runId, int attempt, string status, string? conclusion, string workflow = "CI", string @event = "pull_request", string? commit = null)
+    /// <summary>The workflow runs as the other half of the reading has them: with GitHub's number for the workflow, which the snapshot does not keep.</summary>
+    public List<GitHubWorkflowRun> WorkflowRuns { get; } = [];
+    /// <summary>Where each run comes among the runs of its workflow, where a test says it is known.</summary>
+    public List<PrRunOrder> Order { get; } = [];
+    /// <summary>Whose checks the person accepts for what the project expects by name; null for the default.</summary>
+    public IReadOnlyList<string>? Accepted { get; set; }
+    /// <summary>What the reader says of what GitHub requires, when it is not simply read or refused.</summary>
+    public PrSourceStatus? PolicyStatus { get; set; }
+    public PrLink? Link { get; set; } = PrScene.Link;
+    public int Number { get; set; } = 7;
+    public string NodeId { get; set; } = "PR_kwDO7";
+
+    public ChecksCase Run(string runId, int attempt, string status, string? conclusion, string workflow = "CI", string @event = "pull_request", string? commit = null, string? workflowId = null, bool tied = true)
     {
         Attempts.Add(new(runId, attempt, workflow, @event, commit ?? Head, status, conclusion));
+        if (tied) WorkflowRuns.Add(new(runId, attempt, workflowId ?? "wf-" + workflow, workflow, @event, commit ?? Head, status, conclusion));
         return this;
     }
 
@@ -84,6 +97,24 @@ internal sealed class ChecksCase
         return this;
     }
 
+    public ChecksCase Ordered(string runId, long number)
+    {
+        Order.Add(new(runId, number));
+        return this;
+    }
+
+    public ChecksCase Accept(params string[] producers)
+    {
+        Accepted = [.. Accepted ?? [], .. producers];
+        return this;
+    }
+
+    public ChecksCase Suite(string id, string status, string? conclusion, string app = OtherCi, int? runs = 0)
+    {
+        Suites.Add(new(id, Head, status, conclusion, app, runs));
+        return this;
+    }
+
     public ChecksCase Rule(string type)
     {
         Policy = Policy! with { RuleTypes = [.. Policy.RuleTypes, type] };
@@ -93,7 +124,7 @@ internal sealed class ChecksCase
     public PrSnapshot Snapshot(long sequence = 1) => PrSnapshot.Of(PrScene.Link.Fingerprint, Head, Base, null, Lifecycle, false,
         [
             .. PrSource.Observed.Select(s => Short.GetValueOrDefault(s) ?? PrScene.Whole(s)),
-            PolicyRead ? PrScene.Whole(PrSource.Policy) : new PrSourceStatus(PrSource.Policy, PrSourceState.Denied, "http403", "What GitHub requires of the branch is not known."),
+            PolicyStatus ?? (PolicyRead ? PrScene.Whole(PrSource.Policy) : new PrSourceStatus(PrSource.Policy, PrSourceState.Denied, "http403", "What GitHub requires of the branch is not known.")),
             Project != null ? PrScene.Whole(PrSource.ProjectList) : new PrSourceStatus(PrSource.ProjectList, PrSourceState.NotRead, "noList", null),
         ],
         [], [.. Checks], [.. Attempts], [], sequence, At, Project?.Digest);
@@ -101,14 +132,14 @@ internal sealed class ChecksCase
     public PrObservation Observation()
     {
         var side = new GitHubRepoRef(Up.Id, Up.Node, Up.Owner, Up.Name);
-        var pull = new GitHubPull(7, "PR_kwDO7", Lifecycle == PrLifecycle.Open ? "open" : "closed", Lifecycle == PrLifecycle.Merged, false, "A fix", "https://github.com/up/repo/pull/7",
+        var pull = new GitHubPull(Number, NodeId, Lifecycle == PrLifecycle.Open ? "open" : "closed", Lifecycle == PrLifecycle.Merged, false, "A fix", "https://github.com/up/repo/pull/7",
             new GitHubPullSide("fix", Head, "alice", new GitHubRepoRef(Alice.Id, Alice.Node, Alice.Owner, Alice.Name)), new GitHubPullSide("main", Base, "up", side));
-        return new(new GitHubPullState(pull, null, true), [.. Runs], [.. Suites], [.. Annotations], [.. Statuses], [], [], [], [], [], [], PolicyRead ? Policy : null, ProjectHanded ?? Project,
+        return new(new GitHubPullState(pull, null, true), [.. Runs], [.. Suites], [.. Annotations], [.. Statuses], [.. WorkflowRuns], [], [], [], [], [], PolicyRead ? Policy : null, ProjectHanded ?? Project,
             [AnnotationsRead ? PrScene.Whole(PrDetail.Annotations) : new PrSourceStatus(PrDetail.Annotations, PrSourceState.Truncated, "checkLimit", "Not all of them were read.")]);
     }
 
     public PrChecksAsk Ask(string freshness = PrFreshness.Current, string? head = null, string? @base = null, DateTimeOffset? now = null, PrChecksRules? rules = null, bool observed = true) =>
-        new(Snapshot(), observed ? Observation() : null, freshness, head, @base, now, rules);
+        new(Snapshot(), observed ? Observation() : null, freshness, head, @base, now, rules ?? (Accepted == null ? null : new(AcceptedProducers: Accepted)), Link, Order.Count > 0 ? [.. Order] : null);
 
     public PrChecksDecision Decide(PrChecksRules? rules = null) => PullRequestChecks.Decide(Ask(rules: rules));
 
@@ -139,7 +170,7 @@ internal static class ChecksAsserts
     [
         d.State, d.Reason, string.Join(",", d.Reasons), d.Why, d.Next, d.Current.ToString(), d.Link ?? "-", d.Head ?? "-", d.Base ?? "-", d.Snapshot ?? "-", d.Binding, d.Host, d.Project,
         .. d.Required.Select(r => $"R {r.Name}|{r.AppId}|{r.RequiredBy}|{r.State}|{r.Holds}|{r.LetThroughByHost}|{string.Join(",", r.Checks)}|{string.Join(",", r.Other)}|{r.Why}"),
-        .. d.Checks.Select(c => $"C {c.Key}|{c.Source}|{c.Producer}|{c.AppId}|{c.Name}|{c.Workflow}|{c.Event}|{c.State}|{c.Why}|{c.Standing}|{string.Join(";", c.Deliveries)}|{c.FailedBefore}|{c.RequiredBy}|{c.Reported}|{c.Tested}|{c.Linkage}"),
+        .. d.Checks.Select(c => $"C {c.Key}|{c.Source}|{c.Producer}|{c.AppId}|{c.Name}|{c.Workflow}|{c.Event}|{c.State}|{c.Why}|{c.Standing}|{string.Join(";", c.Deliveries)}|{c.FailedBefore}|{c.RequiredBy}|{c.Reported}|{c.Tested}|{c.Linkage}|{c.WorkflowId}|{c.Tie}|{c.CarriedOver}"),
         .. d.Disagreements.Select(x => "D " + x), .. d.Notes.Select(n => "N " + n),
     ]);
 
