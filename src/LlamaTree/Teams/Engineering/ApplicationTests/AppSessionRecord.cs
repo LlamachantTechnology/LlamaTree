@@ -423,10 +423,13 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
 /// for its owner alone (0700), the file too (0600).
 /// </summary>
 /// <remarks>
-/// What is found is looked at before anything of it is changed (<see cref="Wider"/>). A folder or a key that is
-/// there already and is anyone else's to use in any way, or belongs to anyone else, is not tightened and then
-/// trusted: whoever could use it until now may have read the key or put something there, and tightening it would
-/// only hide that it was so. It is refused as it is, with how to put it right, until a person has looked.
+/// What is found is looked at before anything of it is changed (<see cref="Wider"/>). A key that is there already
+/// and is anyone else's to use in any way, or belongs to anyone else, is never tightened and then trusted, and
+/// neither is the folder such a key is in: whoever could use it until now may have read the key, and tightening
+/// would only hide that it was so. It is refused as it is, with how to put it right, until a person has looked. A
+/// folder others could use that holds no key yet is tightened and used: nothing in it vouches for anything, since
+/// no record counts without the key (what it may hold of counts and things set aside can at worst hold a go
+/// back). The same rule as the journal has for its own folders.
 /// </remarks>
 internal static class AppOwnOnly
 {
@@ -435,14 +438,17 @@ internal static class AppOwnOnly
     /// <summary>
     /// The folder, made if it isn't there, for this account alone. One that is there already is looked at first
     /// and changed only if it was nobody else's: then what it merely took from the folder above is replaced by a
-    /// list of its own. One that anyone else could use, or that belongs to someone else, is left exactly as it is,
+    /// list of its own; so is one that others could use and that holds no key yet. One that others could use and that holds a key, or that belongs to someone else, is left exactly as it is,
     /// and this throws (<see cref="IOException"/>) saying who and how to put it right.
     /// </summary>
     /// <param name="what">What the folder is for, for the words of a refusal.</param>
     public static void MakeFolder(string folder, string what)
     {
         var there = Directory.Exists(folder);
-        if (there && Wider(folder) is { } wider)
+        // A folder that anyone else can use and that holds a key already: whoever that is could have read the key, and tightening the folder now would only hide
+        // that. One that holds no key yet has nothing in it that vouches for anything (no record counts without the key), so it is kept for this account alone
+        // from now on, as the journal keeps its own folders. One that belongs to someone else can't be kept from them by a list of who may use it, and is refused.
+        if (there && Wider(folder) is { } wider && (File.Exists(Path.Combine(folder, "sessions.key")) || Wider(folder, ownerOnly: true) != null))
             throw new IOException($"{folder} is not used for {what}: {wider}. Whoever that is could have read or changed what is kept there, so nothing in it is gone by and nothing is made in it. "
                 + $"It is not changed by itself. Look at who made it and what is in it; if it is yours, {HowToKeep(folder, isFolder: true)}, or move it away, and start again.");
         if (!OperatingSystem.IsWindows())
@@ -504,14 +510,14 @@ internal static class AppOwnOnly
     /// it, remove it, say who may use it, take it over), whether the list says so itself or takes it from the
     /// folder above. The system and the administrators are not counted because nothing a list says keeps them
     /// out. On macOS and Linux: its mode gives its group or everyone anything, or it belongs to another account.
-    /// Nothing is changed by asking.
+    /// Nothing is changed by asking. With <paramref name="ownerOnly"/>, only whom it belongs to is asked.
     /// </summary>
-    public static string? Wider(string path)
+    public static string? Wider(string path, bool ownerOnly = false)
     {
         if (!OperatingSystem.IsWindows())
         {
             var mode = File.GetUnixFileMode(path);
-            if ((mode & ~Folder) != 0) return $"its mode ({mode}) lets others than its owner use it";
+            if (!ownerOnly && (mode & ~Folder) != 0) return $"its mode ({mode}) lets others than its owner use it";
             return AppSessionNative.OwnedByAnother(path) == true ? "it belongs to another account" : null;
         }
         var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
@@ -522,7 +528,7 @@ internal static class AppOwnOnly
         var others = acl.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Cast<System.Security.AccessControl.FileSystemAccessRule>()
             .Where(r => r.AccessControlType == System.Security.AccessControl.AccessControlType.Allow && r.FileSystemRights != 0 && !fixedOnes.Contains(r.IdentityReference))
             .Select(r => Named(r.IdentityReference)).Distinct(StringComparer.Ordinal).ToList();
-        if (others.Count > 0) said.Add($"{string.Join(", ", others)} may use it");
+        if (others.Count > 0 && !ownerOnly) said.Add($"{string.Join(", ", others)} may use it");
         return said.Count == 0 ? null : string.Join(", and ", said);
     }
 

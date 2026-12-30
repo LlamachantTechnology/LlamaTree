@@ -268,7 +268,7 @@ internal sealed record AppGoObserved(string InvocationId, string SessionId, stri
     public string? Profile { get; init; }
     /// <summary>The approved scenario and environment it ran (<see cref="AppPinned.Identity"/>), as the trusted profiles held it when the session was prepared and as the run recorded it.</summary>
     public string? Identity { get; init; }
-    /// <summary>An <see cref="AppCleanup"/>: how the session was put away. <see cref="AppCleanup.NotRun"/> in a go read before its session was stopped.</summary>
+    /// <summary>An <see cref="AppCleanup"/>: how the session was put away. In a go read before its session was stopped it is <see cref="AppGoCleanup.NotYet"/>, which is none of those: nothing is known yet of how it will be put away, and it is not to be read as nothing having been started.</summary>
     public string? Cleanup { get; init; }
     /// <summary>What the go was for (a <see cref="CheckPurpose"/>), with the run, the task and the go at it where the journal reserved it; each of those null for a go a person asked for to look at something.</summary>
     public string? Purpose { get; init; }
@@ -751,6 +751,7 @@ internal sealed partial class AppSession : IAsyncDisposable
     private bool unresponsive;
     private HttpClient? http;
     private bool begun, cleaned, abandoned, driven, exercised, joined, driverLeft, deaf, putAwayWhole, attended;
+    private List<AppBuiltFile> above = [];
     private long sequence;
     private int leftSteps, leftSeen;
     private string? empty;
@@ -870,8 +871,8 @@ internal sealed partial class AppSession : IAsyncDisposable
     /// looked at here. The build runs as the person and is kept in by nothing the system enforces
     /// (<see cref="AppSessionEnvironment"/>): only a profile whose command turns those off ("-noAutoResponse", a
     /// "--configfile" in the session's folder) closes them, and only as far as the builder honours it. The same
-    /// files in a folder ABOVE the copy are nobody's to have put there, and are looked for before every build
-    /// and start (<see cref="ReadAbove"/>).</para>
+    /// files in a folder ABOVE the copy are not the commit's: in the sessions' folder they are refused, and above
+    /// it they are held as found when the session began and said in the report (<see cref="Above"/>).</para>
     /// </remarks>
 
     internal static (string Reason, string Why)? Outside(AppCommand filled, string what, string root, string copy, string? also = null)
@@ -880,9 +881,11 @@ internal sealed partial class AppSession : IAsyncDisposable
         static bool Separates(char c) => c is '=' or ':' or ';' or ',';
         foreach (var written in filled.Arguments)
         {
-            // Looked at as the builder will see it: a quote, around the whole, around a part or in the middle of a name, is taken away by whatever reads the argument
-            // (the builder's own reading of a switch and of a property's value), so every test below is of the argument without any.
-            var argument = written.Replace("\"", "").Replace("'", "");
+            // Looked at as the builder will see it: a double quote, around the whole, around a part or in the middle of a name, is taken away by whatever reads the
+            // argument (the builder's own reading of a switch and of a property's value), so every test below is of the argument without any. A single quote is a
+            // character like any other in a name (a folder called "a person's own" is one folder), and is taken away only where it stands around a whole text.
+            var unquoted = written.Replace("\"", "");
+            var argument = unquoted.Length >= 2 && unquoted[0] == '\'' && unquoted[^1] == '\'' ? unquoted[1..^1] : unquoted;
             if (argument.StartsWith('@') || argument.TrimStart('-', '/').StartsWith("rsp:", StringComparison.OrdinalIgnoreCase) && argument.Length > 0 && argument[0] is '-' or '/')
                 return (AppSessionReason.ResponseFile, $"{what} names {argument}, a file of more arguments. Nobody approved what is in it, so nothing is started with it: the profile says every argument itself.");
             // A percent sign and two hexadecimal digits is a character written another way, which MSBuild turns back into the character after anything here has looked:
@@ -898,11 +901,11 @@ internal sealed partial class AppSession : IAsyncDisposable
                 // An address (http://…) is not a path, though after its colon it looks like one where paths begin with "/".
                 if (argument[i] == ':' && argument.AsSpan(i + 1).StartsWith("//") && new[] { "http", "https", "ws", "wss" }.Any(s => argument.AsSpan(0, i).EndsWith(s, StringComparison.OrdinalIgnoreCase))) continue;
                 // A drive's colon ("C:\x", "C:x") where a text begins is part of the path, not the end of a switch's name: what follows it is not a path of its own.
-                if (argument[i] == ':' && i >= 1 && char.IsAsciiLetter(argument[i - 1]) && (i == 1 || Separates(argument[i - 2]) || argument[i - 2] is ' ' or '\t')) continue;
+                if (argument[i] == ':' && i >= 1 && char.IsAsciiLetter(argument[i - 1]) && (i == 1 || Separates(argument[i - 2]) || argument[i - 2] is ' ' or '\t' or '\'')) continue;
                 texts.Add(argument[(i + 1)..]);
             }
             // A value is what follows the blanks and tabs before it: the builder takes those away, and what is left is the path.
-            foreach (var text in texts.Select(t => t.TrimStart(' ', '\t')))
+            foreach (var text in texts.Select(t => t.TrimStart(' ', '\t')).Select(t => t.Length >= 2 && t[0] == '\'' && t[^1] == '\'' ? t[1..^1] : t))
             {
                 if (text.Length == 0) continue;
                 try
@@ -935,56 +938,89 @@ internal sealed partial class AppSession : IAsyncDisposable
     ];
 
     /// <summary>
-    /// The first thing a builder reads by itself (<see cref="ReadGoingUp"/>, compared without regard to case) that
-    /// stands in a folder above <paramref name="copy"/>: every folder from the one the copy is in up to the top
-    /// of the drive (or <paramref name="top"/>, for a test). Null when there is none. The host puts nothing of the
-    /// kind anywhere, so one that is found is somebody else's: a build of an earlier candidate can have left it
-    /// in the sessions' folder for every build after it, and the builder would take it up without a word.
+    /// Everything a builder reads by itself (<see cref="ReadGoingUp"/>, compared without regard to case, and what
+    /// begins ".yarnrc") that stands in a folder above <paramref name="copy"/>, from the folder the copy is in up
+    /// to the top of the drive (or <paramref name="top"/>, for a test), nearest first. Inside the copy the same
+    /// names are the commit's own and are not looked at. A folder that can't be listed is asked for each name by
+    /// itself, which misses a name that only begins as one of them (.yarnrc.yml).
     /// </summary>
-    /// <remarks>
-    /// <para>Not counted, in the person's own folder (<paramref name="home"/>) and only there: .npmrc, .yarnrc and
-    /// what begins so, and the folder .cargo. Those are the person's own settings for their tools, which the tools
-    /// read from there for every build anywhere, and not by going up from the copy; refusing for them would refuse
-    /// everyone who uses those tools.</para>
-    /// <para>What this does not close: the look is before the builder is started and before the application is,
-    /// not while they run, and what runs as the person can put such a file there the moment after. Inside the copy
-    /// the same names are the commit's own and are not looked at. A folder that can't be listed is asked for each
-    /// name by itself, which misses a name that only begins as one of them (.yarnrc.yml).</para>
-    /// </remarks>
-    /// <summary>Everything a builder reads by itself that stands in a folder above <paramref name="copy"/>, from the copy upwards.</summary>
-    internal static IReadOnlyList<string> FoundAbove(string copy, string? top = null) => [];
-
-    internal static string? ReadAbove(string copy, string? top = null, string? home = null)
+    internal static IReadOnlyList<string> FoundAbove(string copy, string? top = null)
     {
         static bool Same(string a, string b) => string.Equals(Path.TrimEndingDirectorySeparator(a), Path.TrimEndingDirectorySeparator(b), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
         static bool Read(string name) => ReadGoingUp.Contains(name, StringComparer.OrdinalIgnoreCase) || name.StartsWith(".yarnrc", StringComparison.OrdinalIgnoreCase);
-        static bool Own(string name) => name.Equals(".npmrc", StringComparison.OrdinalIgnoreCase) || name.Equals(".cargo", StringComparison.OrdinalIgnoreCase) || name.StartsWith(".yarnrc", StringComparison.OrdinalIgnoreCase);
-        home ??= Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var found = new List<string>();
         top = top == null ? null : Path.GetFullPath(top);
         for (var folder = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(copy))); folder != null; folder = Path.GetDirectoryName(folder))
         {
-            var theirs = home.Length > 0 && Same(folder, home);
-            try
-            {
-                foreach (var entry in Directory.EnumerateFileSystemEntries(folder))
-                    if (Path.GetFileName(entry) is { } name && Read(name) && !(theirs && Own(name))) return entry;
-            }
+            try { found.AddRange(Directory.EnumerateFileSystemEntries(folder).Where(entry => Path.GetFileName(entry) is { } name && Read(name)).Order(StringComparer.Ordinal)); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                foreach (var name in ReadGoingUp)
-                    if (!(theirs && Own(name)) && Path.Combine(folder, name) is var asked && (File.Exists(asked) || Directory.Exists(asked))) return asked;
+                found.AddRange(ReadGoingUp.Select(name => Path.Combine(folder, name)).Where(asked => File.Exists(asked) || Directory.Exists(asked)));
             }
             if (top != null && Same(folder, top)) break;
         }
-        return null;
+        return found;
     }
 
-    /// <summary>Why nothing is built or started now, as a reason and words, when something a builder reads by itself stands above the copy; null when nothing does.</summary>
-    private (string Reason, string Why)? Above() =>
-        ReadAbove(folders!.Copy, host.AboveTop) is not { } found ? null
-            : (AppSessionReason.ConfigAbove, $"{found} stands in a folder above the copy. A builder, a runtime or a package tool reads a file of that name by itself from the folders above where it works, "
-                + "so the build or the application would be run with what it says, which is in no commit and which nobody approved. The host puts nothing of the kind there. "
-                + "Nothing is built or started while it is there: look at who put it there, and take it away.");
+    /// <summary>What one of them holds, as it is compared: a file by its contents (one too large to read whole, by its size and when it was last written), a folder as a folder, and what can't be read as that.</summary>
+    private static string HeldAbove(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path)) return "folder";
+            var info = new FileInfo(path);
+            if (info.Length > 4 << 20) return $"bytes:{info.Length}:{info.LastWriteTimeUtc.Ticks}";
+            return "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return "unread"; }
+    }
+
+    /// <summary>
+    /// Why nothing is prepared, built or started now, as a reason and words, for what a builder would read by
+    /// itself above the copy; null when nothing stands against it. Asked as the session begins
+    /// (<paramref name="begin"/>), before each build and before each start.
+    /// <list type="bullet">
+    /// <item>In the sessions' folder (the session's own folder included) nothing of the kind is ever the host's,
+    /// and the folder outlives every session: a candidate's build can have left a file there for every build
+    /// after it. One found there is refused, by name.</item>
+    /// <item>Above the sessions' folder such a file is the person's own (their global.json, their .editorconfig, a
+    /// nuget.config at the top of a drive), in folders no candidate's process is given anything to write in. It is
+    /// held as it was found when the session began, by its path and what it holds, and said in the report
+    /// (<see cref="AppSessionReport.ReadAbove"/>); one that has changed, come or gone since is refused.</item>
+    /// </list>
+    /// </summary>
+    /// <remarks>
+    /// Stated limits. What stands above the sessions' folder is read by the build and is not approved by anyone:
+    /// the report names it, and nothing more. A candidate's process runs as the person and can write there all
+    /// the same, between two sessions, and the next session then begins with what it left: only a host that runs
+    /// candidates as another account closes that. The look is before the build and before the start, not while
+    /// they run. And a person's own settings for their tools in their own folder (.npmrc, .yarnrc, .cargo) are
+    /// held like the rest, never refused, though the tools read them for every build anywhere.
+    /// </remarks>
+    private (string Reason, string Why)? Above(string copy, bool begin = false)
+    {
+        var found = FoundAbove(copy, host.AboveTop);
+        var sessions = host.Store.Folder;
+        if (found.FirstOrDefault(f => OriginPaths.Inside(f, sessions)) is { } planted)
+            return (AppSessionReason.ConfigAbove, $"{planted} stands in the sessions' folder ({sessions}), above the copy of the commit and not in the project. A builder, a runtime or a package tool reads a file of that name by itself "
+                + "from the folders above where it works, so the build or the application would be run with what it says, which is in no commit and which nobody approved. The host puts nothing of the kind there: "
+                + "an earlier build may have. Nothing is prepared, built or started while it is there: look at who put it there, and take it away.");
+        var now = found.Select(f => new AppBuiltFile(f, HeldAbove(f), 0)).ToList();
+        if (begin)
+        {
+            lock (gate) above = now;
+            return null;
+        }
+        List<AppBuiltFile> was;
+        lock (gate) was = above;
+        var (first, how) = now.FirstOrDefault(n => was.All(w => w.Path != n.Path)) is { } come ? (come.Path, "was not there when the session began")
+            : was.FirstOrDefault(w => now.All(n => n.Path != w.Path)) is { } gone ? (gone.Path, "was there when the session began and is gone")
+            : now.FirstOrDefault(n => was.Any(w => w.Path == n.Path && w.Digest != n.Digest)) is { } changed ? (changed.Path, "has changed since the session began")
+            : (null, "");
+        return first == null ? null
+            : (AppSessionReason.ConfigAbove, $"{first}, in a folder above the sessions' folder ({sessions}) and not in the project, {how}. A builder, a runtime or a package tool reads a file of that name by itself from the folders "
+                + "above where it works. What stood there as the session began is the person's own and is said in the report; what changes under a session is not what it began with, so nothing more is built or started in it. Run it again when it is as you mean it to be.");
+    }
 
     [GeneratedRegex("%[0-9A-Fa-f]{2}")]
     private static partial Regex Escaped();
@@ -1280,6 +1316,15 @@ internal sealed partial class AppSession : IAsyncDisposable
                 return;
             }
 
+            // And the folders above where the copy will be, for what a builder would read there by itself: refused in the sessions' folder, held as it is found above it.
+            if (Above(made.Copy, begin: true) is { } readAbove)
+            {
+                lease.Dispose();
+                lease = null;
+                Refuse(readAbove.Reason, readAbove.Why);
+                return;
+            }
+
             folders = made;
             foreach (var folder in new[] { made.Copy, made.Store, made.Home, made.Temp, made.Driver, made.Packages }) if (!joined || folder != made.Copy) Directory.CreateDirectory(folder);
             host.Store.Write(Record(AppSessionRecorded.Prepared));
@@ -1402,7 +1447,7 @@ internal sealed partial class AppSession : IAsyncDisposable
                     // The journal's leave, asked again with the start of the builder in hand: the commit's build runs as the person, and is not run for a go that has no leave now.
                     if (Leave() is { } noLeave) { End(AppSessionOutcome.Refused, AppSessionReason.NotReserved, noLeave); return this; }
                     // And the folders above the copy, for what the builder would read there by itself.
-                    if (Above() is { } above) { End(AppSessionOutcome.Refused, above.Reason, above.Why); return this; }
+                    if (Above(folders!.Copy) is { } readAbove) { End(AppSessionOutcome.Refused, readAbove.Reason, readAbove.Why); return this; }
                     var started = AppSessionProcess.Start(command, folders.Copy, environment, Limits.KeepHead, Limits.KeepTail, out var problem, out var because, e => host.Environments?.Invoke(AppSessionRole.Builder, e));
                     if (started == null) { End(because == AppSessionReason.ExecutableChanged ? AppSessionOutcome.Refused : AppSessionOutcome.Unavailable, because!, problem!); return this; }
                     host.Created?.Invoke(this, AppSessionRole.Builder, started.Pid);
@@ -1498,7 +1543,7 @@ internal sealed partial class AppSession : IAsyncDisposable
                 }
                 host.BeforeStart?.Invoke(this);
                 // The folders above the copy once more, for what the application's runtime would read there by itself: the build ran since they were looked at.
-                if (Above() is { } above) { End(AppSessionOutcome.Refused, above.Reason, above.Why); return this; }
+                if (Above(folders!.Copy) is { } readAbove) { End(AppSessionOutcome.Refused, readAbove.Reason, readAbove.Why); return this; }
                 // Where this go comes among the host's: counted now, before the last look, because counting can wait (for another window that is counting) and nothing that waits
                 // is to stand between that look and the process. A go that is counted and then not started leaves a number nobody has.
                 try { sequence = host.Store.NextGo(); }
@@ -1812,7 +1857,7 @@ internal sealed partial class AppSession : IAsyncDisposable
                 if (sequence > 0)
                     vouched = host.Vouch(new AppGoObserved(request.InvocationId, SessionId, request.Commit, observed.Build!, observed.Process!, "")
                     {
-                        Tree = tree, Profile = pinned!.Spec.Profile, Identity = pinned.Identity, Cleanup = AppCleanup.NotRun, Purpose = request.Purpose,
+                        Tree = tree, Profile = pinned!.Spec.Profile, Identity = pinned.Identity, Cleanup = AppGoCleanup.NotYet, Purpose = request.Purpose,
                         RunId = request.RunId, TaskId = request.TaskId, AttemptId = request.AttemptId, Sequence = sequence,
                     });
             }
@@ -1939,7 +1984,9 @@ internal sealed partial class AppSession : IAsyncDisposable
         if (launched != null)
             all.Add("The copy is held against what was built as the last thing before the application's process is made, and the files are not held against change in the moment between: "
                 + "it is looked at again when the application is ready, before the driver and after it.");
-        all.Add("What the commit's own files tell the builder is not looked at: what it reads by itself from inside the copy (Directory.Build.rsp, Directory.Build.props and .targets, global.json, a nuget.config of the commit's), and where a project says packages or output go. Those are the commit's own. Files of those names in the folders above the copy are looked for before the build and before the start, and not while they run.");
+        all.Add("What the commit's own files tell the builder is not looked at: what it reads by itself from inside the copy (Directory.Build.rsp, Directory.Build.props and .targets, global.json, a nuget.config of the commit's), and where a project says packages or output go. Those are the commit's own. Files of those names in the sessions' folder are refused; above it they are held as they were found when the session began, looked at again before the build and before the start, and not while they run.");
+        foreach (var held in above)
+            all.Add($"{held.Path} stands in a folder above the sessions' folder and is read by the build or the application by itself. It is not in the commit and nobody approved it for this run: it was there as the session began ({held.Digest}) and was the same before the build and before the start.");
         if (launched != null && readiness?.WorkingFolder is null or "notObservable")
             all.Add("The application's working folder is not seen on this system after the start: it was started in the copy, and whether it stayed there was not looked at. "
                 + "It is not counted against the go, because what answers is held to the started process by who listens and by the go's id, and the copy is held to the build file for file.");
@@ -1959,7 +2006,7 @@ internal sealed partial class AppSession : IAsyncDisposable
                 built, launched, readiness, leased, [.. quarantined], app?.Output.ToString() ?? "", app?.Error.ToString() ?? "", (app?.Output.Dropped ?? 0) + (app?.Error.Dropped ?? 0),
                 builder == null ? "" : builder.Output + builder.Error.ToString(), (builder?.Output.Dropped ?? 0) + (builder?.Error.Dropped ?? 0), app?.ExitCode, new Dictionary<string, long>(timings), folders?.Root ?? "")
             {
-                Purpose = request.Purpose, Reservation = request.Reservation, Attended = attended ? request.Attended?.Surface : null, Journal = journalSaid, Unverified = Unverified(), Go = outcome == null && exercised ? go : null, NotWhole = outcome != null ? notWhole : null,
+                Purpose = request.Purpose, Reservation = request.Reservation, Attended = attended ? request.Attended?.Surface : null, ReadAbove = above, Journal = journalSaid, Unverified = Unverified(), Go = outcome == null && exercised ? go : null, NotWhole = outcome != null ? notWhole : null,
             };
         }
     }
