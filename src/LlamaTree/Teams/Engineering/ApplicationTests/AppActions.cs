@@ -162,12 +162,11 @@ internal static class AppText
     /// an annotation mark, or a control character of the second set (U+0080 to U+009F).
     /// </summary>
     public static bool Unseen(char c) =>
-        // SHAPE ONLY (tests first): the characters that were known before the third review.
-        c is >= '\u0080' and <= '\u009F' or '\u00AD' or '\u061C' or '\u180E' or >= '\u200B' and <= '\u200F' or >= '\u202A' and <= '\u202E' or >= '\u2060' and <= '\u2064' or >= '\u2066' and <= '\u2069'
-            or '\uFEFF' or >= '\uFFF9' and <= '\uFFFB';
+        c is >= '\u0080' and <= '\u009F' or '\u00AD' or '\u034F' or '\u061C' or '\u115F' or '\u1160' or '\u17B4' or '\u17B5' or '\u180E' or >= '\u200B' and <= '\u200F' or >= '\u202A' and <= '\u202E'
+            or >= '\u2060' and <= '\u2064' or >= '\u2066' and <= '\u2069' or '\u2800' or '\u3164' or >= '\uFE00' and <= '\uFE0F' or '\uFEFF' or '\uFFA0' or >= '\uFFF9' and <= '\uFFFB';
 
     /// <summary>As <see cref="Unseen(char)"/>, of a character written as a pair: a tag character (U+E0000 to U+E007F), a selector of how the character before it is drawn (U+E0100 to U+E01EF), or a mark of how music is set (U+1D173 to U+1D17A).</summary>
-    public static bool Unseen(int point) => point is >= 0xE0000 and <= 0xE007F;   // SHAPE ONLY (tests first)
+    public static bool Unseen(int point) => point is >= 0xE0000 and <= 0xE007F or >= 0xE0100 and <= 0xE01EF or >= 0x1D173 and <= 0x1D17A;
 
     /// <summary>
     /// Whether <paramref name="c"/> is a space that is not the ordinary one, or a break of a line that is not the
@@ -175,10 +174,10 @@ internal static class AppText
     /// U+202F, U+205F, U+3000) and the separators of lines and paragraphs (U+2028, U+2029). Nothing refuses one: a
     /// text may hold it. It is written out where the text is shown, so that two texts that look alike are seen to differ.
     /// </summary>
-    public static bool Blank(char c) => c is '\u2028' or '\u2029';   // SHAPE ONLY (tests first)
+    public static bool Blank(char c) => c is '\u00A0' or '\u1680' or >= '\u2000' and <= '\u200A' or '\u2028' or '\u2029' or '\u202F' or '\u205F' or '\u3000';
 
     /// <summary>Whether <paramref name="point"/> is one of the few unseen characters a text that is sent may hold, because writing needs them: the two joiners (U+200C, U+200D: Persian, and a picture made of several) and the selectors of how a character is drawn (U+FE00 to U+FE0F, U+E0100 to U+E01EF).</summary>
-    private static bool Written(int point) => point < 0;   // SHAPE ONLY (tests first): nothing is let through
+    private static bool Written(int point) => point is 0x200C or 0x200D or >= 0xFE00 and <= 0xFE0F or >= 0xE0100 and <= 0xE01EF;
 
     /// <summary>
     /// The first character of <paramref name="text"/> that is not seen (<see cref="Unseen(char)"/>, or half of a
@@ -277,7 +276,7 @@ internal static partial class AppSecrets
     /// key"), or null when it has none of the shapes that are known. Never the text.
     /// </summary>
     public static string? Known(string? text) =>
-        string.IsNullOrEmpty(text) || text.Length >= 0 ? null   // SHAPE ONLY (tests first): no shape is known here yet
+        string.IsNullOrEmpty(text) ? null
         : Pem().IsMatch(text) ? "a private key"
         : Issued().IsMatch(text) ? "a token a provider issued, by how it begins"
         : Address().IsMatch(text) ? "an address with a name and a password in it"
@@ -299,7 +298,7 @@ internal static partial class AppSecrets
     /// </summary>
     public static string? Shown(string? json)
     {
-        if (json == null || json.Length >= 0) return json;   // SHAPE ONLY (tests first): shown as it is kept
+        if (json == null) return null;
         JsonNode? node;
         try { node = JsonNode.Parse(json); }
         catch (JsonException) { return AppText.Shown(json); }
@@ -318,8 +317,8 @@ internal static partial class AppSecrets
         var shown = spec.ToJson();
         if (shown["steps"] is JsonArray steps)
             for (var i = 0; i < steps.Count; i++)
-                if (steps[i] is JsonObject step && i < 0) steps[i] = Step((JsonObject)step.DeepClone());   // SHAPE ONLY (tests first)
-        return shown.ToJsonString(Plain);
+                if (steps[i] is JsonObject step) steps[i] = Step((JsonObject)step.DeepClone());
+        return AppText.Json(shown.ToJsonString(Plain))!;
     }
 
     /// <summary>A step, or what a step is given or expects: its own names are the action's and say nothing of secrets ("key" is the key that is pressed); what is under them is looked at.</summary>

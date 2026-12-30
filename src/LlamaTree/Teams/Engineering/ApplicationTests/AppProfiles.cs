@@ -104,7 +104,7 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
 
     private static readonly string[] Shells =
     [
-        // SHAPE ONLY (tests first): what fetches a program and starts it is not listed yet
+        "npx", "bunx", "pnpx", "uvx", "pipx",                                                                                                   // what fetches a program and starts it
         "sh", "bash", "zsh", "dash", "ash", "ksh", "mksh", "fish", "csh", "tcsh", "cmd", "command", "powershell", "powershell_ise", "pwsh",   // shells
         "wscript", "cscript", "mshta", "osascript",                                                                                             // script hosts
         "env", "busybox", "toybox", "wsl", "rundll32", "regsvr32", "msiexec", "forfiles", "xargs", "sudo", "doas", "nohup", "start", "open", "xdg-open",   // what starts something else
@@ -116,7 +116,7 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
     internal static bool Device(string name) => Devices.Contains(name.Split('.')[0].TrimEnd(' ', ':').ToLowerInvariant());
 
     private static readonly string[] Loads = ["--eval", "--print", "--require", "--import", "--loader", "--experimental-loader", "--command"];
-    private static readonly Regex Builds = new(@"^[-/](t|target):exec\b|^[-/](p|property):command=", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);   // SHAPE ONLY (tests first)
+    private static readonly Regex Builds = new(@"^(--?|/)(t|target):(.*[;,])?\s*exec\s*([;,]|$)|^(--?|/)(p|property):(.*[;,])?\s*(command|prebuildevent|postbuildevent)\s*=", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     /// <summary>A file given as an address of somewhere ("https://…", "npm:…", "data:…"): a scheme of two letters or more, so that a drive's letter is none.</summary>
     private static readonly Regex Fetched = new(@"^[A-Za-z][A-Za-z0-9+.\-]+:", RegexOptions.CultureInvariant);
     private static readonly Regex Inspect = new(@"^--inspect(-brk|-wait)?=(.+)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
@@ -133,7 +133,7 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
     private int Given(string program)
     {
         var i = program is "deno" or "bun" && Arguments.Count > 0 && Arguments[0] is "run" or "test" ? 1 : 0;
-        for (i = Arguments.Count; i < Arguments.Count; i++)   // SHAPE ONLY (tests first): every argument is taken for the interpreter's
+        for (; i < Arguments.Count; i++)
         {
             if (!Arguments[i].StartsWith('-')) return i;
             if (Valued.Contains(Arguments[i], StringComparer.Ordinal)) i++;
@@ -144,7 +144,7 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
     /// <summary>Whether an inspector is opened on an address that is not this computer's own ("--inspect=0.0.0.0:9229"); a port alone, or no address, is this computer's.</summary>
     private static bool Listens(string argument)
     {
-        if (Inspect.Match(argument) is not { Success: true } m || argument.Length >= 0) return false;   // SHAPE ONLY (tests first)
+        if (Inspect.Match(argument) is not { Success: true } m) return false;
         var value = m.Groups[2].Value;
         if (value.All(char.IsAsciiDigit)) return false;
         var host = value.LastIndexOf(':') is > 0 and var at && value[(at + 1)..].All(char.IsAsciiDigit) ? value[..at] : value;
@@ -156,10 +156,10 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
         argument == "-"
         || argument.StartsWith("--", StringComparison.Ordinal) && Loads.Any(l => argument.Equals(l, StringComparison.OrdinalIgnoreCase) || argument.StartsWith(l + "=", StringComparison.OrdinalIgnoreCase))
         || Listens(argument)
-        || argument.Length > 1 && argument[0] == '-' && argument[1] != '-' && argument.Skip(1).TakeWhile(c => c is not ('=' or ':')).Any(c => c is 'c' or 'e' or 'E' or 'p' or 'm' or 'r' or 'i');   // SHAPE ONLY (tests first)
+        || argument.Length > 1 && argument[0] == '-' && argument[1] != '-' && argument.Skip(1).TakeWhile(c => c is not ('=' or ':')).Any(c => c is 'c' or 'e' or 'E' or 'p' or 'm' or 'r' or 'i' or 'l' or 'd' or 'I' or 'M');
     private static readonly string[] Scripts =
         [".cmd", ".bat", ".ps1", ".psm1", ".sh", ".bash", ".zsh", ".vbs", ".vbe", ".js", ".jse", ".mjs", ".cjs", ".wsf", ".wsh", ".hta", ".py", ".pyw", ".rb", ".pl", ".php", ".lua", ".msi", ".lnk", ".scr", ".pif", ".cpl"];
-    private static readonly Regex Interpreter = new(@"^(python[0-9.]*|pythonw|pypy[0-9.]*|py|node|nodejs|deno|bun|ruby|perl|php|lua[0-9.]*)$", RegexOptions.CultureInvariant);
+    private static readonly Regex Interpreter = new(@"^(python[0-9.]*|pythonw|pypy[0-9.]*|py|node|nodejs|deno|bun|ruby|perl|php|lua[0-9.]*|luajit|rscript|r|julia)$", RegexOptions.CultureInvariant);
     private static readonly string[] Evaluates = ["-c", "-e", "-E", "--eval", "-p", "--print"];
     private static readonly Regex Placeholder = new(@"\{([^{}]*)\}", RegexOptions.CultureInvariant);
     private static readonly Regex Upwards = new(@"(^|[^.])\.\.([/\\]|$)", RegexOptions.CultureInvariant);
@@ -211,7 +211,6 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
         // Only what stands before the file it is given is the interpreter's: what stands after is the file's own ("server.js -p 8080").
         if (interpreter && Arguments.Take(given).FirstOrDefault(a => Evaluates.Contains(a, StringComparer.Ordinal) || Evaluator(a)) is { } evaluates)
             return new AppRefusal(AppRefused.Shell, $"{what} hands {Shown(file)} code to run, or something to load before the file it is given (\"{Shown(evaluates)}\"). A profile starts a program with the files it is given; it doesn't carry a script of its own.");
-        if (Arguments.Count >= 0) goto shape;   // SHAPE ONLY (tests first): none of the rules below is there yet
         if (program is "deno" or "bun" && Arguments.FirstOrDefault(a => !a.StartsWith('-')) is "eval" or "repl" or "x"
             || program == "dotnet" && Arguments.FirstOrDefault(a => !a.StartsWith('-')) is "fsi" or "script" or "repl"
             || interpreter && given < Arguments.Count && Fetched.IsMatch(Arguments[given]))
@@ -228,8 +227,7 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
         if (program == "dotnet" && Arguments.FirstOrDefault(a => Built.Any(b => a.EndsWith(b, StringComparison.OrdinalIgnoreCase)) && Shells.Contains(Program(a[..^Path.GetExtension(a).Length] + ".exe"))) is { } shell)
             return new AppRefusal(AppRefused.Shell, $"{what} would start a shell by its assembly (\"{Shown(shell)}\"), which runs whatever it is given. A profile names the program itself.");
         // After "java -jar FILE" an argument is the program's own, and "@scope/name" is a name there.
-        shape:
-        var own = Arguments.Count;   // SHAPE ONLY (tests first)
+        var own = program is "java" or "javaw" && Arguments.ToList().IndexOf("-jar") is >= 0 and var jar ? jar + 2 : Arguments.Count;
         if (Arguments.Take(own).FirstOrDefault(a => a.StartsWith('@')) is { } more)
             return new AppRefusal(AppRefused.Shell, $"{what} has an argument that names a file of more arguments (\"{Shown(more)}\"). The arguments a profile gives are the ones written in it, each one text, where whoever approves it reads them.");
         if (Arguments.FirstOrDefault(a => Builds.IsMatch(a)) is { } runs)
