@@ -251,7 +251,7 @@ internal sealed record AppGoObserved(string InvocationId, string SessionId, stri
     internal JsonObject Signed() => new()
     {
         ["invocation"] = InvocationId, ["session"] = SessionId, ["commit"] = Commit, ["tree"] = Tree, ["profile"] = Profile, ["identity"] = Identity, ["build"] = Build, ["process"] = Process,
-        ["cleanup"] = Cleanup, ["purpose"] = Purpose, ["run"] = RunId, ["task"] = TaskId, ["attempt"] = AttemptId, ["sequence"] = Sequence,
+        ["cleanup"] = Cleanup, ["purpose"] = Purpose, ["run"] = RunId, ["task"] = TaskId, ["attempt"] = AttemptId, ["sequence"] = Sequence, ["whole"] = Whole, ["trouble"] = Trouble,
     };
 
     public JsonObject ToJson()
@@ -274,7 +274,8 @@ internal sealed class AppVouchedGo : IAppVouched
     private AppVouchedGo(AppGoObserved go) => Go = go;
 
     /// <summary>The go, when <paramref name="host"/> vouches for it; null when it doesn't.</summary>
-    internal static AppVouchedGo? Of(AppSessions host, AppGoObserved? go) => go != null && host.Vouches(go) ? new AppVouchedGo(go) : null;
+    /// <summary>The go, when <paramref name="host"/> vouches for it and it is of the kind asked for (one that ended whole, or one that was started and did not); null otherwise.</summary>
+    internal static AppVouchedGo? Of(AppSessions host, AppGoObserved? go, bool whole) => go != null && go.Whole == whole && host.Vouches(go) ? new AppVouchedGo(go) : null;
 
     /// <summary>The go as the session reported it, with the host's check value on it.</summary>
     public AppGoObserved Go { get; }
@@ -417,6 +418,12 @@ internal sealed record AppSessionReported(string Url, int Port, int Pid, string 
 /// folder's name, the environment): the application behind the address is ended, the folder is removed and looked
 /// for again when the driver ends, and the port is set aside so that no later go is driven on it meanwhile.
 /// </param>
+/// <remarks>
+/// For whoever writes a driver: what the driver delivers is the driver's, and the host says nothing of it. One thing
+/// the judge holds a driver to is said here because every driver meets it: an assertion about a field that is not
+/// there is written with "absent: true". A missing field reported as a present null is another observation, and
+/// is judged as one.
+/// </remarks>
 /// <param name="StopWithin">How long the driver has to end once its token is cancelled. One that doesn't is left behind: the session is put away without it and set aside.</param>
 internal sealed record AppBound(Uri? Origin, string InvocationId, int ProcessId, DateTime StartedAt, string DriverFolder, IReadOnlyDictionary<string, string> Environment, Func<int, bool> Owns, Action<string> Done)
 {
@@ -648,7 +655,8 @@ internal sealed partial class AppSession : IAsyncDisposable
     private AppSessionReadiness? readiness;
     private AppSessionReported? reported;
     private AppObserved observed = new(null, null);
-    private AppGoObserved? go;
+    private AppGoObserved? go, notWhole;
+    private bool unresponsive;
     private HttpClient? http;
     private bool begun, cleaned, abandoned, driven, exercised, joined, driverLeft, deaf, putAwayWhole;
     private long sequence;
@@ -1272,7 +1280,12 @@ internal sealed partial class AppSession : IAsyncDisposable
                     if (Held("as it was about to be started", Limits.Startup, held.Token) is { } not) { End(not.Outcome, not.Reason, not.Why); return this; }
                 // Where this go comes among the host's: counted as its application is started.
                 try { sequence = host.Store.NextGo(); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { sequence = 0; /* the go is run, and the host vouches for none it couldn't count */ }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // A go the host can't count is one it could say nothing of afterwards, how it was put away included: it is not started.
+                    End(AppSessionOutcome.Unavailable, AppSessionReason.CopyFailed, $"The host couldn't count this go among its goes ({ex.Message}), so it could not vouch for anything about it afterwards. Nothing was started.");
+                    return this;
+                }
                 var environment = AppSessionEnvironment.For(AppSessionRole.Application, folders, host.Parent);
                 var started = AppSessionProcess.Start(command, folders.Copy, environment, Limits.KeepHead, Limits.KeepTail, out var problem, out var because, e => host.Environments?.Invoke(AppSessionRole.Application, e));
                 if (started == null) { End(because == AppSessionReason.ExecutableChanged ? AppSessionOutcome.Refused : AppSessionOutcome.Unavailable, because!, problem!); return this; }
@@ -1309,10 +1322,19 @@ internal sealed partial class AppSession : IAsyncDisposable
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { return null; }
     }
 
+    /// <summary>What the host says of a go that did not end whole where it saw nothing of the application to name: the judge's "other" (AppHostTrouble.Other).</summary>
+    internal const string OtherTrouble = AppHostTrouble.Other;
+
     private const string Echoed = "echoed", Other = "other", Redirect = "redirect", NotYet = "notYet";
 
     /// <summary>Asks what listens at <paramref name="origin"/> who it is, carrying this go's id, following nothing. What came of it, and for an answer that isn't this application's, what it said.</summary>
     private async Task<(string Result, string? Said)> ChallengeAsync(Uri origin, int pid, CancellationToken ct)
+    {
+        var (result, said) = await AskAsync(origin, pid, ct);
+        return host.Challenged?.Invoke(result) is { } put && put != result ? (put, "as a test has it") : (result, said);
+    }
+
+    private async Task<(string Result, string? Said)> AskAsync(Uri origin, int pid, CancellationToken ct)
     {
         http ??= new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false, UseCookies = false, ConnectTimeout = TimeSpan.FromSeconds(2) }) { Timeout = TimeSpan.FromSeconds(5), MaxResponseContentBufferSize = 64 * 1024 };
         try
@@ -1511,6 +1533,9 @@ internal sealed partial class AppSession : IAsyncDisposable
             (string Outcome, string Reason, string Why)? stopped = exited ? (AppSessionOutcome.Incomplete, AppSessionReason.ExitedDuringExercise, $"The application ended ({app.ExitCode}) while it was being driven. It wrote last: {app.Error.End()}")
                 : linked.IsCancellationRequested ? (AppSessionOutcome.Interrupted, AppSessionReason.Cancelled, "Stopped while the application was being driven.")
                 : first != driving || limit.IsCancellationRequested || Elapsed("interaction", sinceDriven) >= Limits.Interaction ? (AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, $"The driver was stopped after {Limits.Interaction.TotalSeconds:N0} s without finishing.") : null;
+            // A driver out of time: the application is asked who it is once more, so that the host can say whether it had stopped answering (what it then says of the go, see Trouble).
+            if (stopped?.Reason == AppSessionReason.InteractionTimeout && reported != null && !app.HasExited)
+                unresponsive = (await ChallengeAsync(new Uri(reported.Url), reported.Pid, CancellationToken.None)).Result == NotYet;
             if (!driving.IsCompleted)
             {
                 // Told to stop, and it took no notice: nobody waits for it any longer. Whatever it throws one day is looked at here and dropped.
@@ -1598,6 +1623,32 @@ internal sealed partial class AppSession : IAsyncDisposable
         finally { AppSessions.Left.TryRemove(SessionId, out _); }
     }
 
+    /// <summary>
+    /// What the host itself saw of the application in a go that did not end whole (an <see cref="AppHostTrouble"/>),
+    /// from how the session ended. The first three become a finding against the candidate, so each is given only on what the host itself observed, never on a driver's word.
+    /// <list type="bullet">
+    /// <item><see cref="AppHostTrouble.Ended"/>: <see cref="AppSessionReason.ExitedDuringExercise"/> (the process ended while its driver was at it, or was found ended just before or after).</item>
+    /// <item><see cref="AppHostTrouble.NotReady"/>: a <see cref="AppSessionOutcome.StartupFailed"/> session whose reason is
+    /// <see cref="AppSessionReason.EarlyExit"/>, <see cref="AppSessionReason.StartupTimeout"/> or <see cref="AppSessionReason.Redirected"/>
+    /// (it ended first, never said who it is in its time, or answered only with redirects).</item>
+    /// <item><see cref="AppHostTrouble.Unresponsive"/>: <see cref="AppSessionReason.InteractionTimeout"/> where the application, still running and asked who it is as the driver's time ran out, did not answer: the host's own asking, at the limit, came to no answer in time, a refused connection or a status other than 200.</item>
+    /// <item><see cref="OtherTrouble"/>: everything else. An application that listens where other computers can reach it, a driver out of time with the application answering, a driver that failed, a stop, a listener that is not the session's or a port something else
+    /// holds (<see cref="AppSessionReason.WrongListener"/>, also where the application ended first), a copy or a shared build that changed, a process that is not the one started,
+    /// a listing out of time, a port set aside.</item>
+    /// </list>
+    /// </summary>
+    private string Trouble()
+    {
+        lock (gate)
+            return reason switch
+            {
+                AppSessionReason.ExitedDuringExercise => AppHostTrouble.Ended,
+                AppSessionReason.EarlyExit or AppSessionReason.StartupTimeout or AppSessionReason.Redirected => AppHostTrouble.NotReady,
+                AppSessionReason.InteractionTimeout when unresponsive => AppHostTrouble.Unresponsive,
+                _ => OtherTrouble,
+            };
+    }
+
     // ---------------------------------------------------------------- collect
 
     /// <summary>What this session did not look at, in words, for the report: said so that nobody takes it for looked at.</summary>
@@ -1635,7 +1686,7 @@ internal sealed partial class AppSession : IAsyncDisposable
                 built, launched, readiness, leased, [.. quarantined], app?.Output.ToString() ?? "", app?.Error.ToString() ?? "", (app?.Output.Dropped ?? 0) + (app?.Error.Dropped ?? 0),
                 builder == null ? "" : builder.Output + builder.Error.ToString(), (builder?.Output.Dropped ?? 0) + (builder?.Error.Dropped ?? 0), app?.ExitCode, new Dictionary<string, long>(timings), folders?.Root ?? "")
             {
-                Purpose = request.Purpose, Reservation = request.Reservation, Attended = request.Attended?.Surface, Journal = journalSaid, Unverified = Unverified(), Go = outcome == null && exercised ? go : null,
+                Purpose = request.Purpose, Reservation = request.Reservation, Attended = request.Attended?.Surface, Journal = journalSaid, Unverified = Unverified(), Go = outcome == null && exercised ? go : null, NotWhole = outcome != null ? notWhole : null,
             };
         }
     }
@@ -1750,7 +1801,22 @@ internal sealed partial class AppSession : IAsyncDisposable
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { vouched = null; }
             }
             AppSessions.Live.TryRemove(SessionId, out _);
-            lock (gate) (cleanup, stage, go) = (put, AppSessionStage.Stopped, vouched);
+            // And of a go whose application was started and that did not end whole, the host says that much, in the same form: which go, of what, how it was put away, and what it
+            // saw of the application. The build it made, and no process: nothing that answered is vouched for.
+            AppGoObserved? started = null;
+            if (vouched == null && launched != null && sequence > 0 && Ended)
+            {
+                try
+                {
+                    started = host.Vouch(new AppGoObserved(request.InvocationId, SessionId, request.Commit, observed.Build ?? "", "", "")
+                    {
+                        Tree = tree, Profile = pinned!.Spec.Profile, Identity = pinned.Identity, Cleanup = put, Purpose = request.Purpose,
+                        RunId = request.RunId, TaskId = request.TaskId, AttemptId = request.AttemptId, Sequence = sequence, Whole = false, Trouble = Trouble(),
+                    });
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* said as nothing the host vouches for */ }
+            }
+            lock (gate) (cleanup, stage, go, notWhole) = (put, AppSessionStage.Stopped, vouched, started);
             Took("cleanupMs", watch);
         }
         finally { cleaning.Release(); }

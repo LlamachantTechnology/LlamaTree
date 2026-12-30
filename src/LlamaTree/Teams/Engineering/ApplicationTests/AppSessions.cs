@@ -129,10 +129,18 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
     /// <see cref="Vouches"/>). This is the one way to an <see cref="AppVouchedGo"/>: a judge that counts only what
     /// it is given here counts no go the host didn't run, and none that was altered on the way.
     /// </summary>
-    public AppVouchedGo? Vouched(AppGoObserved? go) => AppVouchedGo.Of(this, go);
+    public AppVouchedGo? Vouched(AppGoObserved? go) => AppVouchedGo.Of(this, go, whole: true);
 
-    /// <summary>The host's word about a go whose application it started, however the go ended; null for one that started nothing, and for a report this host does not vouch for.</summary>
-    public IAppVouched? Started(AppSessionReport? report) => null;
+    /// <summary>
+    /// The host's word about a go whose application it started, however the go ended: for a go that ended whole,
+    /// that go (<see cref="Vouched"/>); for one that did not, which go it was, of what, how it was put away and
+    /// what the host itself saw of the application (<see cref="IAppVouched.Trouble"/>, as <see cref="AppSession"/>
+    /// maps how it ended), with the build the host made where it made one and no process, under the same check value and counted by the same count. Null for a session that
+    /// started no application (refused, not prepared, a build that failed), for one not yet stopped, for a go the
+    /// host could not count, and for a report this host does not vouch for or that was altered. Whoever judges
+    /// goes lists every go this gives, and classes a candidate that does not run by this and nothing a report says.
+    /// </summary>
+    public IAppVouched? Started(AppSessionReport? report) => report == null ? null : Vouched(report.Go) ?? AppVouchedGo.Of(this, report.NotWhole, whole: false);
 
     /// <summary>For a test: what asking the application who it is came to, changed on its way in.</summary>
     internal Func<string, string>? Challenged { get; init; }

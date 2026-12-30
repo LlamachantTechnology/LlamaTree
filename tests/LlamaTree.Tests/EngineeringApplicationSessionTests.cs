@@ -1244,8 +1244,8 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         Assert.Equal((AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, AppCleanup.Complete), (report.Outcome, report.Reason, report.Cleanup));
         Assert.True(report.Observed.Process == null && report.Go == null);
         NothingLeft(host, report);
-        // A driver out of time with the application still answering who it is: a go the host started, and nothing the host saw wrong with the application.
-        StartedAs(host, report, request, null);
+        // A driver out of time with the application still answering who it is: a go the host started and did not see end whole, with nothing it saw of the application to name.
+        StartedAs(host, report, request, AppSession.OtherTrouble);
 
         // A driver out of time, and the application, asked who it is then, has stopped answering: the host says that of it.
         var silent = false;

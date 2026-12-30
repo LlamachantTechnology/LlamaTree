@@ -27,20 +27,20 @@ public partial class EngineeringApplicationSessionTests
 
     /// <summary>
     /// What the host says of a go whose application it started and that did not end whole: which go, of what, how it
-    /// was put away and what the host saw of the application (<paramref name="trouble"/>), with no build and no
+    /// was put away and what the host saw of the application (<paramref name="trouble"/>), with the build it made and no
     /// process; under the host's check value, and never to be had as a whole go.
     /// </summary>
-    private static void StartedAs(AppSessions host, AppSessionReport report, AppSessionRequest request, string? trouble)
+    private static void StartedAs(AppSessions host, AppSessionReport report, AppSessionRequest request, string trouble)
     {
         var started = host.Started(report);
         Assert.NotNull(started);
-        Assert.Equal((report.InvocationId, report.SessionId, request.Commit, request.Pinned.Spec.Profile, request.Pinned.Identity, (string?)null, (string?)null, report.Cleanup, trouble),
+        Assert.Equal((report.InvocationId, report.SessionId, request.Commit, request.Pinned.Spec.Profile, request.Pinned.Identity, report.Observed.Build, (string?)null, report.Cleanup, trouble),
             (started.InvocationId, started.SessionId, started.Commit, started.Profile, started.Identity, started.Build, started.Process, started.Cleanup, started.Trouble));
         Assert.True(started.Sequence > 0 && started.Tree.Length == 40 && started.Purpose == request.Purpose && started.RunId == (request.RunId ?? ""), "the rest of what it says");
         Assert.True(report.Go == null && host.Vouched(report.NotWhole) == null, "A go that did not end whole was to be had as a whole one.");
         foreach (var altered in new[]
         {
-            report.NotWhole! with { Whole = true }, report.NotWhole with { Trouble = trouble == AppHostTrouble.Ended ? null : AppHostTrouble.Ended }, report.NotWhole with { Cleanup = AppCleanup.Failed },
+            report.NotWhole! with { Whole = true }, report.NotWhole with { Trouble = trouble == AppHostTrouble.Ended ? null : AppHostTrouble.Ended }, report.NotWhole with { Trouble = null }, report.NotWhole with { Cleanup = AppCleanup.Failed },
             report.NotWhole with { Sequence = report.NotWhole.Sequence + 1 }, report.NotWhole with { Build = "sha256:" + new string('0', 64) },
         })
             Assert.True(host.Started(report with { NotWhole = altered }) == null && host.Vouched(altered) == null);
@@ -257,6 +257,8 @@ public partial class EngineeringApplicationSessionTests
         {
             Say(report);
             Assert.Equal((AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, AppCleanup.Uncertain), (report.Outcome, report.Reason, report.Cleanup));
+            // A go that could not be put away is always one the host has a word about: whoever judges goes learns of that from the host and from nobody else.
+            Assert.Equal((AppCleanup.Uncertain, (string?)AppSession.OtherTrouble), (host.Started(report)?.Cleanup, host.Started(report)?.Trouble));
             Assert.False(Directory.Exists(report.Root));
             var (port, scenario) = (given!.Origin!.Port, "scenario:" + request.Pinned.Spec.Id);
             // Set aside: itself, the scenario it ran, and the port its driver was given, which that driver may still ask.
