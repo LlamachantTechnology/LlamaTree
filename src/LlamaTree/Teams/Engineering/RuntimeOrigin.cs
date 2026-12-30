@@ -373,6 +373,49 @@ internal static class OriginPaths
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return folder; }
     }
 
+    /// <summary>
+    /// <paramref name="folder"/> by its real path: the one the system gives a process whose working folder it is,
+    /// and so the one a build writes into its lists and a runtime says it loaded files from. Where a folder above
+    /// it, or the folder itself, is a link (on macOS the temporary folder lies under /var, which is a link to
+    /// /private/var), a process started there names everything under the folder the link leads to. Each part of
+    /// the path that is a link is replaced by where it leads, from the top down, until none is. Only the path TO
+    /// the folder is resolved: nothing inside it is, and a link inside a copy is still what it was. Where no part
+    /// is a link, or one can't be read, the folder is given back as it was written.
+    /// </summary>
+    /// <param name="links">
+    /// Whether links are followed: where not given, everywhere but on Windows, where a process started in a folder
+    /// reached through a link names it as it was reached (a test gives true, to have a junction stand for a link).
+    /// </param>
+    public static string Real(string folder, bool? links)
+    {
+        if (!(links ?? !OperatingSystem.IsWindows())) return folder;
+        try
+        {
+            var (full, changed) = (Path.GetFullPath(folder), false);
+            // A link may lead to a path with a link in it: gone through again from the top, a set number of times.
+            for (var hop = 0; hop < 40; hop++)
+            {
+                var root = Path.GetPathRoot(full) ?? "";
+                var parts = full[root.Length..].Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+                var (at, next) = (root, (string?)null);
+                for (var i = 0; i < parts.Length && next == null; i++)
+                {
+                    var here = Path.Combine(at, parts[i]);
+                    if (new DirectoryInfo(here).LinkTarget is { Length: > 0 } target)
+                        next = Path.GetFullPath(Path.Combine([Path.GetFullPath(target, at.Length > 0 ? at : root), .. parts[(i + 1)..]]));
+                    else at = here;
+                }
+                if (next == null) return changed ? at : folder;
+                (full, changed) = (next, true);
+            }
+            return folder;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { return folder; }
+    }
+
+    /// <summary>As <see cref="Real(string, bool?)"/>, with links followed where this system's processes follow them.</summary>
+    public static string Real(string folder) => Real(folder, null);
+
     /// <summary>The last part of <paramref name="path"/>, whichever separator it uses.</summary>
     public static string NameOf(string path) => path[(path.LastIndexOfAny(['/', '\\']) + 1)..];
 
@@ -1242,8 +1285,14 @@ internal static partial class DotNetOrigin
     // what is loaded may then be a build made before, with other properties than the command's.
     private static readonly string[] BuildSkipping = ["VSTestNoBuild", "NoBuild", "BuildProjectReferences", "BuildingInsideVisualStudio", "DesignTimeBuild"];
 
-    public static BuildManifest Manifest(string folder, Func<string, bool>? tracked = null, bool? windows = null, GivenProperties? given = null, IEnumerable<string>? held = null)
+    /// <param name="real">
+    /// What gives a folder's real path (<see cref="OriginPaths.Real(string)"/> where not given; a test gives its own).
+    /// The copy's folder is put through it once, here, before anything is read: everything after is compared with
+    /// what the build and the step's processes said, and they name the copy by its real path.
+    /// </param>
+    public static BuildManifest Manifest(string folder, Func<string, bool>? tracked = null, bool? windows = null, GivenProperties? given = null, IEnumerable<string>? held = null, Func<string, string>? real = null)
     {
+        folder = (real ?? OriginPaths.Real)(folder);
         // Whether two names may be taken for one another is asked without regard to case on every system (a file of
         // one may be put where the other is looked for on another system, or by a tool that doesn't tell them apart);
         // whose a file is, and whether a list names it, goes by the name exactly as the copy's file system holds it. (OriginNames.Same and Holds.)
@@ -2381,7 +2430,7 @@ internal static partial class DotNetOrigin
     /// traced into <paramref name="traceFolder"/> (made here; outside the copy), and gives what it printed and the
     /// step's origin. The traces are removed afterwards.
     /// </summary>
-    public static async Task<(ProcessRan Ran, StepOrigin Origin)> ObserveAsync(CheckStep step, int index, string folder, string traceFolder, Func<string, bool>? tracked = null, CancellationToken ct = default, WorkChanged? work = null, IReadOnlyDictionary<string, string>? parent = null)
+    public static async Task<(ProcessRan Ran, StepOrigin Origin)> ObserveAsync(CheckStep step, int index, string folder, string traceFolder, Func<string, bool>? tracked = null, CancellationToken ct = default, WorkChanged? work = null, IReadOnlyDictionary<string, string>? parent = null, Func<string, string>? real = null)
     {
         Directory.CreateDirectory(traceFolder);
         try
@@ -2390,7 +2439,7 @@ internal static partial class DotNetOrigin
             var all = CheckRunner.StepEnvironment(parent, traceFolder);
             var ran = await KeptProcess.RunWithAsync(step.Executable, step.Arguments, folder, all, step.TimeoutSeconds, ct);
             var executed = ran.Missing || ran.TimedOut ? null : TestReports.Read(step, ran.Output, folder, null, null, ran.Truncated).Executed;
-            var build = Manifest(folder, tracked, given: Given(step, environment: all));
+            var build = Manifest(folder, tracked, given: Given(step, environment: all), real: real);
             var (tested, read) = TestReports.Named(ran.Output);
             var loads = Loads(traceFolder, [.. build.Assemblies.Select(a => a.Name), .. tested.Select(OriginPaths.NameOf)]);
             return (ran, Decide(index, build, loads, tested, executed, work: work, cut: ran.Truncated || ran.TimedOut || ran.Missing || !read));

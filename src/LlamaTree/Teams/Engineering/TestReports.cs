@@ -503,7 +503,7 @@ internal static class TestReports
         foreach (var test in root.Descendants(ns + "UnitTest"))
             if ((string?)test.Attribute("id") is { } id)
             {
-                var where = (string?)test.Attribute("storage") is { Length: > 0 } s ? Relative(s, folder) : "";
+                var where = (string?)test.Attribute("storage") is { Length: > 0 } s ? Relative(s, folder, lowered: true) : "";
                 // "Namespace.Class, Assembly, Version=…" in older files: the class is what stands before the comma.
                 var cls = ((string?)test.Element(ns + "TestMethod")?.Attribute("className") ?? "").Split(',')[0].Trim();
                 of[id] = (where, where.Split('/').SkipLast(1).LastOrDefault(p => Framework.IsMatch(p)) ?? "", cls);
@@ -735,9 +735,16 @@ internal static class TestReports
     }
 
     /// <summary><paramref name="path"/> from the top of the copy, with / between its parts, when it is inside it; else as it is.</summary>
-    internal static string Relative(string path, string folder)
+    /// <param name="lowered">
+    /// Whether <paramref name="path"/> is one its writer put in lower case, as VSTest does the test file of each test
+    /// in a TRX report, on every system: the folder is then looked for without regard to case, since its own letters
+    /// are no longer there to compare. (Else a copy under a folder with a capital in its name, as macOS's temporary
+    /// folder has, is never found, and each go's tests are called after that go's own folder.)
+    /// </param>
+    /// <param name="windows">Whether names are held without regard to case anyway, as on Windows (this system's kind when not given).</param>
+    internal static string Relative(string path, string folder, bool lowered = false, bool? windows = null)
     {
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var comparison = lowered || (windows ?? OperatingSystem.IsWindows()) ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         var full = path.Replace('\\', '/');
         foreach (var top in Tops(folder))
             if (full.StartsWith(top + "/", comparison)) return full[(top.Length + 1)..];

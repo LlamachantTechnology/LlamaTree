@@ -4080,6 +4080,170 @@ public class EngineeringOriginTests
         ];
     }
 
+    // ---------------------------------------------------------------- a copy reached through a link
+
+    /// <summary>A folder that leads to <paramref name="target"/>: a link where this machine lets one be made, and on Windows a junction where it doesn't.</summary>
+    private static string LinkTo(string link, string target)
+    {
+        try { Directory.CreateSymbolicLink(link, target); }
+        catch (Exception ex) when (OperatingSystem.IsWindows() && ex is IOException or UnauthorizedAccessException)
+        {
+            using var made = Process.Start(new ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", link, target]) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
+            made.WaitForExit();
+            Assert.Equal(0, made.ExitCode);
+        }
+        return link;
+    }
+
+    /// <summary>
+    /// A folder's real path is where the links on the way to it lead: one above it, the folder itself, a link that
+    /// leads to a link, and whatever follows a link whether it is there yet or not. A path with no link in it is given
+    /// back as it was written, and so is any path where links aren't followed (as on Windows, where a process names
+    /// its folder as it was reached).
+    /// </summary>
+    [Fact]
+    public void A_folders_real_path_is_where_the_links_on_the_way_to_it_lead()
+    {
+        using var root = new TempFolder();
+        var top = OriginPaths.Real(root.Path, true);
+        var real = Directory.CreateDirectory(Path.Combine(top, "real", "deep")).Parent!.FullName;
+        var (link, again) = (LinkTo(Path.Combine(top, "link"), real), LinkTo(Path.Combine(top, "again"), Path.Combine(top, "link")));
+        try
+        {
+            Assert.Equal(Path.Combine(real, "deep"), OriginPaths.Real(Path.Combine(link, "deep"), true));
+            Assert.Equal(real, OriginPaths.Real(link, true));
+            Assert.Equal(Path.Combine(real, "deep"), OriginPaths.Real(Path.Combine(again, "deep"), true));
+            Assert.Equal(Path.Combine(real, "not", "there"), OriginPaths.Real(Path.Combine(link, "not", "there"), true));
+            Assert.Equal(Path.Combine(real, "deep"), OriginPaths.Real(Path.Combine(link, ".", "deep", "x", ".."), true));
+            // Nothing to follow: as written, to the letter.
+            var plain = Path.Combine(real, "deep") + Path.DirectorySeparatorChar;
+            Assert.Same(plain, OriginPaths.Real(plain, true));
+            Assert.Same(top, OriginPaths.Real(top, true));
+            // Not followed where a process isn't moved by them.
+            Assert.Equal(Path.Combine(link, "deep"), OriginPaths.Real(Path.Combine(link, "deep"), false));
+            if (OperatingSystem.IsWindows()) Assert.Equal(Path.Combine(link, "deep"), OriginPaths.Real(Path.Combine(link, "deep")));
+            else Assert.Equal(Path.Combine(real, "deep"), OriginPaths.Real(Path.Combine(link, "deep")));
+        }
+        finally { Directory.Delete(again); Directory.Delete(link); }
+    }
+
+    /// <summary>
+    /// A copy whose folder was named through a link (macOS's temporary folder is under /var, a link to /private/var)
+    /// while the build and the test process, started there, named it by its real path. The build's own list names
+    /// the built file under the real path, and the process says it loaded from there. The copy's folder is put by its
+    /// real path once, where it is first read, so the build is its project's and the step strict: a build made in
+    /// the copy is never "not the candidate's" for how the copy's folder was written. Nothing else is looser for it:
+    /// the list still has to name the file to the letter (read without the real path, the same list credits
+    /// nothing), a build loaded from a folder that only looks like the copy's is still not the candidate's,
+    /// and a copy whose folder needs no resolving reads as it did.
+    /// </summary>
+    /// <remarks>
+    /// The second name is a link where the system lets a folder be read through one. This Windows doesn't (a
+    /// junction a person made is refused as an untrusted mount point), so there it is the same folder written with
+    /// the prefix "\\?\": another spelling the files can be reached by, which no build or process uses for it.
+    /// </remarks>
+    [Fact]
+    public void A_copy_named_through_a_link_is_read_by_its_real_path_and_its_own_build_is_never_called_not_the_candidates()
+    {
+        using var root = new TempFolder();
+        using var traces = new TempFolder();
+        var top = OriginPaths.Real(root.Path, true);
+        var real = Path.Combine(Directory.CreateDirectory(Path.Combine(top, "real")).FullName, "copy");
+        var link = OperatingSystem.IsWindows() ? null : LinkTo(Path.Combine(top, "link"), Path.Combine(top, "real"));
+        try
+        {
+            var given = link == null ? @"\\?\" + real : Path.Combine(link, "copy");
+            static string Real(string path) => OperatingSystem.IsWindows() ? (path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path[4..] : path) : OriginPaths.Real(path, true);
+            void Write(string at, string path, string text)
+            {
+                var full = Path.Combine(at, path.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+                File.WriteAllText(full, text);
+            }
+            const string Bin = "tests/App.Tests/bin/Debug/net10.0/";
+            // The copy, written through the name it was given by; the build's lists, as a build started there writes them: by the real path.
+            Write(given, "src/App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+            Write(given, "src/App/Booking.cs", DotNetProject.Booking("<"));
+            Write(given, "tests/App.Tests/App.Tests.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" /><ProjectReference Include=\"../../src/App/App.csproj\" /></ItemGroup></Project>");
+            foreach (var (obj, text) in new[] { ("src/App/obj/Debug/net10.0/App.dll", "the build"), ("tests/App.Tests/obj/Debug/net10.0/App.Tests.dll", "the tests") })
+            {
+                Write(given, obj, text);
+                Write(given, Bin + Path.GetFileName(obj), text);
+                KeepList(real, obj, Path.GetFileNameWithoutExtension(obj) + ".csproj");
+            }
+            // A folder that looks like the copy's and isn't it, with two files of the same names made somewhere else.
+            var other = Path.Combine(top, "real-other", "copy");
+            foreach (var name in new[] { "App.dll", "App.Tests.dll" }) Write(other, Bin + name, "built somewhere else: " + name);
+
+            StepOrigin Decide(BuildManifest build, string loadedFrom)
+            {
+                string At(string name) => Path.Combine(loadedFrom, Bin.Replace('/', Path.DirectorySeparatorChar), name);
+                foreach (var old in Directory.GetFiles(traces.Path)) File.Delete(old);
+                File.WriteAllBytes(Path.Combine(traces.Path, "load-1.nettrace"), Trace([At("App.Tests.dll"), At("App.dll")]));
+                var loads = DotNetOrigin.Loads(traces.Path, [.. build.Assemblies.Select(a => a.Name)]);
+                return DotNetOrigin.Decide(0, build, loads, [At("App.Tests.dll")], 3, null, new WorkChanged([new ChangedPath("src/App/Booking.cs", "M")]));
+            }
+            static string Said(StepOrigin o) => OriginRules.Grade(o) + ": " + o.Build.Why + " | " + o.Loaded.Why;
+
+            // The copy named through the link, read by its real path: its own build, loaded from where the process said.
+            var build = DotNetOrigin.Manifest(given, _ => false, real: Real);
+            var o = Decide(build, real);
+            Assert.True(OriginRules.Grade(o) != OriginGrade.NotCandidate, Said(o));
+            Assert.True(OriginRules.Grade(o) == OriginGrade.Strict, Said(o));
+            Assert.Equal(real, build.Folder);
+            Assert.All(build.Assemblies, a => Assert.Single(a.Hashes));
+            Assert.Contains(o.Modules!, m => m is { Name: "App.dll", InCopy: true, Matches: true });
+
+            // The list still names the file to the letter: read with the folder as it was written, it credits nothing.
+            Assert.All(DotNetOrigin.Manifest(given, _ => false, real: path => path).Assemblies, a => Assert.Empty(a.Hashes));
+            // A build loaded from a folder that only looks like the copy's: not the candidate's, as ever.
+            var foreign = Decide(build, other);
+            Assert.True(OriginRules.Grade(foreign) == OriginGrade.NotCandidate, Said(foreign));
+            Assert.Contains("outside the copy", foreign.Loaded.Why);
+            // A copy whose folder needs no resolving: the same either way, and as it was.
+            foreach (var same in new[] { DotNetOrigin.Manifest(real, _ => false, real: Real), DotNetOrigin.Manifest(real, _ => false, real: path => path) })
+            {
+                Assert.Equal(real, same.Folder);
+                Assert.True(OriginRules.Grade(Decide(same, real)) == OriginGrade.Strict, Said(Decide(same, real)));
+                Assert.True(OriginRules.Grade(Decide(same, other)) == OriginGrade.NotCandidate, Said(Decide(same, other)));
+            }
+        }
+        finally { if (link != null) Directory.Delete(link); }
+    }
+
+    /// <summary>
+    /// Through the runner, for real: the folder copies are made in is given through a link, and the copy is made,
+    /// the step started and everything read under the folder's real path. What the build printed and what the test
+    /// process loaded name the copy that way and no other, and the step is strict.
+    /// </summary>
+    [Fact]
+    public async Task Through_the_runner_a_copy_made_in_a_folder_given_through_a_link_is_made_and_read_under_the_folders_real_path()
+    {
+        using var f = new EngineeringVerificationTests.Fixture();
+        f.Start(DotNetProject.Files("<"));
+        var candidate = f.Branch("work", ("src/App/Booking.cs", DotNetProject.Booking("<=")));
+        var profile = EngineeringVerificationTests.Fixture.Profile(new CheckStep { Executable = "dotnet", Arguments = ["test", "tests/App.Tests", "-nologo", "--logger", "trx;LogFileName=tests.trx", "--results-directory", "TestResults"], TimeoutSeconds = 600, Tests = true, Report = TestReports.Trx, ReportPath = "TestResults/tests.trx" });
+        using var own = new TempFolder();
+        var top = OriginPaths.Real(own.Path, true);
+        var real = Directory.CreateDirectory(Path.Combine(top, "real")).FullName;
+        var link = LinkTo(Path.Combine(top, "link"), real);
+        try
+        {
+            var e = await new CheckRunner(f.Store, temp: link) { Real = path => OriginPaths.Real(path, true), Parent = Surroundings("VSTEST_TESTHOST_SHUTDOWN_TIMEOUT") }
+                .RunAsync(f.Repo.Root, f.Run, profile, candidate, f.Base, everyStep: true);
+            var step = e.Steps!.Single();
+            Assert.True(step.ExitCode == 0 && step.Origin != null, f.Log(e));
+            var how = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var inCopy = step.Origin!.Modules!.Where(m => m.InCopy).ToList();
+            Assert.Contains(inCopy, m => m.Name == "App.dll");
+            Assert.All(inCopy, m => Assert.StartsWith(real + Path.DirectorySeparatorChar + "llamatree-check-", m.Path, how));
+            Assert.DoesNotContain(link + Path.DirectorySeparatorChar, f.Log(e), how);
+            Assert.True(OriginRules.Grade(step.Origin) == OriginGrade.Strict, OriginRules.Grade(step.Origin) + ": " + step.Origin.Build.Why + " | " + step.Origin.Loaded.Why + "\n" + f.Log(e));
+            Assert.Empty(Directory.GetFileSystemEntries(real));   // and the copy is taken away from where it was made
+        }
+        finally { Directory.Delete(link); }
+    }
+
     /// <summary>
     /// What reads a step's builds is given the very environment the step's process was started with: the same names
     /// with the same values, as read back from what was handed to the system. Every variable the runner gives a step

@@ -786,6 +786,44 @@ public class EngineeringReportTests
     }
 
     /// <summary>
+    /// VSTest writes each test's file into a TRX report in lower case, on every system. The copy's folder is then
+    /// looked for without regard to case, or a copy under a folder with a capital in its name (macOS's temporary
+    /// folder ends in /T) is never found, and each go's tests are called after that go's own folder: the same tests
+    /// are then "gone" from one go to the next. Another go's folder is still another folder, and a path that wasn't
+    /// lowered is still compared to the letter where the system tells case apart.
+    /// </summary>
+    [Fact]
+    public void A_test_file_a_report_names_in_lower_case_is_found_under_a_copy_whose_folder_has_capitals_in_its_name()
+    {
+        const string Tail = "tests/app.tests/bin/debug/net11.0/app.tests.dll", Go = "/private/var/folders/kl/x/T/llamatree-check-17adc8d27616", Next = "/private/var/folders/kl/x/T/llamatree-check-53a543ae08bd";
+        var lowered = Go.ToLowerInvariant() + "/" + Tail;
+        Assert.Equal(Tail, TestReports.Relative(lowered, Go, lowered: true, windows: false));
+        Assert.Equal(Tail, TestReports.Relative(lowered, Go["/private".Length..], lowered: true, windows: false));
+        Assert.Equal(Tail, TestReports.Relative(Next.ToLowerInvariant() + "/" + Tail, Next, lowered: true, windows: false));
+        // Another go's folder isn't this one, lowered or not.
+        Assert.Equal(lowered, TestReports.Relative(lowered, Next, lowered: true, windows: false));
+        // A path as its writer had it: to the letter where case tells names apart, and without regard to it on Windows.
+        Assert.Equal(lowered, TestReports.Relative(lowered, Go, windows: false));
+        Assert.Equal(Tail, TestReports.Relative(Go + "/" + Tail, Go, windows: false));
+        Assert.Equal(Tail, TestReports.Relative(lowered, Go, windows: true));
+
+        // Through a report: two goes in two folders, the same tests by the same names.
+        using var folder = new TempFolder();
+        string NameIn(string go)
+        {
+            var storage = (go + "/" + Tail).ToLowerInvariant();
+            var text = "<TestRun xmlns=\"http://microsoft.com/schemas/VisualStudio/TeamTest/2010\"><Results><UnitTestResult testId=\"t\" testName=\"BookingTests.Contained\" outcome=\"Passed\"/></Results>"
+                + $"<TestDefinitions><UnitTest id=\"t\" storage=\"{storage}\"><TestMethod className=\"BookingTests\" name=\"Contained\"/></UnitTest></TestDefinitions>"
+                + "<ResultSummary outcome=\"Completed\"><Counters total=\"1\" passed=\"1\" failed=\"0\"/></ResultSummary></TestRun>";
+            var read = TestReports.ReadTrx(Write(folder, Guid.NewGuid().ToString("N") + ".trx", text), go);
+            Assert.Null(read.Problem);
+            return read.Names!.Single().Name;
+        }
+        Assert.Equal(Tail + "::BookingTests.Contained", NameIn(Go));
+        Assert.Equal(NameIn(Go), NameIn(Next));
+    }
+
+    /// <summary>
     /// The common repair, for real: an xUnit project one of whose tests fails on the commit the run starts from, and a
     /// candidate that mends the code. The starting commit's report is read (a failure, by name, and nothing wrong with
     /// the report), and the candidate, held against it by name, passes.

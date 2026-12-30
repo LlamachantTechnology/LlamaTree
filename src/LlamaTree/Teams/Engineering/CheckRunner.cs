@@ -27,6 +27,13 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
     /// <summary>How the files a runner said it tested are read from what a step printed (<see cref="TestReports.Named"/>; a test gives its own).</summary>
     internal Func<string, RunnerNames> RunnerSaid { get; init; } = output => TestReports.Named(output);
 
+    /// <summary>
+    /// What gives a folder's real path (<see cref="OriginPaths.Real(string)"/>; a test gives its own). The folder a
+    /// go's copy is made in is put through it once, when the copy's folder is named: the step is started there, and
+    /// what it printed, what its build listed and what its processes loaded are all compared with that one name.
+    /// </summary>
+    internal Func<string, string> Real { get; init; } = OriginPaths.Real;
+
     /// <summary>The environment the checks are run from, in place of this process's own (a test gives one, so that what it sees doesn't depend on the machine's).</summary>
     internal IReadOnlyDictionary<string, string>? Parent { get; init; }
 
@@ -321,7 +328,7 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
         var treeOf = await GitService.RunAsync(repo, ["rev-parse", "--verify", "-q", "--end-of-options", commit + "^{tree}"], ct: ct);
         if (!treeOf.Ok || treeOf.Text.Trim() is not { Length: >= 40 } tree) return Incomplete("That commit isn't in the repository.");
 
-        var folder = Path.Combine(temp ?? Path.GetTempPath(), "llamatree-check-" + Guid.NewGuid().ToString("N")[..12]);
+        var folder = Path.Combine(Real(temp ?? Path.GetTempPath()), "llamatree-check-" + Guid.NewGuid().ToString("N")[..12]);
         var index = folder + ".index";
         var env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index, ["GIT_WORK_TREE"] = folder };
         IDisposable? lease = null;
