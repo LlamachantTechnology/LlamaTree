@@ -993,7 +993,7 @@ public class EngineeringApplicationFactsTests
         { "accents", "é", 250000 },                 // one character, written as six in a file
         { "controls", "\u0001", 43000 },            // six in both
         { "pairs", "\U0001F600", 120000 },          // two units, written as twelve in a file
-        { "mixed", "a\"é\u0001\U0001F600 <&>'+", 20000 },
+        { "mixed", "a\"é\u0001\U0001F600 <&>'+", 14000 },
         { "asian", "証拠", 125000 },
     };
 

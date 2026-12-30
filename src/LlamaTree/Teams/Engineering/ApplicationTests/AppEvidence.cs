@@ -164,8 +164,11 @@ internal sealed record ArtifactRef(string Id, string Digest);
 /// value it stands in.</item>
 /// <item>The file as a whole is <see cref="FactObject.MaxBytes"/> bytes at most as UTF-8, whatever is in it: some
 /// sixteen things seen of the greatest length. One that is larger is refused whole when it is read, as no record
-/// (<see cref="FactProblem.NotJson"/>, with the number of bytes a file may be), and evidence made here that
-/// couldn't be read back says so in <see cref="Problem"/> before it is written.</item>
+/// (<see cref="FactProblem.NotJson"/>, with the number of bytes a file may be). It is counted as the file is
+/// written (<see cref="ToJson"/> and <c>ToJsonString()</c>), where a quote inside a text and every character
+/// outside ASCII are six characters: sixteen long things of plain characters go in, some five full of quotes, two
+/// of accented letters. Evidence made here says so in <see cref="Problem"/> before it is written, measured to the
+/// byte: one that is whole here is read back.</item>
 /// <item>Anything quoted from it in why it was refused is written so that nothing in it acts: a line break as a
 /// space, and a character that isn't seen or turns the direction of text as its number.</item>
 /// </list>
@@ -215,7 +218,6 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         : Assertions.Any(a => !Canonical.IsCanonical(a.Expected) || !Canonical.IsCanonical(a.Actual)) ? $"What was expected and what was seen are each kept as JSON in the canonical form, with no number that can't be kept exactly: {Canonical.NumberRule}"
         : Assertions.Any(a => a.Expected.Length > FactObject.MaxText) ? $"What a scenario expects of one thing is {FactObject.MaxText} characters at most as it is kept."
         : Assertions.Any(a => a.Actual.Length > MaxValue) ? $"What was seen of one thing is {MaxValue} characters at most as it is kept; a text longer than that is kept as its beginning, and said to be cut."
-        : Assertions.Sum(a => (long)System.Text.Encoding.UTF8.GetByteCount(a.Actual) + a.Expected.Length) > FactObject.MaxBytes ? $"Everything that was seen is together more than a record's file may be ({FactObject.MaxBytes} bytes as UTF-8)."
         : Assertions.Any(a => a.Outcome == AssertionOutcome.NotObserved && a.Actual != "null") ? "Something that wasn't looked at has nothing that was seen for it."
         : Assertions.Any(a => a.Absent && a.Outcome == AssertionOutcome.NotObserved) ? "Something that wasn't looked at can't have been found not to be there."
         : Assertions.Any(a => a.Absent && a.Actual != "null") ? "Something that was not there has nothing that was seen for it."
@@ -230,7 +232,22 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         : !AppCompletion.All.Contains(Completion) ? $"\"{AppText.Shown(Completion, 80)}\" is not a way a go ends."
         : !AppCleanup.All.Contains(Cleanup) ? $"\"{AppText.Shown(Cleanup, 80)}\" is not something that can be said of what was put away."
         : Artifacts.Any(a => !FactRules.Id(a.Id) || !Canonical.IsDigest(a.Digest)) || FactRules.Twice(Artifacts, a => a.Id) != null ? "Each thing kept beside it is named by an id, once, and the digest of its contents."
+        : TooLarge() ? $"It is more than a record's file may be as it is written ({FactObject.MaxBytes} bytes as UTF-8, where a quote inside a text and every character outside ASCII are written as six): too much was seen for one piece of evidence."
         : null;
+
+    /// <summary>
+    /// Whether this, written as <see cref="ToJson"/> writes it and <c>ToJsonString()</c> spells it, is more than a
+    /// record's file may be (<see cref="FactObject.MaxBytes"/>), so that it would be written and then not read. It
+    /// is measured as it is written, to the byte: a file spells a quote inside a text, and every character outside
+    /// ASCII, as six characters, which is up to six times what the canonical form counts. Asked last, of a record
+    /// that is otherwise whole; and only written out to be measured where it could be too large at all.
+    /// </summary>
+    private bool TooLarge()
+    {
+        // No character is written as more than six, and nothing but the texts counted here grows with what was seen.
+        var most = 20000L + Assertions.Sum(a => 300L + a.Step.Length + a.Id.Length + a.Expected.Length + a.Actual.Length) + Artifacts.Sum(a => 200L + a.Id.Length) + Says.Sum(w => 10L + w.Length);
+        return most * 6 > FactObject.MaxBytes && System.Text.Encoding.UTF8.GetByteCount(ToJson().ToJsonString()) > FactObject.MaxBytes;
+    }
 
     /// <summary>
     /// What the driver that wrote this can say, each an <see cref="AppSays"/>. A set. Empty for a driver that says
