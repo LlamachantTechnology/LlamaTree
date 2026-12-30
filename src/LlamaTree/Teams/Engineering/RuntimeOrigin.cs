@@ -386,7 +386,9 @@ internal static class OriginPaths
     /// /private/var), a process started there names everything under the folder the link leads to. Each part of
     /// the path that is a link is replaced by where it leads, from the top down, until none is. Only the path TO
     /// the folder is resolved: nothing inside it is, and a link inside a copy is still what it was. Where no part
-    /// is a link, or one can't be read, the folder is given back as it was written.
+    /// is a link, or one can't be read, the folder is given back as it was written. On Windows a folder written
+    /// with a prefix that names it as a device or takes the path as it stands ("\\.\C:\…", "\\?\C:\…", "\\?\UNC\server\…") is put without it: the
+    /// files are reached either way, and no build or process names them with it.
     /// </summary>
     /// <param name="links">
     /// Whether links are followed: where not given, everywhere but on Windows, where a process started in a folder
@@ -394,6 +396,11 @@ internal static class OriginPaths
     /// </param>
     public static string Real(string folder, bool? links)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            if (folder.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) folder = @"\\" + folder[8..];
+            else if (folder.StartsWith(@"\\?\", StringComparison.Ordinal) || folder.StartsWith(@"\\.\", StringComparison.Ordinal)) folder = folder[4..];
+        }
         if (!(links ?? !OperatingSystem.IsWindows())) return folder;
         try
         {
