@@ -1,0 +1,255 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+
+namespace LlamaTree.Teams.Engineering.ApplicationTests;
+
+/// <summary>Who listens on a port of this computer, as far as the system says.</summary>
+internal static class AppListener
+{
+    /// <summary>Every process that listens there is one the session started.</summary>
+    public const string Owned = "owned";
+    /// <summary>A process the session didn't start listens there (alone, or beside one it did).</summary>
+    public const string Foreign = "foreign";
+    /// <summary>Nothing listens there.</summary>
+    public const string None = "none";
+    /// <summary>The system wouldn't say who listens there. Never taken for <see cref="Owned"/>.</summary>
+    public const string Unknown = "unknown";
+    /// <summary>The application has no listener to ask about (a window).</summary>
+    public const string NotApplicable = "notApplicable";
+}
+
+/// <summary>What was found of who listens on a port: an <see cref="AppListener"/>, the processes, and for <see cref="AppListener.Unknown"/> why.</summary>
+internal sealed record AppListenerSeen(string State, IReadOnlyList<int> Processes, string? Why = null);
+
+/// <summary>
+/// What a session asks the system itself: who listens on a port, which processes are in a group, and to end one.
+/// Windows' calls were run where this was written; Linux's and macOS's are written from their documentation and
+/// have not been run.
+/// </summary>
+internal static unsafe class AppSessionNative
+{
+    // ---------------------------------------------------------------- who listens
+
+    [DllImport("iphlpapi.dll", SetLastError = true)]
+    private static extern uint GetExtendedTcpTable(byte[]? table, ref int size, bool order, int family, int kind, uint reserved);
+
+    private const int TcpTableOwnerPidListener = 3, Inet = 2, Inet6 = 23;
+
+    /// <summary>
+    /// Who listens on <paramref name="port"/> of this computer (any address of it), held against the processes the
+    /// session started: <paramref name="owns"/> says whether one is among them, and <paramref name="members"/> lists them.
+    /// </summary>
+    public static AppListenerSeen Listener(int port, Func<int, bool> owns, IReadOnlyList<int> members)
+    {
+        try
+        {
+            IReadOnlyList<int>? found = OperatingSystem.IsWindows() ? Windows(port) : OperatingSystem.IsLinux() ? Linux(port, members) : Lsof(port);
+            if (found == null) return new AppListenerSeen(AppListener.Unknown, [], "The system gave no list of who listens on which port.");
+            if (found.Count == 0) return new AppListenerSeen(AppListener.None, []);
+            // 0 stands for a listener no process of the session holds (Linux, where only the session's own processes are looked into).
+            return new AppListenerSeen(found.All(p => p != 0 && owns(p)) ? AppListener.Owned : AppListener.Foreign, found);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or InvalidOperationException or FormatException or DllNotFoundException or EntryPointNotFoundException)
+        {
+            return new AppListenerSeen(AppListener.Unknown, [], $"Who listens on port {port} couldn't be read from the system ({ex.Message.TrimEnd('.')}).");
+        }
+    }
+
+    /// <summary>Windows: the system's table of listeners with the process each belongs to, for IPv4 and IPv6.</summary>
+    private static List<int>? Windows(int port)
+    {
+        var pids = new List<int>();
+        foreach (var (family, row, portAt, pidAt) in new[] { (Inet, 24, 8, 20), (Inet6, 56, 20, 52) })
+        {
+            var size = 0;
+            GetExtendedTcpTable(null, ref size, false, family, TcpTableOwnerPidListener, 0);
+            byte[] table;
+            uint error;
+            var tries = 0;
+            do
+            {
+                table = new byte[size + 1024];
+                size = table.Length;
+                error = GetExtendedTcpTable(table, ref size, false, family, TcpTableOwnerPidListener, 0);
+            } while (error == 122 /* ERROR_INSUFFICIENT_BUFFER: the table grew meanwhile */ && ++tries < 5);
+            if (error != 0) return null;
+            var count = BitConverter.ToInt32(table, 0);
+            for (var i = 0; i < count; i++)
+            {
+                var at = 4 + i * row;
+                if (at + row > table.Length) break;
+                // The port is kept as the network sends it: its high byte first, in the low two bytes of the field.
+                if ((table[at + portAt] << 8 | table[at + portAt + 1]) == port) pids.Add(BitConverter.ToInt32(table, at + pidAt));
+            }
+        }
+        return [.. pids.Distinct()];
+    }
+
+    /// <summary>
+    /// Linux: the listening sockets on the port from /proc/net/tcp and tcp6, each by its inode, and which of the
+    /// session's processes has that socket open (/proc/PID/fd). A listener none of them holds is given as process 0.
+    /// </summary>
+    private static List<int>? Linux(int port, IReadOnlyList<int> members)
+    {
+        var inodes = new List<string>();
+        var read = false;
+        foreach (var file in new[] { "/proc/net/tcp", "/proc/net/tcp6" })
+        {
+            if (!File.Exists(file)) continue;
+            read = true;
+            foreach (var line in File.ReadLines(file).Skip(1))
+            {
+                var f = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (f.Length < 10 || f[3] != "0A") continue;   // 0A: listening
+                var colon = f[1].LastIndexOf(':');
+                if (colon >= 0 && int.Parse(f[1][(colon + 1)..], NumberStyles.HexNumber, CultureInfo.InvariantCulture) == port) inodes.Add(f[9]);
+            }
+        }
+        if (!read) return null;
+        var pids = new List<int>();
+        foreach (var inode in inodes)
+        {
+            var holders = members.Where(pid =>
+            {
+                try { return Directory.EnumerateFileSystemEntries($"/proc/{pid}/fd").Any(fd => new FileInfo(fd).LinkTarget == $"socket:[{inode}]"); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+            }).ToList();
+            if (holders.Count == 0) pids.Add(0);
+            else pids.AddRange(holders);
+        }
+        return [.. pids.Distinct()];
+    }
+
+    /// <summary>macOS and the rest: lsof, where it is installed, asked for the listeners on the port. Null where it isn't there or doesn't answer.</summary>
+    private static List<int>? Lsof(int port)
+    {
+        var lsof = new[] { "/usr/sbin/lsof", "/usr/bin/lsof" }.FirstOrDefault(File.Exists);
+        if (lsof == null) return null;
+        var psi = new ProcessStartInfo(lsof) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        foreach (var a in new[] { "-nP", "-iTCP:" + port.ToString(CultureInfo.InvariantCulture), "-sTCP:LISTEN", "-Fp" }) psi.ArgumentList.Add(a);
+        using var p = Process.Start(psi);
+        if (p == null) return null;
+        var said = p.StandardOutput.ReadToEndAsync();
+        if (!p.WaitForExit(5000))
+        {
+            try { p.Kill(); } catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { }   // the lsof started just here
+            return null;
+        }
+        // It ends with 1 when it found nothing, having printed nothing.
+        return [.. said.Result.Split('\n').Where(l => l.StartsWith('p') && int.TryParse(l.AsSpan(1), out _)).Select(l => int.Parse(l.AsSpan(1), CultureInfo.InvariantCulture)).Distinct()];
+    }
+
+    /// <summary>Whether nothing listens on <paramref name="port"/> at 127.0.0.1 now: it can be listened on, alone.</summary>
+    public static bool Free(int port)
+    {
+        try
+        {
+            var probe = new TcpListener(IPAddress.Loopback, port) { ExclusiveAddressUse = true };
+            probe.Start();
+            probe.Stop();
+            return true;
+        }
+        catch (SocketException) { return false; }
+    }
+
+    // ---------------------------------------------------------------- Windows: a job
+
+    /// <summary>A job whose processes all end when its last handle is closed: so also when LlamaTree itself ends, however it ends. Zero when it couldn't be made.</summary>
+    public static IntPtr NewJob()
+    {
+        var job = Terminal.Native.CreateJobObjectW(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) return IntPtr.Zero;
+        var info = new Terminal.Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        info.BasicLimitInformation.LimitFlags = Terminal.Native.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (Terminal.Native.SetInformationJobObject(job, Terminal.Native.JobObjectExtendedLimitInformation, ref info, Marshal.SizeOf<Terminal.Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())) return job;
+        Terminal.Native.CloseHandle(job);
+        return IntPtr.Zero;
+    }
+
+    /// <summary>The processes in a job now; null when the system wouldn't say.</summary>
+    public static int[]? JobMembers(IntPtr job)
+    {
+        // JOBOBJECT_BASIC_PROCESS_ID_LIST: two counts, then the ids, each the size of a pointer.
+        var buffer = new byte[8 + 1024 * IntPtr.Size];
+        if (!Terminal.Native.QueryInformationJobObject(job, Terminal.Native.JobObjectBasicProcessIdList, buffer, buffer.Length, out _)) return null;
+        var count = Math.Min(BitConverter.ToInt32(buffer, 4), 1024);
+        var ids = new int[count];
+        for (var i = 0; i < count; i++) ids[i] = (int)(IntPtr.Size == 8 ? BitConverter.ToInt64(buffer, 8 + i * 8) : BitConverter.ToInt32(buffer, 8 + i * 4));
+        return ids;
+    }
+
+    // ---------------------------------------------------------------- Unix: a process group
+
+    private static readonly Lazy<(IntPtr Kill, IntPtr GetPgid)> C = new(() =>
+    {
+        var library = NativeLibrary.Load(OperatingSystem.IsMacOS() ? "/usr/lib/libSystem.B.dylib" : "libc.so.6");
+        return (NativeLibrary.GetExport(library, "kill"), NativeLibrary.GetExport(library, "getpgid"));
+    });
+
+    public const int SigTerm = 15, SigKill = 9;
+
+    /// <summary>The group a process is in; -1 when there is no such process.</summary>
+    public static int GroupOf(int pid) => ((delegate* unmanaged<int, int>)C.Value.GetPgid)(pid);
+
+    /// <summary>Sends a signal to every process of the group <paramref name="group"/>, and to nothing else. False when the group has no process left.</summary>
+    public static bool SignalGroup(int group, int signal) => group > 1 && ((delegate* unmanaged<int, int, int>)C.Value.Kill)(-group, signal) == 0;
+
+    /// <summary>
+    /// The processes in the group <paramref name="group"/> now; null when that can't be listed. Linux: every
+    /// process's own line in /proc. Elsewhere: ps, asked for each process and its group.
+    /// </summary>
+    public static int[]? GroupMembers(int group)
+    {
+        try
+        {
+            if (OperatingSystem.IsLinux())
+            {
+                var found = new List<int>();
+                foreach (var folder in Directory.EnumerateDirectories("/proc"))
+                {
+                    if (!int.TryParse(Path.GetFileName(folder), NumberStyles.None, CultureInfo.InvariantCulture, out var pid)) continue;
+                    string stat;
+                    try { stat = File.ReadAllText(Path.Combine(folder, "stat")); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { continue; }   // ended meanwhile
+                    // "pid (name) state ppid pgrp …": the name may hold anything, so what follows its last bracket is read.
+                    var rest = stat[(stat.LastIndexOf(')') + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (rest.Length > 2 && rest[0] != "Z" && int.TryParse(rest[2], out var pgrp) && pgrp == group) found.Add(pid);
+                }
+                return [.. found];
+            }
+            var ps = new[] { "/bin/ps", "/usr/bin/ps" }.FirstOrDefault(File.Exists);
+            if (ps == null) return null;
+            var psi = new ProcessStartInfo(ps) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+            foreach (var a in new[] { "-axo", "pid=,pgid=,stat=" }) psi.ArgumentList.Add(a);
+            using var p = Process.Start(psi);
+            if (p == null) return null;
+            var said = p.StandardOutput.ReadToEndAsync();
+            if (!p.WaitForExit(5000))
+            {
+                try { p.Kill(); } catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { }   // the ps started just here
+                return null;
+            }
+            return [.. said.Result.Split('\n').Select(l => l.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                .Where(f => f.Length >= 3 && !f[2].StartsWith('Z') && int.TryParse(f[0], out _) && int.TryParse(f[1], out var g) && g == group).Select(f => int.Parse(f[0], CultureInfo.InvariantCulture))];
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or InvalidOperationException) { return null; }
+    }
+
+    /// <summary>
+    /// What a program is started through on Unix to be in a session and a group of its own, with the arguments that
+    /// go before the program's own: setsid where it is installed, else perl doing the same. Each puts the program in
+    /// its own place under the same process id, so what is observed of that process is the program. Null where
+    /// neither is there: then nothing can be said to be the session's but the one process, and nothing is started.
+    /// </summary>
+    public static (string Executable, string[] Before)? GroupLauncher()
+    {
+        if (new[] { "/usr/bin/setsid", "/bin/setsid" }.FirstOrDefault(File.Exists) is { } setsid) return (setsid, []);
+        if (new[] { "/usr/bin/perl", "/bin/perl" }.FirstOrDefault(File.Exists) is { } perl)
+            return (perl, ["-e", "use POSIX qw(setsid); setsid() or exit 126; exec { $ARGV[0] } @ARGV or exit 127;"]);
+        return null;
+    }
+}
