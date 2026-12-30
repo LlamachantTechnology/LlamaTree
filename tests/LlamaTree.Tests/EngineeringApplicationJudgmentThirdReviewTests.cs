@@ -364,9 +364,13 @@ public class EngineeringApplicationJudgmentThirdReviewTests
             [Delivered(Seen(texts, Candidate(), "go-1").With(Count, a => a with { Actual = kept, Cut = cut, Outcome = AssertionOutcome.Held }))])));
         Assert.True(passed.State == AppFact.Passed, passed.Explanation);
 
-        // A text too long that isn't said to be cut is refused, as it was, and nothing reads it another way: a bad delivery, which counts against its own go
+        // A text that fits what evidence keeps of one thing (AppEvidence.MaxValue, as it is written) is kept whole, uncut, and read.
+        var fits = AppObservation.Read(Seen(Feature, target, "go-2").With(Count, a => a with { Actual = Json(whole), Outcome = AssertionOutcome.Failed }).ToJson().ToJsonString(), "go-2", Scenario);
+        Assert.Null(fits.Problem);
+        Assert.Equal(Json(whole), fits.Evidence!.Assertions.Single(a => a.Step + "/" + a.Id == Count).Actual);
+        // A text longer than that which isn't said to be cut is refused, as it was, and nothing reads it another way: a bad delivery, which counts against its own go
         // and, calling nothing failed, against no other: the pass of the whole go before it stands, as one after it would.
-        var raw = Seen(Feature, target, "go-2").With(Count, a => a with { Actual = Json(whole), Outcome = AssertionOutcome.Held }).ToJson().ToJsonString();
+        var raw = Seen(Feature, target, "go-2").With(Count, a => a with { Actual = Json(new string('x', AppEvidence.MaxValue)), Outcome = AssertionOutcome.Held }).ToJson().ToJsonString();
         var refused = AppObservation.Read(raw, "go-2", Scenario);
         Assert.Null(refused.Evidence);
         Assert.NotNull(refused.Problem);

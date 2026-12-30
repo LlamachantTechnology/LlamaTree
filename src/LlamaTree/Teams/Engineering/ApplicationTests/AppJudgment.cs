@@ -480,7 +480,9 @@ internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = n
     {
         if (delivered == null) return null;
         // No more of it is looked through than a record may be long: what is longer is listened to as far as that.
-        if (delivered.Length > FactObject.MaxBytes) delivered = delivered[..FactObject.MaxBytes];
+        // (Bytes, as a record's limit is: as UTF-8. Where the cut falls inside a character, that character reads as none.)
+        if (delivered.Length > FactObject.MaxBytes / 3 && System.Text.Encoding.UTF8.GetBytes(delivered) is { Length: > FactObject.MaxBytes } bytes)
+            delivered = System.Text.Encoding.UTF8.GetString(bytes, 0, FactObject.MaxBytes);
         var failed = new SortedSet<string>(StringComparer.Ordinal);
         try
         {
