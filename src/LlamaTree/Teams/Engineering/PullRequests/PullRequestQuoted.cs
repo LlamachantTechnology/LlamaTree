@@ -25,8 +25,14 @@ internal static class PrQuotedFrom
 /// </summary>
 /// <remarks>
 /// Taking credentials out is a guard against a job or a person printing one, not a guarantee: the detector knows
-/// shapes, and a credential need not have one. It also takes out what merely has such a shape (a commit's full id is
-/// forty hexadecimal digits), which costs a reader that word and nothing else.
+/// shapes, and a credential need not have one. The detector is the journal's, used as it is and not copied: it knows
+/// the tokens of GitHub and GitLab by their beginnings, a bearer or basic value, an authorization or cookie header, a
+/// name such as password, secret, token or api key with a value given to it, the first line of a key in its armour,
+/// thirty-two or more hexadecimal digits, and a long run of letters and digits of both cases. Two things are done
+/// about it here and not there. A run of hexadecimal digits standing by itself (with "sha256:" or "0x" before it or
+/// not) is a commit's id, a digest or a mask, and is kept, unless one of the three words before it names a secret.
+/// And a key in its armour is taken out from its first line through its last, or to the end where it has no last.
+/// It still takes out what merely has a shape (a long identifier of both cases), which costs a reader that word.
 /// </remarks>
 /// <param name="From">A <see cref="PrQuotedFrom"/>.</param>
 /// <param name="Text">The text as kept, lines ended by "\n".</param>
@@ -54,11 +60,14 @@ internal sealed record PrQuoted(string From, string Text, string Digest, bool Cu
     /// </summary>
     private static (string Text, int Removed) WithoutSecrets(string line)
     {
-        if (!JournalSecrets.InWords(line)) return (line, 0);
         var words = line.Split(' ').ToList();
+        // A reference (a commit's id, a digest) is not held against the detector: in its place the detector is shown a letter.
+        var kept = words.Select((w, i) => Reference(w) && !words.Skip(Math.Max(0, i - 3)).Take(Math.Min(3, i)).Any(NamesSecret)).ToList();
+        string Probe(int from, int count) => string.Join(' ', Enumerable.Range(from, count).Select(i => kept[i] ? "x" : words[i]));
+        if (!JournalSecrets.InWords(Probe(0, words.Count))) return (line, 0);
         var removed = 0;
         for (var i = 0; i < words.Count; i++)
-            if (words[i].Length > 0 && words[i] != RecordRedaction.Mark && JournalSecrets.InWords(words[i]))
+            if (!kept[i] && words[i].Length > 0 && words[i] != RecordRedaction.Mark && JournalSecrets.InWords(words[i]))
             {
                 words[i] = RecordRedaction.Mark;
                 removed++;
@@ -66,14 +75,53 @@ internal sealed record PrQuoted(string From, string Text, string Digest, bool Cu
         for (var size = 2; size <= 3; size++)
             for (var i = 0; i + size <= words.Count; i++)
             {
-                var window = words.GetRange(i, size);
-                if (window.All(w => w.Length == 0 || w == RecordRedaction.Mark) || !JournalSecrets.InWords(string.Join(' ', window))) continue;
+                if (Enumerable.Range(i, size).All(k => kept[k] || words[k].Length == 0 || words[k] == RecordRedaction.Mark) || !JournalSecrets.InWords(Probe(i, size))) continue;
+                // A name and what was already taken out beside it are one thing taken out, not two.
+                if (!Enumerable.Range(i, size).Any(k => words[k] == RecordRedaction.Mark)) removed++;
                 words.RemoveRange(i, size);
+                kept.RemoveRange(i, size);
                 words.Insert(i, RecordRedaction.Mark);
-                removed++;
+                kept.Insert(i, false);
             }
-        var text = string.Join(' ', words);
-        return JournalSecrets.InWords(text) ? (RecordRedaction.Mark, removed + 1) : (text, removed);
+        return JournalSecrets.InWords(Probe(0, words.Count)) ? (RecordRedaction.Mark, removed + 1) : (string.Join(' ', words), removed);
+    }
+
+    private static readonly char[] Around = ['(', ')', '[', ']', '{', '}', '`', '\'', '"', ',', '.', ';', ':', '!', '?', '*', '_'];
+    private static readonly string[] SecretNames = ["token", "secret", "password", "passwd", "pwd", "key", "apikey", "credential", "credentials", "auth", "bearer", "authorization", "cookie"];
+
+    /// <summary>Whether a word is hexadecimal digits standing by themselves, as a commit's id or a digest is written: with "sha256:" or "0x" before them or not, and whatever punctuation is around.</summary>
+    private static bool Reference(string word)
+    {
+        var core = word.Trim(Around);
+        if (core.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)) core = core[7..];
+        else if (core.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) core = core[2..];
+        return core.Length is >= 7 and <= 64 && core.All(char.IsAsciiHexDigit);
+    }
+
+    /// <summary>Whether a word names a secret: one of its parts (letters between whatever is not a letter) is token, secret, password, key and the like.</summary>
+    private static bool NamesSecret(string word) =>
+        new string([.. word.Select(c => char.IsAsciiLetter(c) ? char.ToLowerInvariant(c) : ' ')]).Split(' ', StringSplitOptions.RemoveEmptyEntries).Any(part => SecretNames.Contains(part, StringComparer.Ordinal));
+
+    /// <summary>
+    /// The lines with every key in its armour made one line that says something was taken out: from the line that
+    /// begins it ("-----BEGIN ") through the line that ends it ("-----END "), or to the end where nothing ends it.
+    /// </summary>
+    private static List<(string Text, bool Key)> WithoutKeys(List<string> lines)
+    {
+        var folded = new List<(string Text, bool Key)>();
+        for (var i = 0; i < lines.Count; i++)
+        {
+            if (!lines[i].Contains("-----BEGIN ", StringComparison.Ordinal))
+            {
+                folded.Add((lines[i], false));
+                continue;
+            }
+            // The first line may end it too.
+            var ended = lines[i].IndexOf("-----END ", lines[i].IndexOf("-----BEGIN ", StringComparison.Ordinal), StringComparison.Ordinal) >= 0;
+            while (!ended && ++i < lines.Count) ended = lines[i].Contains("-----END ", StringComparison.Ordinal);
+            folded.Add((RecordRedaction.Mark, true));
+        }
+        return folded;
     }
 
     /// <summary>The piece of <paramref name="text"/> that is carried.</summary>
@@ -83,10 +131,11 @@ internal sealed record PrQuoted(string From, string Text, string Digest, bool Cu
     {
         text ??= "";
         var lines = text.ReplaceLineEndings("\n").Split('\n').Select(l => GitHubJson.Shown(l, int.MaxValue / 2)).ToList();
-        // Credentials are taken out before anything is cut, so that a cut never leaves half of one.
-        var clean = lines.Take(MaxLines).Select(WithoutSecrets).ToList();
+        // Credentials are taken out before anything is cut, so that a cut never leaves half of one: a key in its armour first, whole, then a line at a time.
+        var folded = WithoutKeys(lines);
+        var clean = folded.Take(MaxLines).Select(l => l.Key ? (Text: l.Text, Removed: 1) : WithoutSecrets(l.Text)).ToList();
         var kept = string.Join("\n", clean.Select(c => c.Text)).Trim('\n');
-        var less = lines.Count > MaxLines;
+        var less = folded.Count > MaxLines;
         if (kept.Length > max)
         {
             kept = kept[..(char.IsHighSurrogate(kept[max - 1]) ? max - 1 : max)];
@@ -101,9 +150,21 @@ internal sealed record PrQuoted(string From, string Text, string Digest, bool Cu
 
     /// <summary>
     /// The text for a brief or a record: under its label, every line begun with "> ", so that nothing in it can end a
-    /// block it is put in or begin one of its own, and with "&amp;", "&lt;" and "&gt;" written as entities, so that
-    /// nothing in it is HTML where whatever shows the brief lets HTML through.
+    /// block it is put in or begin one of its own, and all of it inside one fence of code that is longer than any run
+    /// of backticks in it. Whatever reads the brief as Markdown makes nothing of what is in such a fence: no image is
+    /// loaded, no link or autolink is made, and no HTML is let through; an address in it is shown as the text it is.
     /// </summary>
-    public string Block => Label + "\n" + string.Join("\n", Text.Split('\n').Select(l => "> " + l.Replace("&", "&amp;", StringComparison.Ordinal).Replace("<", "&lt;", StringComparison.Ordinal).Replace(">", "&gt;", StringComparison.Ordinal)))
+    public string Block
+    {
+        get
+        {
+            var (longest, run) = (0, 0);
+            foreach (var c in Text) longest = Math.Max(longest, run = c == '`' ? run + 1 : 0);
+            var fence = new string('`', Math.Max(3, longest + 1));
+            return Label + "\n> " + fence + "text\n" + string.Join("\n", Text.Split('\n').Select(l => "> " + l.Replace("&", "&amp;", StringComparison.Ordinal).Replace("<", "&lt;", StringComparison.Ordinal).Replace(">", "&gt;", StringComparison.Ordinal))) + "\n> " + fence + Said;
+        }
+    }
+
+    private string Said => ""
         + (Redacted > 0 ? $"\n> [{Redacted.ToString(CultureInfo.InvariantCulture)} with the shape of a credential left out]" : "") + (Cut ? "\n> […]" : "");
 }

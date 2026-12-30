@@ -114,8 +114,9 @@ internal static class PullRequestTriage
             if (unstarted) evidence.Add(PrTriageEvidence.RunStartupFailure);
 
             // ---- another go at the very same run against the same commit: the same inputs, both ways. Another run that passed is another thing, and is only noted.
+            // A job of the same name in the same go is neither: it is another job (a matrix that names two alike), and its pass says nothing of this one.
             var passed = c.Deliveries.Where(x => x != null && x.Commit == d.Head && x.Conclusion == PrConclusion.Success && x.Id != one?.Id).ToList();
-            var bothWays = one?.RunId != null && passed.Any(x => x.RunId == one.RunId);
+            var bothWays = one?.RunId != null && passed.Any(x => x.RunId == one.RunId && (x.Attempt ?? 0) != (one.Attempt ?? 0));
             if (bothWays) evidence.Add(PrTriageEvidence.OtherAttemptPassed);
             if (passed.Any(x => one?.RunId == null || x.RunId != one.RunId)) evidence.Add(PrTriageEvidence.OtherRunPassed);
 
@@ -206,6 +207,14 @@ internal static class PullRequestTriage
                     .Take(MaxExcerpts).Select(a => PrQuoted.Of(PrQuotedFrom.Annotation, (string.IsNullOrEmpty(a.Title) ? "" : a.Title + "\n") + a.Message.Text, a.Message.Digest, a.Message.Cut, FactRules.Path(a.Path) ? a.Path : null, a.StartLine)),
             ];
             failures.Add(new(c.Key, c.Name, c.Producer, c.State, c.RequiredBy, kind, [.. evidence], why, hold == null, hold, profile, reference, incident, excerpts, one?.RunId, one?.Attempt, c.Tie ?? PrCheckTie.Unknown));
+        }
+        // A run GitHub could not start left no job and no check: it is sorted from the run itself, as of how the checks are set up. Nothing is repaired for it here.
+        foreach (var run in (d.Unstarted ?? []).Where(r => r is { RunId: not null } && !failures.Any(f => f.RunId == r.RunId)).GroupBy(r => r.RunId, StringComparer.Ordinal).Select(g => g.First()))
+        {
+            var key = Canonical.Digest("prCheck.unstartedRun", new JsonObject { ["run"] = run.RunId });
+            failures.Add(new(key, GitHubJson.Shown(run.Workflow, 80) is { Length: > 0 } workflow ? workflow : "(a workflow run)", "github-actions", PrCheckState.Failed, PrRequiredBy.Unknown, PrFailureKind.Configuration,
+                [PrTriageEvidence.RunStartupFailure], "GitHub says this workflow run could not be started: none of its jobs ran. It is of how the checks are set up.", false, d.Current ? PrRepairHold.Kind : PrRepairHold.NotCurrent, null, null,
+                Canonical.Digest("prFailure", new JsonObject { ["link"] = d.Link, ["head"] = d.Head, ["run"] = run.RunId, ["attempt"] = run.Attempt }), [], run.RunId, run.Attempt, PrCheckTie.Unknown));
         }
         return new(d.Binding ?? "", d.Current, [.. failures.OrderBy(f => f.Name, StringComparer.Ordinal).ThenBy(f => f.Producer ?? "", StringComparer.Ordinal).ThenBy(f => f.Check, StringComparer.Ordinal)]);
     }
