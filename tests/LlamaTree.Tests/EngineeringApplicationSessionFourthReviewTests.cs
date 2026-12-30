@@ -502,4 +502,89 @@ public partial class EngineeringApplicationSessionTests
         }
         finally { File.SetAttributes(theirs, FileAttributes.Normal); }
     }
+
+    // ---------------------------------------------------------------- the gate review: a stop while a driver that does not stop is running, and a second driver
+
+    [BookingSampleFact]
+    public async Task A_session_stopped_while_a_driver_that_does_not_stop_is_running_is_set_aside_and_what_is_kept_of_the_driver_goes_when_it_ends()
+    {
+        using var release = new ManualResetEventSlim();
+        var host = Host();
+        var session = await PrepareAsync(host, await RequestAsync());
+        await session.BuildAsync();
+        await session.StartAsync();
+        await session.WaitReadyAsync();
+        Assert.True(session.Stage == AppSessionStage.Ready, session.Collect().Why + session.Collect().BuildOutput);
+        var began = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // A driver that takes no notice of its token. The session is stopped by asking it to stop, as whoever holds it does (a build made once that is given up, a
+        // caller's own way out), and not through the token the driver was started under.
+        var driving = session.DriveAsync((_, _) => { began.TrySetResult(); release.Wait(); return Task.CompletedTask; });
+        try
+        {
+            await began.Task.WaitAsync(Within(Limits.Interaction));
+            await session.StopAsync().WaitAsync(Within(Limits.Cleanup, Limits.DriverStop));
+            var report = session.Collect();
+            Say(report);
+            // The driver has not ended, and what was decided was decided knowing that: the session is not put away "complete", and it, its scenario and its port are set aside.
+            Assert.Equal(AppCleanup.Uncertain, report.Cleanup);
+            Assert.Contains("session:" + report.SessionId, report.Quarantined);
+            Assert.Contains(report.Quarantined, q => q.StartsWith("scenario:", StringComparison.Ordinal));
+            Assert.Contains(report.Quarantined, q => q.StartsWith("port:", StringComparison.Ordinal));
+            Assert.True(report.Go == null && host.Vouched(report.Go) == null);
+            Assert.True(AppSessions.Left.ContainsKey(session.SessionId), "A driver that has not ended is not kept as left behind.");
+            await driving.WaitAsync(Within(Limits.DriverStop));
+            // When the driver does end, nothing is kept of it for the life of the process.
+            release.Set();
+            for (var waited = Stopwatch.StartNew(); AppSessions.Left.ContainsKey(session.SessionId);)
+            {
+                Assert.True(waited.Elapsed < TimeSpan.FromSeconds(30), "The driver ended and the session was put away, and it is still kept as one whose driver was left behind.");
+                await Task.Delay(20);
+            }
+        }
+        finally
+        {
+            release.Set();
+            foreach (var q in host.Store.Quarantined()) host.Store.Release(q.Resource);
+        }
+    }
+
+    [BookingSampleFact]
+    public async Task A_session_is_driven_once_and_a_second_driver_is_not_run()
+    {
+        var host = Host();
+        var session = await PrepareAsync(host, await RequestAsync());
+        await session.BuildAsync();
+        await session.StartAsync();
+        await session.WaitReadyAsync();
+        Assert.True(session.Stage == AppSessionStage.Ready, session.Collect().Why + session.Collect().BuildOutput);
+        var (began, done) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var first = session.DriveAsync(async (_, ct) => { began.TrySetResult(); await done.Task.WaitAsync(ct); });
+        await began.Task.WaitAsync(Within(Limits.Interaction));
+        // A second driver while the first is at it: it is not run, and what the session then says is that it was asked twice. Whose doing a go by two drivers at
+        // once would be, nobody could say, so it is not a whole go and is not vouched for.
+        var second = false;
+        await session.DriveAsync((_, _) => { second = true; return Task.CompletedTask; }).WaitAsync(Within(Limits.Interaction));
+        Assert.False(second, "A second driver was run on a session that was being driven.");
+        done.TrySetResult();
+        await first.WaitAsync(Within(Limits.Interaction));
+        await session.StopAsync();
+        var report = session.Collect();
+        Say(report);
+        Assert.Equal((AppSessionOutcome.Refused, AppSessionReason.AlreadyDriven), (report.Outcome, report.Reason));
+        Assert.True(report.Go == null && host.Vouched(report.Go) == null);
+        NothingLeft(host, report);
+
+        // Asked again after a go that went whole: the second driver is not run either, and the go stays as it was.
+        var whole = await PrepareAsync(host, await RequestAsync());
+        await whole.BuildAsync();
+        await whole.StartAsync();
+        await whole.WaitReadyAsync();
+        await whole.DriveAsync((_, _) => Task.CompletedTask);
+        await whole.DriveAsync((_, _) => { second = true; return Task.CompletedTask; });
+        await whole.StopAsync();
+        var kept = whole.Collect();
+        Assert.False(second);
+        Assert.True(kept.Outcome == AppSessionOutcome.Ok && host.Vouched(kept.Go) != null, kept.Why + kept.BuildOutput);
+        NothingLeft(host, kept);
+    }
 }

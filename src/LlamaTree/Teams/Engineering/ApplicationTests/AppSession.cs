@@ -77,6 +77,8 @@ internal static class AppSessionReason
     public const string StandIn = "standIn", TooManyFiles = "tooManyFiles", SpecialFile = "specialFile", PortUnavailable = "portUnavailable";
     /// <summary>A file a builder reads by itself was found in a folder above the copy, where the host put none.</summary>
     public const string ConfigAbove = "configAbove";
+    /// <summary>The session was asked to be driven a second time: one session is one go by one driver.</summary>
+    public const string AlreadyDriven = "alreadyDriven";
     public const string PrepareTimeout = "prepareTimeout", LeaseTimeout = "leaseTimeout", NotLoopback = "notLoopback", ExecutableChanged = "executableChanged";
     // ---- unavailable ----
     public const string CopyFailed = "copyFailed", ExecutableMissing = "executableMissing", PortTaken = "portTaken", NoProcessGroup = "noProcessGroup";
