@@ -1,0 +1,669 @@
+using System.Net;
+using LlamaTree.Git;
+using LlamaTree.Git.GitHub;
+using LlamaTree.Teams.Engineering;
+using LlamaTree.Teams.Engineering.Journal;
+using LlamaTree.Teams.Engineering.PullRequests;
+using static LlamaTree.Tests.GitHubSamples;
+using static LlamaTree.Tests.PrScene;
+
+namespace LlamaTree.Tests;
+
+/// <summary>
+/// Watching a linked, open pull request: read only when the host asks and it is time, by one window at a time, one
+/// reading at a time; the link checked against GitHub before and after every reading; a later reading never replaced
+/// by an earlier one; a wait that grows when GitHub can't be reached and ends when GitHub says; paused when access is
+/// lost and stopped when the pull request is over, with the last thing seen still shown and said to be old. Every
+/// wait is by a clock the test moves. In the non-parallel collection because the trust store is the process's.
+/// </summary>
+[Collection(nameof(GitUndoTests))]
+public sealed class EngineeringGitHubWatchTests : IDisposable
+{
+    private static readonly DateTime T0 = new(2030, 1, 15, 8, 0, 0, DateTimeKind.Utc);
+
+    private readonly TempRepo repo = new();
+    private readonly TempFolder data = new();
+    private readonly RepoTrustStore previousStore = RepoTrust.Store;
+    private readonly FakeCredentials credentials = new();
+    private readonly JournalClock clock = new(T0);
+    private readonly PrScene scene = new();
+
+    public EngineeringGitHubWatchTests()
+    {
+        RepoTrust.Store = new RepoTrustStore(null);
+        RepoTrust.ClearCache();
+        repo.Commit(("a.txt", "one\n"));
+        repo.Git("remote", "add", "origin", "https://github.com/up/repo.git");
+    }
+
+    public void Dispose()
+    {
+        repo.Dispose();
+        data.Dispose();
+        RepoTrust.Store = previousStore;
+        RepoTrust.ClearCache();
+    }
+
+    private DateTimeOffset Now => clock.GetUtcNow();
+
+    /// <summary>A watch as one window has it: its own client, journal and lease, over the one GitHub and the one data folder.</summary>
+    private PullRequestWatch Watch(PullRequestWatchOptions? options = null, bool journal = true, string window = "window-1", GitHubReadOptions? reading = null, FakeCredentials? signedIn = null) =>
+        Watch(out _, options, journal, window, reading, signedIn);
+
+    private PullRequestWatch Watch(out PullRequestWatchOwner? owner, PullRequestWatchOptions? options = null, bool journal = true, string window = "window-1", GitHubReadOptions? reading = null, FakeCredentials? signedIn = null)
+    {
+        var client = new GitHubClient(scene.GitHub, signedIn ?? credentials, clock);
+        var kept = journal ? Journals.Open(data, clock) : null;
+        owner = kept == null ? null : new PullRequestWatchOwner(kept, window);
+        IGitHubPageStore store = kept == null ? new MemoryPageStore() : new JournalPageStore(kept, new EngineeringTempStore(data.Path, clock), owner);
+        return new PullRequestWatch(Link, new LinkedPullRequest(new PullRequestLinker(client), new PrLocal(repo.Root, "main", "repo-identity-1", "run1")), new GitHubReads(client, store, reading), options, owner, clock, () => 0.5);
+    }
+
+    private WatchEntry? Kept() => Journals.Open(data, clock).Read().State.Watch(Link.Fingerprint);
+
+    private static void Watching(PrWatchStatus status, string? reason = null)
+    {
+        Assert.True(status.State == PrWatchState.Watching, $"{status.State} ({status.Reason}): {status.Why}");
+        Assert.Equal(reason, status.Reason);
+    }
+
+    private static void Ended(PrWatchStatus status, string state, string reason)
+    {
+        Assert.Equal((state, reason), (status.State, status.Reason));
+        Assert.False(string.IsNullOrWhiteSpace(status.Why));
+        Assert.Null(status.NextRefreshAt);
+        Assert.False(status.Refreshing);
+        Assert.NotNull(status.StoppedAt);
+    }
+
+    // ---- only when asked ----
+
+    [Fact]
+    public async Task Nothing_is_read_until_the_host_asks_and_then_only_when_it_is_time()
+    {
+        var watch = Watch();
+        Assert.Equal(PrWatchState.NotStarted, watch.Status.State);
+        Assert.Equal(PrWatchState.NotStarted, (await watch.RefreshAsync(manual: true)).State);
+
+        Watching(watch.Start());
+        clock.Pass(TimeSpan.FromHours(3));
+        Assert.Empty(scene.GitHub.Seen);   // no loop, no timer: time passing reads nothing
+        Assert.Equal((PrFreshness.None, null), (watch.Status.Freshness, watch.Status.Snapshot));
+        Assert.True(watch.Status.NextRefreshAt <= Now);
+        Assert.Equal((WatchState.Watching, PrPolicy.Observe), (Kept()!.State, Kept()!.Policy));
+
+        var first = await watch.RefreshAsync();
+        Watching(first);
+        Assert.Equal((PrFreshness.Current, false, 1L, HeadA, 0), (first.Freshness, first.Refreshing, first.Sequence, first.Snapshot!.Head, first.Failures));
+        Assert.Equal(PrCompleteness.Complete, first.Snapshot.Completeness);
+        Assert.Equal((Now, Now + TimeSpan.FromSeconds(60), TimeSpan.Zero), (first.ObservedAt, first.NextRefreshAt, first.Age(Now)));
+        Assert.NotNull(first.Observation);
+        // The link was checked against GitHub before the reading and after it.
+        Assert.Equal(4, scene.GitHub.Paths.Count(p => p == $"{R}/pulls/7"));
+        Assert.Equal(R, scene.GitHub.Paths[0]);
+
+        // Asked again before it is due, nothing is read; asked by the person, or once it is due, it is.
+        var seen = scene.GitHub.Seen.Count;
+        clock.Pass(TimeSpan.FromSeconds(59));
+        Assert.Equal(1, (await watch.RefreshAsync()).Sequence);
+        Assert.Equal(seen, scene.GitHub.Seen.Count);
+        Assert.Equal(TimeSpan.FromSeconds(59), watch.Status.Age(Now));
+        Assert.Equal(2, (await watch.RefreshAsync(manual: true)).Sequence);
+        clock.Pass(TimeSpan.FromSeconds(60));
+        var third = await watch.RefreshAsync();
+        Assert.Equal((3L, first.Snapshot.Fingerprint), (third.Sequence, third.Snapshot!.Fingerprint));
+        scene.AssertOnlyReads();
+    }
+
+    [Fact]
+    public async Task Asked_many_times_at_once_there_is_one_reading_and_everyone_gets_it()
+    {
+        var watch = Watch();
+        watch.Start();
+        using var gate = new ManualResetEventSlim();
+        using var reached = new ManualResetEventSlim();
+        scene.Before = path =>
+        {
+            if (!path.Contains("/statuses")) return;
+            reached.Set();
+            gate.Wait(TimeSpan.FromSeconds(30));
+        };
+
+        var first = Task.Run(() => watch.RefreshAsync(manual: true));
+        Assert.True(reached.Wait(TimeSpan.FromSeconds(30)));
+        Assert.True(watch.Status.Refreshing);
+        var others = Enumerable.Range(0, 5).Select(_ => watch.RefreshAsync(manual: true)).ToList();
+        Assert.All(others, o => Assert.False(o.IsCompleted));
+        gate.Set();
+        var all = await Task.WhenAll([first, .. others]);
+
+        Assert.All(all, s => Assert.Equal((1L, PrFreshness.Current, false), (s.Sequence, s.Freshness, s.Refreshing)));
+        Assert.Single(scene.GitHub.Paths, p => p.EndsWith("/statuses?per_page=100"));
+        Assert.Equal(4, scene.GitHub.Paths.Count(p => p == $"{R}/pulls/7"));
+    }
+
+    // ---- one head or nothing ----
+
+    [Fact]
+    public async Task While_the_branch_is_pushed_to_what_is_shown_is_stale_and_refreshing_until_everything_is_of_the_new_head()
+    {
+        var watch = Watch();
+        watch.Start();
+        var before = await watch.RefreshAsync();
+        Assert.Equal(HeadA, before.Snapshot!.Head);
+        var said = new List<PrWatchStatus>();
+        watch.Changed += said.Add;
+        var pushed = false;
+        scene.Before = path =>
+        {
+            if (pushed || !path.Contains("/reviews")) return;
+            pushed = true;
+            scene.Head = HeadB;   // a force-push, in the middle of the reading
+        };
+
+        clock.Pass(TimeSpan.FromMinutes(2));
+        var after = await watch.RefreshAsync();
+
+        Watching(after);
+        Assert.Equal((HeadB, PrFreshness.Current, false), (after.Snapshot!.Head, after.Freshness, after.Refreshing));
+        Assert.All(after.Snapshot.Checks, c => Assert.Equal(HeadB, c.Commit));
+        Assert.All(after.Snapshot.Attempts, a => Assert.Equal(HeadB, a.Commit));
+        Assert.Equal(Expected(HeadB, after.Snapshot.Threads.Single().Version, 0, T0).Fingerprint, after.Snapshot.Fingerprint);
+        // Nothing shown on the way was a mix: every snapshot said was whole and of one head, and from the moment the
+        // push was noticed until the new head was read whole, what was shown was the old one, said to be stale and being read again.
+        Assert.All(said, s => Assert.Contains(s.Snapshot!.Head, new[] { HeadA, HeadB }));
+        Assert.All(said.Where(s => s.Snapshot!.Head == HeadA), s => Assert.True(s.Refreshing));
+        var noticed = said.FindIndex(s => s.Freshness == PrFreshness.Stale);
+        Assert.True(noticed >= 0);
+        Assert.All(said.Skip(noticed).SkipLast(1), s => Assert.Equal((PrFreshness.Stale, true, HeadA), (s.Freshness, s.Refreshing, s.Snapshot!.Head)));
+        Assert.Equal(after, said[^1]);
+    }
+
+    [Fact]
+    public async Task A_branch_that_keeps_moving_is_given_up_on_for_now_after_a_few_goes()
+    {
+        var watch = Watch(new PullRequestWatchOptions { MaxMoves = 3 });
+        watch.Start();
+        var first = await watch.RefreshAsync();
+        scene.Before = path => { if (path.Contains("/reviews")) scene.Head = scene.Head == HeadA ? HeadB : HeadA; };
+        var seen = scene.GitHub.Seen.Count;
+
+        clock.Pass(TimeSpan.FromMinutes(2));
+        var moving = await watch.RefreshAsync();
+
+        Watching(moving, PrWatchReason.Moving);
+        Assert.Equal((PrFreshness.Stale, false, first.Snapshot!.Fingerprint, first.ObservedAt), (moving.Freshness, moving.Refreshing, moving.Snapshot!.Fingerprint, moving.ObservedAt));
+        Assert.Equal(TimeSpan.FromMinutes(2), moving.Age(Now));
+        Assert.Equal(3, scene.GitHub.Paths.Skip(seen).Count(p => p.Contains("/reviews")));
+        Assert.True(moving.NextRefreshAt > Now);
+    }
+
+    [Fact]
+    public async Task A_reading_that_arrives_after_a_later_one_never_replaces_it()
+    {
+        var watch = Watch(journal: false);
+        watch.Start();
+        var reads = watch.Reads;
+        var earlier = await reads.ReadAsync(Request(5));
+        scene.Head = HeadB;
+        var later = await reads.ReadAsync(Request(6));
+
+        // The replies come back in the other order.
+        Assert.True(watch.Offer(later));
+        Assert.False(watch.Offer(earlier));
+        Assert.False(watch.Offer(later));
+
+        Assert.Equal((6L, HeadB), (watch.Status.Sequence, watch.Status.Snapshot!.Head));
+        // And the next reading the watch makes itself is later than both.
+        Assert.Equal(7, (await watch.RefreshAsync(manual: true)).Sequence);
+        // A reading that is no observation is not taken for one.
+        Assert.False(watch.Offer(new PrReading(PrReadOutcome.Moved, "head", "It moved.", 99)));
+        Assert.False(watch.Offer(earlier with { Sequence = 100, Snapshot = earlier.Snapshot! with { Link = FactFixtures.Link().Fingerprint } }));
+    }
+
+    // ---- no answer ----
+
+    [Fact]
+    public async Task On_a_machine_that_is_offline_the_wait_grows_and_the_last_thing_seen_is_shown_with_its_age()
+    {
+        var watch = Watch();
+        watch.Start();
+        var seen = await watch.RefreshAsync();
+        scene.GitHub.Always = (_, _) => throw new HttpRequestException("No route to host");
+
+        clock.Pass(TimeSpan.FromSeconds(60));
+        var once = await watch.RefreshAsync();
+        Watching(once, PrWatchReason.Offline);
+        Assert.Equal((PrFreshness.Stale, 1, seen.Snapshot!.Fingerprint, seen.ObservedAt), (once.Freshness, once.Failures, once.Snapshot!.Fingerprint, once.ObservedAt));
+        Assert.Equal(TimeSpan.FromSeconds(60), once.Age(Now));
+        // 30 s, and half of a quarter more: the random part is the one given.
+        Assert.Equal(Now + TimeSpan.FromSeconds(33.75), once.NextRefreshAt);
+
+        // Not asked again before then, unless the person asks.
+        var asked = scene.GitHub.Seen.Count;
+        clock.Pass(TimeSpan.FromSeconds(33));
+        await watch.RefreshAsync();
+        Assert.Equal(asked, scene.GitHub.Seen.Count);
+        clock.Pass(TimeSpan.FromSeconds(1));
+        var twice = await watch.RefreshAsync();
+        Assert.Equal((2, Now + TimeSpan.FromSeconds(67.5)), (twice.Failures, twice.NextRefreshAt));
+        for (var i = 0; i < 12; i++) twice = await watch.RefreshAsync(manual: true);
+        Assert.Equal((14, Now + TimeSpan.FromMinutes(30 * 1.125)), (twice.Failures, twice.NextRefreshAt));   // and no longer than that
+
+        // Back again, it is read, and the wait is the usual one.
+        scene.GitHub.Always = null;
+        var back = await watch.RefreshAsync(manual: true);
+        Watching(back);
+        Assert.Equal((PrFreshness.Current, 0, Now + TimeSpan.FromSeconds(60), Now), (back.Freshness, back.Failures, back.NextRefreshAt, back.ObservedAt));
+    }
+
+    [Fact]
+    public async Task Asked_too_often_nothing_is_asked_again_until_GitHub_says_whoever_asks()
+    {
+        var watch = Watch();
+        watch.Start();
+        await watch.RefreshAsync();
+        var reset = new DateTimeOffset(T0.AddMinutes(20));
+        scene.Fail($"{R}/pulls/7", HttpStatusCode.Forbidden, ("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", reset.ToUnixTimeSeconds().ToString()));
+
+        clock.Pass(TimeSpan.FromMinutes(1));
+        var limited = await watch.RefreshAsync();
+
+        // A limit is not a refusal: the watch goes on, and nothing is forgotten.
+        Watching(limited, PrWatchReason.RateLimited);
+        Assert.Equal((PrFreshness.Stale, reset + TimeSpan.FromSeconds(3.75)), (limited.Freshness, limited.NextRefreshAt));
+        Assert.Empty(credentials.Forgotten);
+        var asked = scene.GitHub.Seen.Count;
+        clock.Pass(TimeSpan.FromMinutes(5));
+        await watch.RefreshAsync(manual: true);
+        await watch.RefreshAsync();
+        Assert.Equal(asked, scene.GitHub.Seen.Count);
+
+        scene.Route($"{R}/pulls/7", scene.PullNow);
+        clock.Pass(TimeSpan.FromMinutes(15));
+        Assert.Equal(PrFreshness.Current, (await watch.RefreshAsync()).Freshness);
+    }
+
+    [Fact]
+    public async Task A_limit_met_in_the_middle_of_a_reading_is_waited_out_and_what_was_read_is_incomplete()
+    {
+        var watch = Watch();
+        watch.Start();
+        scene.Fail($"{R}/pulls/7/reviews?per_page=100", HttpStatusCode.TooManyRequests, ("retry-after", "120"));
+
+        var status = await watch.RefreshAsync();
+
+        Watching(status, PrWatchReason.RateLimited);
+        Assert.Equal(PrCompleteness.Incomplete, status.Snapshot!.Completeness);
+        Assert.Equal(Now + TimeSpan.FromSeconds(123.75), status.NextRefreshAt);
+    }
+
+    // ---- access ----
+
+    [Fact]
+    public async Task A_refusal_that_is_not_a_limit_pauses_the_watch_and_keeps_what_was_seen()
+    {
+        var watch = Watch();
+        watch.Start();
+        var seen = await watch.RefreshAsync();
+        scene.Fail($"{R}/pulls/7", HttpStatusCode.Forbidden);
+
+        clock.Pass(TimeSpan.FromMinutes(2));
+        var paused = await watch.RefreshAsync();
+
+        Ended(paused, PrWatchState.Paused, PrWatchReason.AccessLost);
+        Assert.Equal((PrFreshness.Stale, seen.Snapshot!.Fingerprint, TimeSpan.FromMinutes(2)), (paused.Freshness, paused.Snapshot!.Fingerprint, paused.Age(Now)));
+        Assert.Empty(credentials.Forgotten);
+        Assert.Equal(WatchState.Paused, Kept()!.State);
+        Assert.DoesNotContain("EVILMARKER", Everything(paused, Kept()));
+        // Paused, nothing is asked, whoever asks.
+        var asked = scene.GitHub.Seen.Count;
+        clock.Pass(TimeSpan.FromHours(1));
+        await watch.RefreshAsync(manual: true);
+        Assert.Equal(asked, scene.GitHub.Seen.Count);
+
+        // Resumed once access is back, it is read again.
+        scene.Route($"{R}/pulls/7", scene.PullNow);
+        Watching(watch.Resume());
+        Assert.Equal(WatchState.Watching, Kept()!.State);
+        Assert.Equal(PrFreshness.Current, (await watch.RefreshAsync()).Freshness);
+    }
+
+    [Fact]
+    public async Task A_credential_GitHub_turns_down_is_forgotten_and_the_watch_pauses()
+    {
+        var watch = Watch();
+        watch.Start();
+        await watch.RefreshAsync();
+        scene.Fail($"{R}/pulls/7", HttpStatusCode.Unauthorized);
+        scene.GitHub.On("/repos/up/repo", HttpStatusCode.Unauthorized);
+
+        clock.Pass(TimeSpan.FromMinutes(2));
+        var paused = await watch.RefreshAsync();
+
+        Ended(paused, PrWatchState.Paused, PrWatchReason.CredentialRejected);
+        Assert.NotEmpty(credentials.Forgotten);
+        Assert.Equal(PrFreshness.Stale, paused.Freshness);
+        Assert.NotNull(paused.Snapshot);
+    }
+
+    [Fact]
+    public async Task One_source_that_may_not_be_read_does_not_pause_the_watch_and_leaves_the_snapshot_incomplete()
+    {
+        var watch = Watch();
+        watch.Start();
+        scene.Fail($"{R}/commits/{HeadA}/check-runs?per_page=100&filter=all", HttpStatusCode.Forbidden);
+
+        var status = await watch.RefreshAsync();
+
+        Watching(status);
+        Assert.Equal((PrFreshness.Current, PrCompleteness.Incomplete), (status.Freshness, status.Snapshot!.Completeness));
+        Assert.Equal(PrSourceState.Denied, status.Snapshot.Sources.Single(s => s.Source == PrSource.Checks).State);
+    }
+
+    [Fact]
+    public async Task A_link_that_no_longer_names_the_pull_request_pauses_the_watch_until_it_is_linked_again()
+    {
+        var watch = Watch();
+        watch.Start();
+        await watch.RefreshAsync();
+        // The name answers for a repository with another id: renamed, moved, or deleted and made again.
+        var remade = Repo(Up);
+        remade["node_id"] = "R_kgDORemade";
+        scene.GitHub.On("/repos/up/repo", remade);
+
+        clock.Pass(TimeSpan.FromMinutes(2));
+        var paused = await watch.RefreshAsync();
+
+        Ended(paused, PrWatchState.Paused, PrWatchReason.IdentityChanged);
+        Assert.Equal(PrFreshness.Stale, paused.Freshness);
+        // Nothing of the pull request was read under the changed name.
+        Assert.DoesNotContain(scene.GitHub.Paths.Skip(scene.GitHub.Paths.ToList().LastIndexOf("/repos/up/repo")), p => p.Contains("/check-runs"));
+    }
+
+    // ---- over ----
+
+    [Theory]
+    [InlineData(false, PrWatchReason.Closed)]
+    [InlineData(true, PrWatchReason.Merged)]
+    public async Task A_pull_request_that_is_closed_or_merged_is_watched_no_more(bool merged, string reason)
+    {
+        var watch = Watch();
+        watch.Start();
+        var seen = await watch.RefreshAsync();
+        (scene.State, scene.Merged) = ("closed", merged);
+
+        clock.Pass(TimeSpan.FromMinutes(2));
+        var stopped = await watch.RefreshAsync();
+
+        Ended(stopped, PrWatchState.Stopped, reason);
+        Assert.Equal((Now, PrFreshness.Stale, seen.Snapshot!.Fingerprint), (stopped.StoppedAt, stopped.Freshness, stopped.Snapshot!.Fingerprint));
+        // When it stopped, and why, is kept.
+        var kept = Kept()!;
+        Assert.Equal(WatchState.Stopped, kept.State);
+        Assert.StartsWith(reason + ":", kept.Why);
+        Assert.Contains("2030-01-15 08:02", kept.Why);
+        // Nothing sets it going again: it is linked anew, or not at all.
+        var asked = scene.GitHub.Seen.Count;
+        Assert.Equal(PrWatchState.Stopped, watch.Resume().State);
+        await watch.RefreshAsync(manual: true);
+        Assert.Equal(asked, scene.GitHub.Seen.Count);
+    }
+
+    [Fact]
+    public async Task A_pull_request_that_is_gone_is_watched_no_more()
+    {
+        var watch = Watch();
+        watch.Start();
+        scene.GitHub.On($"{R}/pulls/7", HttpStatusCode.NotFound);
+
+        Ended(await watch.RefreshAsync(), PrWatchState.Stopped, PrWatchReason.Deleted);
+    }
+
+    [Fact]
+    public async Task A_watch_that_has_asked_as_much_as_it_may_stops()
+    {
+        var watch = Watch(new PullRequestWatchOptions { MaxRequests = 30 });
+        watch.Start();
+        Watching(await watch.RefreshAsync());
+        Watching(await watch.RefreshAsync(manual: true));
+        var asked = scene.GitHub.Seen.Count;
+        Assert.True(asked >= 30, asked.ToString());
+
+        var stopped = await watch.RefreshAsync(manual: true);
+
+        Ended(stopped, PrWatchState.Stopped, PrWatchReason.BudgetExhausted);
+        Assert.Equal(asked, scene.GitHub.Seen.Count);
+        Assert.NotNull(stopped.Snapshot);
+    }
+
+    [Fact]
+    public async Task Under_the_policy_off_nothing_is_watched()
+    {
+        var watch = Watch(new PullRequestWatchOptions { Policy = PrPolicy.Off });
+
+        Ended(watch.Start(), PrWatchState.Stopped, PrWatchReason.Off);
+        await watch.RefreshAsync(manual: true);
+        Assert.Empty(scene.GitHub.Seen);
+    }
+
+    // ---- pause, resume, unlink ----
+
+    [Fact]
+    public async Task The_person_pauses_resumes_and_unlinks_and_each_is_kept()
+    {
+        var watch = Watch();
+        watch.Start();
+        var seen = await watch.RefreshAsync();
+
+        Ended(watch.Pause(), PrWatchState.Paused, PrWatchReason.ByPerson);
+        Assert.Equal((WatchState.Paused, true), (Kept()!.State, Kept()!.Why!.StartsWith("byPerson:")));
+        var asked = scene.GitHub.Seen.Count;
+        clock.Pass(TimeSpan.FromHours(1));
+        Assert.Equal((PrFreshness.Stale, seen.Snapshot!.Fingerprint), ((await watch.RefreshAsync(manual: true)) is var s ? (s.Freshness, s.Snapshot!.Fingerprint) : default));
+        Assert.Equal(asked, scene.GitHub.Seen.Count);
+
+        var resumed = watch.Resume();
+        Watching(resumed);
+        Assert.Equal((Now, WatchState.Watching), (resumed.NextRefreshAt, Kept()!.State));
+        Assert.Equal(2, (await watch.RefreshAsync()).Sequence);
+
+        var temp = new EngineeringTempStore(data.Path, clock);
+        Assert.NotEmpty(Directory.GetFiles(temp.Folder, "*.entry"));
+        Ended(watch.Unlink(), PrWatchState.Stopped, PrWatchReason.Unlinked);
+        Assert.Equal(WatchState.Stopped, Kept()!.State);
+        Assert.Empty(Directory.GetFiles(temp.Folder, "*.entry"));   // other people's words are not kept for a pull request that is no longer linked
+        Assert.Equal(PrWatchState.Stopped, watch.Resume().State);
+    }
+
+    [Fact]
+    public async Task A_reading_under_way_is_given_up_when_the_watch_is_paused_or_LlamaTree_closes()
+    {
+        var watch = Watch();
+        watch.Start();
+        using var reached = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        scene.Before = path =>
+        {
+            if (!path.Contains("/statuses")) return;
+            reached.Set();
+            gate.Wait(TimeSpan.FromSeconds(30));
+        };
+        var reading = Task.Run(() => watch.RefreshAsync());
+        Assert.True(reached.Wait(TimeSpan.FromSeconds(30)));
+
+        var closed = watch.Shutdown();
+        gate.Set();
+        var ended = await reading;
+
+        Ended(closed, PrWatchState.Stopped, PrWatchReason.Shutdown);
+        // What the reading that was under way came to is not shown: nothing was observed.
+        Assert.Equal((PrWatchState.Stopped, PrFreshness.None, null), (ended.State, ended.Freshness, ended.Snapshot));
+        Assert.Equal((PrWatchState.Stopped, null), (watch.Status.State, watch.Status.Snapshot));
+        Assert.DoesNotContain(scene.GitHub.Paths, p => p.Contains("/reviews"));
+        // The journal keeps that it is to be watched again, and since when it isn't.
+        Assert.Equal((WatchState.Paused, true), (Kept()!.State, Kept()!.Why!.StartsWith("shutdown:")));
+    }
+
+    [Fact]
+    public async Task A_refresh_can_be_given_up_by_whoever_asked_and_the_watch_goes_on()
+    {
+        var watch = Watch();
+        watch.Start();
+        using var stop = new CancellationTokenSource();
+        scene.Before = path => { if (path.Contains("/statuses")) stop.Cancel(); };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => watch.RefreshAsync(ct: stop.Token));
+
+        Watching(watch.Status);
+        Assert.False(watch.Status.Refreshing);
+        scene.Before = null;
+        Assert.Equal(PrFreshness.Current, (await watch.RefreshAsync(manual: true)).Freshness);
+    }
+
+    // ---- restarts, windows, the journal ----
+
+    [Fact]
+    public async Task After_a_restart_the_watch_goes_on_where_it_was_and_reads_only_what_changed()
+    {
+        var first = Watch(out var owner);
+        first.Start();
+        var seen = await first.RefreshAsync();
+        first.Shutdown();
+        owner!.Release();
+        var full = scene.Full.Count;
+
+        // LlamaTree is started again: another window, another holder, nothing in memory.
+        clock.Pass(TimeSpan.FromMinutes(10));
+        var second = Watch(window: "window-2");
+        var started = second.Start();
+        Watching(started);
+        Assert.Equal((PrFreshness.None, WatchState.Watching), (started.Freshness, Kept()!.State));
+        scene.Unchanged.Clear();
+
+        var again = await second.RefreshAsync();
+
+        // Its readings are numbered on from the ones before, and GitHub was asked only whether anything changed.
+        Assert.Equal((2L, seen.Snapshot!.Fingerprint, PrFreshness.Current), (again.Sequence, again.Snapshot!.Fingerprint, again.Freshness));
+        Assert.Equal(full + 4, scene.Full.Count);   // the link checked before and after, which asks in full
+        Assert.True(scene.Unchanged.Count >= 14, scene.Unchanged.Count.ToString());
+    }
+
+    [Fact]
+    public async Task A_watch_the_person_paused_stays_paused_over_a_restart()
+    {
+        var first = Watch(out var owner);
+        first.Start();
+        first.Pause();
+        first.Shutdown();
+        owner!.Release();
+
+        var second = Watch(window: "window-2");
+
+        Ended(second.Start(), PrWatchState.Paused, PrWatchReason.ByPerson);
+        await second.RefreshAsync(manual: true);
+        Assert.Empty(scene.GitHub.Seen);
+        Watching(second.Resume());
+    }
+
+    [Fact]
+    public async Task Only_one_window_watches()
+    {
+        var one = Watch();
+        Watching(one.Start());
+        var other = Watch(window: "window-2");
+
+        var refused = other.Start();
+
+        Ended(refused, PrWatchState.Paused, PrWatchReason.NotOwner);
+        await other.RefreshAsync(manual: true);
+        Assert.Empty(scene.GitHub.Seen);
+        Assert.Equal(PrWatchState.Paused, other.Resume().State);
+        // And the first goes on as it was.
+        Assert.Equal(PrFreshness.Current, (await one.RefreshAsync()).Freshness);
+        Assert.Equal(WatchState.Watching, Kept()!.State);
+    }
+
+    [Fact]
+    public async Task A_window_that_lost_the_lease_stops_reading_and_writes_nothing_more()
+    {
+        var one = Watch(out var owner);
+        one.Start();
+        await one.RefreshAsync();
+        // The window slept; another took the lease after its length had passed with no sign of life.
+        clock.Pass(TimeSpan.FromMinutes(10));
+        var other = Watch(window: "window-2");
+        Watching(other.Start());
+        Assert.Equal(2, (await other.RefreshAsync()).Sequence);
+        var asked = scene.GitHub.Seen.Count;
+
+        var late = await one.RefreshAsync(manual: true);
+
+        Ended(late, PrWatchState.Paused, PrWatchReason.NotOwner);
+        Assert.Equal(asked, scene.GitHub.Seen.Count);
+        Assert.Equal(WatchState.Watching, Kept()!.State);   // the other's, untouched
+        Assert.Equal(2, Journals.Open(data, clock).Read().State.Cursors.Single().Sequence);
+    }
+
+    [Fact]
+    public async Task A_watch_the_journal_held_back_is_set_going_again_only_by_the_person()
+    {
+        var first = Watch(out var owner);
+        first.Start();
+        await first.RefreshAsync();
+        owner!.Release();
+        // The journal's last change is lost, and it is brought back from the copy before it.
+        var journal = Journals.Open(data, clock);
+        var whole = File.ReadAllBytes(journal.Path);
+        File.WriteAllBytes(journal.Path, whole[..(whole.Length / 2)]);
+        Assert.Equal(WatchState.Held, Kept()!.State);
+
+        var second = Watch(window: "window-2");
+        Ended(second.Start(), PrWatchState.Paused, PrWatchReason.Held);
+        var asked = scene.GitHub.Seen.Count;
+        await second.RefreshAsync(manual: true);
+        Ended(second.Resume(byPerson: false), PrWatchState.Paused, PrWatchReason.Held);
+        Assert.Equal((asked, WatchState.Held), (scene.GitHub.Seen.Count, Kept()!.State));
+
+        Watching(second.Resume(byPerson: true));
+        Assert.Equal(WatchState.Watching, Kept()!.State);
+        Assert.Equal(PrFreshness.Current, (await second.RefreshAsync()).Freshness);
+    }
+
+    [Fact]
+    public async Task A_journal_that_cannot_be_read_is_not_watched_under()
+    {
+        Directory.CreateDirectory(Journals.Open(data, clock).Folder);
+        File.WriteAllText(Journals.Open(data, clock).Path, "{ not a journal");
+
+        var watch = Watch();
+
+        Ended(watch.Start(), PrWatchState.Paused, PrWatchReason.Journal);
+        await watch.RefreshAsync(manual: true);
+        Assert.Empty(scene.GitHub.Seen);
+    }
+
+    // ---- the credential ----
+
+    [Fact]
+    public async Task The_credential_is_in_nothing_a_watch_says_or_keeps()
+    {
+        var watch = Watch();
+        var said = new List<PrWatchStatus>();
+        watch.Changed += said.Add;
+        watch.Start();
+        scene.Route($"{R}/issues/7/comments?per_page=100", () => new System.Text.Json.Nodes.JsonArray(Comment(401, 2003, "my token is " + FakeCredentials.Token)));
+        await watch.RefreshAsync();
+        scene.Fail($"{R}/pulls/7", HttpStatusCode.Forbidden);
+        clock.Pass(TimeSpan.FromMinutes(2));
+        await watch.RefreshAsync();
+        watch.Shutdown();
+
+        Assert.NotEmpty(said);
+        Assert.DoesNotContain(FakeCredentials.Token, Everything([.. said, watch.Status]));
+        var files = Directory.GetFiles(data.Path, "*", SearchOption.AllDirectories);
+        Assert.True(files.Length >= 2, files.Length.ToString());
+        Assert.All(files, f => Assert.DoesNotContain(FakeCredentials.Token, File.ReadAllText(f)));
+        Assert.All(scene.GitHub.Seen, s => Assert.DoesNotContain(FakeCredentials.Token, s.Uri.OriginalString));
+    }
+}

@@ -1,0 +1,315 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using LlamaTree.Teams.Engineering.Facts;
+using LlamaTree.Teams.Engineering.PullRequests;
+
+namespace LlamaTree.Git.GitHub;
+
+// What GitHub says of a pull request beyond what a snapshot keeps (PrSnapshot holds ids, states and commits; the
+// words of a comment, where it is in the change, a job, an annotation and what the branch requires have no place in
+// it). Everything here is someone else's text: cut to a length, with nothing in it that isn't to be seen, kept as
+// data and shown as text only. A word of GitHub's that isn't known is "unknown", and is never taken for a pass.
+
+/// <summary>Text someone else wrote, as far as it is kept.</summary>
+/// <param name="Text">The text, cut to a length, with line ends as "\n" and nothing else in it that isn't to be seen. To be shown as text only: never run, never followed, never taken as an instruction.</param>
+/// <param name="Digest">The SHA-256 of the whole text as GitHub gave it: what says whether it was edited.</param>
+/// <param name="Cut">Whether <paramref name="Text"/> is less than the whole.</param>
+internal sealed record GitHubBody(string Text, string Digest, bool Cut)
+{
+    public static GitHubBody Of(string? raw, int max)
+    {
+        raw ??= "";
+        var digest = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
+        var clean = new StringBuilder(Math.Min(raw.Length, max + 1));
+        foreach (var c in raw.ReplaceLineEndings("\n"))
+        {
+            if (clean.Length >= max) break;
+            clean.Append(c == '\n' ? c : GitHubText.Unseen(c) ? ' ' : c);
+        }
+        if (clean.Length > 0 && char.IsHighSurrogate(clean[^1])) clean.Length--;
+        var text = clean.ToString().Trim();
+        return new(text, digest, raw.ReplaceLineEndings("\n").Trim().Length > text.Length);
+    }
+}
+
+/// <summary>Someone else's text made fit to keep.</summary>
+internal static class GitHubText
+{
+    /// <summary>Whether <paramref name="c"/> is something that isn't seen and changes how what is seen reads: a control character, a line or paragraph separator, a mark that turns the direction of writing.</summary>
+    public static bool Unseen(char c) => char.IsControl(c) || c is '\u2028' or '\u2029' or (>= '\u202a' and <= '\u202e') or (>= '\u2066' and <= '\u2069') or '\u200b' or '\ufeff';
+
+    /// <summary>One line of at most <paramref name="max"/> characters; <paramref name="none"/> when nothing is left.</summary>
+    public static string Line(string? text, string none, int max = GitHubJson.MaxTitle)
+    {
+        var clean = new string([.. (text ?? "").Take(max * 2).Select(c => Unseen(c) ? ' ' : c)]).Trim();
+        if (clean.Length > max) clean = clean[..(char.IsHighSurrogate(clean[max - 1]) ? max - 1 : max)] + "…";
+        return clean.Length > 0 ? clean : none;
+    }
+
+    /// <summary>A word of GitHub's that is kept as it is when it is a plain one (a path, an event, a slug), else null.</summary>
+    public static string? Plain(string? text, int max = 400) => text is { Length: > 0 } && text.Length <= max && text.All(c => c > ' ' && c != 0x7f && !Unseen(c)) ? text : null;
+}
+
+/// <summary>GitHub's words for how far something has got and how it ended, as the words a snapshot has. One that isn't known is unknown.</summary>
+internal static class GitHubWords
+{
+    public static string Status(string? raw) => raw switch
+    {
+        "queued" => PrCheckStatus.Queued,
+        "in_progress" => PrCheckStatus.InProgress,
+        "completed" => PrCheckStatus.Completed,
+        "waiting" or "requested" or "pending" => PrCheckStatus.Waiting,
+        _ => PrCheckStatus.Unknown,
+    };
+
+    public static string Conclusion(string? raw) => raw switch
+    {
+        "success" => PrConclusion.Success,
+        "failure" => PrConclusion.Failure,
+        "neutral" => PrConclusion.Neutral,
+        "cancelled" => PrConclusion.Cancelled,
+        "skipped" => PrConclusion.Skipped,
+        "timed_out" => PrConclusion.TimedOut,
+        "action_required" => PrConclusion.ActionRequired,
+        "stale" => PrConclusion.Stale,
+        _ => PrConclusion.Unknown,
+    };
+
+    /// <summary>A status and a conclusion that go together as a snapshot holds them: a conclusion exactly when it is over, and one that is over without a known ending ended unknown.</summary>
+    public static (string Status, string? Conclusion) Ended(string? status, string? conclusion)
+    {
+        var s = Status(status);
+        return (s, s == PrCheckStatus.Completed ? Conclusion(conclusion) : null);
+    }
+
+    /// <summary>A commit status's state: pending is waiting; the three others are over.</summary>
+    public static (string Status, string? Conclusion) CommitStatus(string? state) => state switch
+    {
+        "pending" => (PrCheckStatus.Waiting, null),
+        "success" => (PrCheckStatus.Completed, PrConclusion.Success),
+        "failure" => (PrCheckStatus.Completed, PrConclusion.Failure),
+        "error" => (PrCheckStatus.Completed, PrConclusion.Error),
+        _ => (PrCheckStatus.Unknown, null),
+    };
+
+    public static string Review(string? raw) => raw switch
+    {
+        "APPROVED" => PrReviewState.Approved,
+        "CHANGES_REQUESTED" => PrReviewState.ChangesRequested,
+        "COMMENTED" => PrReviewState.Commented,
+        "DISMISSED" => PrReviewState.Dismissed,
+        "PENDING" => PrReviewState.Pending,
+        _ => PrReviewState.Unknown,
+    };
+}
+
+/// <summary>The pull request as it was read at the beginning and the end of a reading.</summary>
+/// <param name="MergeCommit">The commit GitHub names as its test merge (<c>merge_commit_sha</c>), in full; null when it names none. It may be of an earlier head: only its parents say.</param>
+/// <param name="Mergeable">Whether GitHub says it can be merged without conflict; null while it hasn't worked that out.</param>
+internal sealed record GitHubPullState(GitHubPull Pull, string? MergeCommit, bool? Mergeable);
+
+/// <summary>Who wrote something: GitHub's number for them, which stays, and the name they have now, which is for showing.</summary>
+/// <param name="Id">GitHub's number; "unknown" when the answer names no one (an account that is gone).</param>
+/// <param name="Kind">"User", "Bot" or what else GitHub says; null when it doesn't.</param>
+internal sealed record GitHubAuthor(string Id, string Login, string? Kind)
+{
+    public const string Unknown = "unknown";
+    public static readonly GitHubAuthor None = new(Unknown, "(someone who is gone)", null);
+}
+
+/// <summary>One check run of a commit.</summary>
+/// <param name="AppId">GitHub's number for the app that made it; null when it names none.</param>
+/// <param name="AppSlug">The app's short name ("github-actions"); null when it names none.</param>
+/// <param name="SuiteId">The check suite it belongs to.</param>
+/// <param name="Annotations">How many annotations it says it has.</param>
+internal sealed record GitHubCheckRun(string Id, string Name, string Commit, string Status, string? Conclusion, string? AppId, string? AppSlug, string? SuiteId, int Annotations)
+{
+    /// <summary>Who made it, as a snapshot names a producer: the app's short name, else its number, else unknown.</summary>
+    public string Producer => AppSlug ?? (AppId != null ? "app:" + AppId : GitHubAuthor.Unknown);
+}
+
+/// <summary>One check suite of a commit: one that is queued with no runs yet is work that hasn't shown as a check.</summary>
+internal sealed record GitHubCheckSuite(string Id, string Commit, string Status, string? Conclusion, string? AppSlug, int? LatestRuns);
+
+/// <summary>One annotation of a check run: where in the change, how bad, and what it says.</summary>
+internal sealed record GitHubAnnotation(string CheckRunId, string? Path, int? StartLine, int? EndLine, string Level, string Title, GitHubBody Message);
+
+/// <summary>One commit status. Older ones of the same context are kept beside the latest.</summary>
+/// <param name="Context">What it is called.</param>
+/// <param name="Effective">Whether it is the latest of its context, as GitHub's combined status says; null when that wasn't read.</param>
+internal sealed record GitHubCommitStatus(string Id, string Context, string Status, string? Conclusion, GitHubAuthor Creator, DateTime? CreatedAt, bool? Effective)
+{
+    public string Producer => Creator.Id == GitHubAuthor.Unknown ? GitHubAuthor.Unknown : "user:" + Creator.Id;
+}
+
+/// <summary>One go at a workflow run.</summary>
+/// <param name="WorkflowId">GitHub's number for the workflow; null when it names none.</param>
+internal sealed record GitHubWorkflowRun(string RunId, int Attempt, string? WorkflowId, string Workflow, string Event, string Commit, string Status, string? Conclusion);
+
+/// <summary>One job of one go at a workflow run. Its id is the id of its check run.</summary>
+internal sealed record GitHubJob(string Id, string RunId, int Attempt, string Name, string Commit, string Status, string? Conclusion);
+
+/// <summary>One review.</summary>
+/// <param name="Commit">The commit it was of, in full; null when GitHub doesn't say.</param>
+internal sealed record GitHubReview(string Id, GitHubAuthor Author, string State, string? Commit, DateTime? SubmittedAt, GitHubBody Body);
+
+/// <summary>One comment on a line of the change.</summary>
+/// <param name="ReviewId">The review it was made in.</param>
+/// <param name="InReplyTo">The comment it answers; null for the first of a thread.</param>
+/// <param name="Side">"LEFT" or "RIGHT" as GitHub says; null when it doesn't.</param>
+/// <param name="Commit">The commit it is on now, in full; null when GitHub doesn't say.</param>
+/// <param name="OriginalCommit">The commit it was made on.</param>
+/// <param name="Position">Where in the diff it is now; null once the lines it was on are gone.</param>
+internal sealed record GitHubReviewComment(string Id, string? ReviewId, string? InReplyTo, GitHubAuthor Author, string? Path, string? Side, int? Line, int? OriginalLine, string? Commit, string? OriginalCommit,
+    int? Position, int? OriginalPosition, DateTime? UpdatedAt, GitHubBody Body);
+
+/// <summary>One comment of the conversation: on no line, and by default no request to change anything.</summary>
+internal sealed record GitHubComment(string Id, GitHubAuthor Author, DateTime? UpdatedAt, GitHubBody Body);
+
+/// <summary>One review thread, with the comments in it.</summary>
+/// <param name="RootCommentId">The first comment's id, as <see cref="GitHubReviewComment.Id"/> has it; null when GitHub named none.</param>
+/// <param name="Resolved">Null when GitHub didn't say (its GraphQL API wasn't answered): neither resolved nor not.</param>
+internal sealed record GitHubThread(string Id, string? RootCommentId, IReadOnlyList<string> CommentIds, bool? Resolved, bool? Outdated, string Version);
+
+/// <summary>One check GitHub itself requires before a merge.</summary>
+/// <param name="AppId">The app it has to come from; null when any will do.</param>
+/// <param name="From">"rules" or "protection".</param>
+internal sealed record GitHubRequiredCheck(string Context, string? AppId, string From);
+
+/// <summary>
+/// What GitHub requires of the branch a pull request is into, as far as it was read: the branch's protection and
+/// the rulesets that apply to it. Not what the project expects (<see cref="PrProjectList"/>), which is kept here and
+/// is another thing.
+/// </summary>
+/// <param name="Protected">Whether the branch has protection; null when that wasn't read.</param>
+/// <param name="Strict">Whether the branch has to be up to date before a merge; null when not said.</param>
+/// <param name="RuleTypes">The kinds of rule that apply, in GitHub's words: one that isn't known here is still a rule.</param>
+internal sealed record GitHubHostPolicy(bool? Protected, IReadOnlyList<GitHubRequiredCheck> RequiredChecks, bool? Strict, int? RequiredApprovals, IReadOnlyList<string> RuleTypes);
+
+/// <summary>
+/// The checks a project itself expects to see pass on a pull request: a list kept in the project's settings here,
+/// by the person, and read from no host. It says what the project holds a pull request to, never what GitHub
+/// requires for a merge.
+/// </summary>
+internal sealed record PrProjectList(IReadOnlyList<string> Checks)
+{
+    public const string Record = "prProjectList";
+    /// <summary>What a snapshot names the list by (<see cref="PrSnapshot.ProjectList"/>).</summary>
+    public string Digest => Canonical.Digest(Record, new JsonObject { ["checks"] = FactRules.Set(Checks.Distinct(StringComparer.Ordinal)) });
+}
+
+/// <summary>What was read beside the sources a snapshot counts, each with how far (<see cref="PrSourceStatus"/>).</summary>
+internal static class PrDetail
+{
+    public const string MergeCommit = "mergeCommit", CheckSuites = "checkSuites", Annotations = "annotations", CombinedStatus = "combinedStatus";
+}
+
+/// <summary>
+/// Everything one reading of a pull request found, of one head and base: what <see cref="PrSnapshot"/> keeps is made
+/// from this, and what it has no place for (words, positions, jobs, annotations, requirements) is here for whoever
+/// sorts failures and feedback. Nothing in it is trusted: it is GitHub's and other people's text, as data.
+/// </summary>
+/// <param name="Details">How far each thing beside the snapshot's sources was read (a <see cref="PrDetail"/> each).</param>
+internal sealed record PrObservation(GitHubPullState Pull, IReadOnlyList<GitHubCheckRun> CheckRuns, IReadOnlyList<GitHubCheckSuite> Suites, IReadOnlyList<GitHubAnnotation> Annotations,
+    IReadOnlyList<GitHubCommitStatus> Statuses, IReadOnlyList<GitHubWorkflowRun> Runs, IReadOnlyList<GitHubJob> Jobs, IReadOnlyList<GitHubReview> Reviews, IReadOnlyList<GitHubReviewComment> ReviewComments,
+    IReadOnlyList<GitHubComment> Conversation, IReadOnlyList<GitHubThread> Threads, GitHubHostPolicy? HostPolicy, PrProjectList? ProjectExpectations, IReadOnlyList<PrSourceStatus> Details);
+
+/// <summary>Reads GitHub's answers into the records above. Anything an identity stands on that is missing or of the wrong sort is <see cref="FormatException"/>: then the whole of that source is unread, never part of it guessed.</summary>
+internal static class GitHubReadsJson
+{
+    private static FormatException Left(string name) => new($"GitHub's answer leaves out \"{name}\", or gives it as something else.");
+
+    public static JsonElement Thing(JsonElement o) => o.ValueKind == JsonValueKind.Object ? o : throw new FormatException("GitHub's answer is not an object.");
+
+    private static JsonElement? Part(JsonElement o, string name) => Thing(o).TryGetProperty(name, out var v) && v.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined) ? v : null;
+
+    /// <summary>An id GitHub gives: a number above zero, or a word with no space in it.</summary>
+    public static string Id(JsonElement o, string name) => IdOrNull(o, name) ?? throw Left(name);
+
+    public static string? IdOrNull(JsonElement o, string name) => Part(o, name) switch
+    {
+        null => null,
+        { ValueKind: JsonValueKind.Number } n when n.TryGetInt64(out var i) && i > 0 => i.ToString(CultureInfo.InvariantCulture),
+        { ValueKind: JsonValueKind.String } s when s.GetString() is { } text && FactRules.Id(text) => text,
+        _ => throw Left(name),
+    };
+
+    public static string? Word(JsonElement o, string name) => Part(o, name) is { } v ? v.ValueKind == JsonValueKind.String ? v.GetString() : throw Left(name) : null;
+
+    public static int? Int(JsonElement o, string name) => Part(o, name) is { } v ? v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i) ? i : throw Left(name) : null;
+
+    public static bool? Bool(JsonElement o, string name) => Part(o, name) is { } v ? v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.GetBoolean() : throw Left(name) : null;
+
+    public static JsonElement? Object(JsonElement o, string name) => Part(o, name) is { } v ? v.ValueKind == JsonValueKind.Object ? v : throw Left(name) : null;
+
+    public static IEnumerable<JsonElement> List(JsonElement o, string name) => Part(o, name) is { } v ? v.ValueKind == JsonValueKind.Array ? v.EnumerateArray() : throw Left(name) : [];
+
+    public static DateTime? Time(JsonElement o, string name) =>
+        Word(o, name) is { Length: <= 40 } text && DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var at) ? at.UtcDateTime : null;
+
+    /// <summary>A commit's full id, or null when the answer has none there. Anything else there (a short id, a branch) is refused.</summary>
+    public static string? Commit(JsonElement o, string name) => Word(o, name) is { } text ? GitIds.Full(text) ? text : throw Left(name) : null;
+
+    public static GitHubAuthor Author(JsonElement o, string name) => Object(o, name) is { } u
+        ? new(Id(u, "id"), GitHubText.Line(Word(u, "login"), "(no name)", 100), GitHubText.Plain(Word(u, "type"), 40))
+        : GitHubAuthor.None;
+
+    public static GitHubPullState Pull(JsonElement o) => new(GitHubJson.Pull(o), Commit(o, "merge_commit_sha"), Bool(o, "mergeable"));
+
+    /// <summary>A commit's parents, in git's order.</summary>
+    public static IReadOnlyList<string> Parents(JsonElement o) => [.. List(o, "parents").Select(p => Commit(p, "sha") ?? throw Left("sha"))];
+
+    public static GitHubCheckRun CheckRun(JsonElement o)
+    {
+        var (status, conclusion) = GitHubWords.Ended(Word(o, "status"), Word(o, "conclusion"));
+        var app = Object(o, "app");
+        return new(Id(o, "id"), GitHubText.Line(Word(o, "name"), "(no name)"), Commit(o, "head_sha") ?? throw Left("head_sha"), status, conclusion, app is { } a ? IdOrNull(a, "id") : null,
+            app is { } b ? GitHubText.Plain(Word(b, "slug"), 100) : null, Object(o, "check_suite") is { } suite ? IdOrNull(suite, "id") : null, Object(o, "output") is { } output ? Math.Max(0, Int(output, "annotations_count") ?? 0) : 0);
+    }
+
+    public static GitHubCheckSuite CheckSuite(JsonElement o)
+    {
+        var (status, conclusion) = GitHubWords.Ended(Word(o, "status"), Word(o, "conclusion"));
+        return new(Id(o, "id"), Commit(o, "head_sha") ?? throw Left("head_sha"), status, conclusion, Object(o, "app") is { } app ? GitHubText.Plain(Word(app, "slug"), 100) : null, Int(o, "latest_check_runs_count"));
+    }
+
+    public static GitHubAnnotation Annotation(string checkRun, JsonElement o, int maxBody) =>
+        new(checkRun, FactRules.Path(Word(o, "path")) ? Word(o, "path") : null, Int(o, "start_line"), Int(o, "end_line"), Word(o, "annotation_level") is "notice" or "warning" or "failure" ? Word(o, "annotation_level")! : "unknown",
+            GitHubText.Line(Word(o, "title"), ""), GitHubBody.Of(Word(o, "message"), maxBody));
+
+    public static GitHubCommitStatus CommitStatus(JsonElement o)
+    {
+        var (status, conclusion) = GitHubWords.CommitStatus(Word(o, "state"));
+        return new(Id(o, "id"), GitHubText.Line(Word(o, "context"), "default"), status, conclusion, Author(o, "creator"), Time(o, "created_at"), null);
+    }
+
+    public static GitHubWorkflowRun WorkflowRun(JsonElement o)
+    {
+        var (status, conclusion) = GitHubWords.Ended(Word(o, "status"), Word(o, "conclusion"));
+        var attempt = Int(o, "run_attempt") is { } n and > 0 ? n : throw Left("run_attempt");
+        return new(Id(o, "id"), attempt, IdOrNull(o, "workflow_id"), GitHubText.Line(Word(o, "name") ?? Word(o, "path"), "(no name)"), GitHubText.Plain(Word(o, "event"), 100) ?? GitHubAuthor.Unknown,
+            Commit(o, "head_sha") ?? throw Left("head_sha"), status, conclusion);
+    }
+
+    public static GitHubJob Job(JsonElement o)
+    {
+        var (status, conclusion) = GitHubWords.Ended(Word(o, "status"), Word(o, "conclusion"));
+        return new(Id(o, "id"), Id(o, "run_id"), Int(o, "run_attempt") is { } n and > 0 ? n : throw Left("run_attempt"), GitHubText.Line(Word(o, "name"), "(no name)"), Commit(o, "head_sha") ?? throw Left("head_sha"), status, conclusion);
+    }
+
+    public static GitHubReview Review(JsonElement o, int maxBody) =>
+        new(Id(o, "id"), Author(o, "user"), GitHubWords.Review(Word(o, "state")), Word(o, "commit_id") is { } c && GitIds.Full(c) ? c : null, Time(o, "submitted_at"), GitHubBody.Of(Word(o, "body"), maxBody));
+
+    public static GitHubReviewComment ReviewComment(JsonElement o, int maxBody)
+    {
+        static string? Full(string? c) => GitIds.Full(c) ? c : null;
+        var path = Word(o, "path");
+        return new(Id(o, "id"), IdOrNull(o, "pull_request_review_id"), IdOrNull(o, "in_reply_to_id"), Author(o, "user"), FactRules.Path(path) && !path!.Any(GitHubText.Unseen) ? path : null, Word(o, "side") is "LEFT" or "RIGHT" ? Word(o, "side") : null,
+            Int(o, "line"), Int(o, "original_line"), Full(Word(o, "commit_id")), Full(Word(o, "original_commit_id")), Int(o, "position"), Int(o, "original_position"), Time(o, "updated_at"), GitHubBody.Of(Word(o, "body"), maxBody));
+    }
+
+    public static GitHubComment Comment(JsonElement o, int maxBody) => new(Id(o, "id"), Author(o, "user"), Time(o, "updated_at"), GitHubBody.Of(Word(o, "body"), maxBody));
+}

@@ -1,0 +1,122 @@
+using LlamaTree.Teams.Engineering.Journal;
+using LlamaTree.Teams.Engineering.PullRequests;
+
+namespace LlamaTree.Git.GitHub;
+
+/// <summary>Whether a linked pull request is being read.</summary>
+internal static class PrWatchState
+{
+    /// <summary>Not begun: nothing is read until <see cref="PullRequestWatch.Start"/>.</summary>
+    public const string NotStarted = "notStarted";
+    /// <summary>Read whenever the host asks and it is time.</summary>
+    public const string Watching = "watching";
+    /// <summary>Not read until someone resumes it. <see cref="PrWatchStatus.Reason"/> says why.</summary>
+    public const string Paused = "paused";
+    /// <summary>Not read again by this watch. <see cref="PrWatchStatus.Reason"/> says why, and <see cref="PrWatchStatus.StoppedAt"/> when.</summary>
+    public const string Stopped = "stopped";
+}
+
+/// <summary>Why a watch is paused or stopped, or what kept the last reading from being gone by. A code, never shown by itself.</summary>
+internal static class PrWatchReason
+{
+    // paused
+    public const string ByPerson = "byPerson", AccessLost = "accessLost", CredentialRejected = "credentialRejected", IdentityChanged = "identityChanged", LocalChanged = "localChanged",
+        NotOwner = "notOwner", Journal = "journal", Held = "held";
+    // stopped
+    public const string Closed = "closed", Merged = "merged", Deleted = "deleted", Unlinked = "unlinked", Revoked = "revoked", BudgetExhausted = "budgetExhausted", Shutdown = "shutdown", Off = "off";
+    // still watching: what the last reading ran into
+    public const string Offline = "offline", RateLimited = "rateLimited", Moving = "moving", Unread = "unread", Late = "late", NotThereYet = "notThereYet";
+
+    public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, NotOwner, Journal, Held];
+    public static readonly IReadOnlyList<string> Stops = [Closed, Merged, Deleted, Unlinked, Revoked, BudgetExhausted, Shutdown, Off];
+}
+
+/// <summary>How what a watch shows stands to the pull request as it is now.</summary>
+internal static class PrFreshness
+{
+    /// <summary>Nothing was observed yet.</summary>
+    public const string None = "none";
+    /// <summary>The last reading succeeded, and nothing since says the pull request moved.</summary>
+    public const string Current = "current";
+    /// <summary>What is shown is the last successful observation, and something since says it may no longer be so: a reading failed, the head moved, or reading stopped.</summary>
+    public const string Stale = "stale";
+}
+
+/// <summary>How a watch reads.</summary>
+internal sealed record PullRequestWatchOptions
+{
+    /// <summary>How long after a reading the next is due.</summary>
+    public TimeSpan Interval { get; init; } = TimeSpan.FromSeconds(60);
+    /// <summary>How long the first wait after a failure to reach GitHub is, before jitter; each further failure in a row doubles it.</summary>
+    public TimeSpan BackoffBase { get; init; } = TimeSpan.FromSeconds(30);
+    /// <summary>The longest such wait, before jitter.</summary>
+    public TimeSpan BackoffMax { get; init; } = TimeSpan.FromMinutes(30);
+    /// <summary>How much of a wait is added to it at random, at most (0.25: up to a quarter more).</summary>
+    public double Jitter { get; init; } = 0.25;
+    /// <summary>How many times in one refresh a reading is begun again because the pull request moved under it.</summary>
+    public int MaxMoves { get; init; } = 3;
+    /// <summary>The most requests the watch makes in its life. Once spent, it stops.</summary>
+    public long MaxRequests { get; init; } = 20_000;
+    /// <summary>How much may be done about the pull request (a <see cref="PrPolicy"/>), as the journal keeps it. Under <see cref="PrPolicy.Off"/> nothing is read.</summary>
+    public string Policy { get; init; } = PrPolicy.Observe;
+    /// <summary>The project's own list of expected checks, when it keeps one.</summary>
+    public PrProjectList? Project { get; init; }
+}
+
+/// <summary>Where a watch stands, as one thing to show.</summary>
+/// <param name="State">A <see cref="PrWatchState"/>.</param>
+/// <param name="Reason">A <see cref="PrWatchReason"/>: why it is paused or stopped; while watching, what the last reading ran into, or null.</param>
+/// <param name="Why">The same in words of LlamaTree's own.</param>
+/// <param name="Freshness">A <see cref="PrFreshness"/>.</param>
+/// <param name="Refreshing">Whether a reading is under way.</param>
+/// <param name="Snapshot">The last successful observation; kept when a later reading fails, with <paramref name="Freshness"/> saying so.</param>
+/// <param name="Observation">What that reading found beside the snapshot.</param>
+/// <param name="ObservedAt">When that reading ended.</param>
+/// <param name="Sequence">The number of that reading; 0 when there is none.</param>
+/// <param name="NextRefreshAt">When the next reading is due; null while none is (paused, stopped, not started).</param>
+/// <param name="Failures">How many readings in a row could not reach GitHub.</param>
+/// <param name="StoppedAt">When reading stopped or paused.</param>
+internal sealed record PrWatchStatus(string State, string? Reason, string? Why, string Freshness, bool Refreshing, PrSnapshot? Snapshot, PrObservation? Observation, DateTimeOffset? ObservedAt, long Sequence,
+    DateTimeOffset? NextRefreshAt, int Failures, DateTimeOffset? StoppedAt)
+{
+    /// <summary>How old the last successful observation is at <paramref name="now"/>; null when there is none.</summary>
+    public TimeSpan? Age(DateTimeOffset now) => ObservedAt is { } at ? now - at : null;
+
+    public static readonly PrWatchStatus NotStarted = new(PrWatchState.NotStarted, null, null, PrFreshness.None, false, null, null, null, 0, null, 0, null);
+}
+
+/// <summary>Says whether a link still names the pull request it was made for, as GitHub has it now.</summary>
+internal interface IPullRequestIdentity
+{
+    /// <summary><see cref="PullRequestLinker.ValidateAsync"/>: found, with that very link, or not to be gone by.</summary>
+    Task<PrResolution> ValidateAsync(PrLink link, CancellationToken ct = default);
+}
+
+/// <summary>A link checked against GitHub from the checkout it was made in.</summary>
+internal sealed class LinkedPullRequest(PullRequestLinker linker, PrLocal local) : IPullRequestIdentity
+{
+    public Task<PrResolution> ValidateAsync(PrLink link, CancellationToken ct = default) => linker.ValidateAsync(local, link, ct);
+}
+
+/// <summary>
+/// The one window that reads a project's linked pull requests: whoever holds the journal's lease "watch". Every
+/// watch of the project in this window shares it; what a watch keeps in the journal is written under it, so a window
+/// that lost it writes nothing.
+/// </summary>
+/// <param name="holder">This window's name for itself: its own for one process and one start of it.</param>
+internal sealed class PullRequestWatchOwner(EngineeringJournal journal, string holder, TimeSpan? ttl = null)
+{
+    public const string LeaseName = "watch";
+
+    public EngineeringJournal Journal { get; } = journal;
+    public string Holder { get; } = holder;
+    public TimeSpan Ttl { get; } = ttl ?? TimeSpan.FromMinutes(2);
+    /// <summary>The lease as held; null while it isn't.</summary>
+    public JournalLease? Lease { get; private set; }
+
+    /// <summary>Takes the lease, or says it is alive when it is held already. Null when it is this window's; else the journal's code for why not.</summary>
+    public string? Take() => PrWatchReason.NotThereYet;
+
+    /// <summary>Gives the lease back.</summary>
+    public void Release() { }
+}

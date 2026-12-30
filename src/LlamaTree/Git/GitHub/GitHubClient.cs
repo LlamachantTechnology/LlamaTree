@@ -22,9 +22,12 @@ internal sealed record GitHubClientOptions
 }
 
 /// <summary>
-/// Reads from GitHub's REST API, from LlamaTree itself and never from a worker. Every request is a GET, over HTTPS,
-/// to the API host of a host on the list (<see cref="GitHubClientOptions.ApiHosts"/>) and to nowhere else; an address
-/// is made here from names that were checked, never taken from an answer; a redirect is never followed; no more than
+/// Reads from GitHub's API, from LlamaTree itself and never from a worker. Every request is a GET, over HTTPS,
+/// to the API host of a host on the list (<see cref="GitHubClientOptions.ApiHosts"/>) and to nowhere else, but for one:
+/// which review threads are resolved is said only by the GraphQL API, which is asked by POST, and is asked that one
+/// question and no other (<see cref="ReviewThreadsAsync"/>). An address
+/// is made here from names that were checked; the only one taken from an answer is the next page of what is being read,
+/// and only when it is that (<see cref="ReadAsync"/>); a redirect is never followed; no more than
 /// a limit is read, for no longer than a limit. The credential comes from <see cref="IGitCredentials"/> without ever
 /// prompting, goes into the Authorization header only, is forgotten when GitHub turns it down, and is taken out of
 /// anything an answer repeats of it. Nothing GitHub sends is put into a message: every ending is a
@@ -36,6 +39,8 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
 {
     /// <summary>What is put in place of a credential found in an answer.</summary>
     internal const string Scrubbed = "[credential]";
+    /// <summary>Who asks when no credential is stored.</summary>
+    internal const string Anonymous = "anonymous";
 
     private readonly HttpMessageInvoker http = new(handler, disposeHandler: true);
 
@@ -102,18 +107,113 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     private static Task<GitHubAnswer<T>> Refused<T>() where T : class =>
         Task.FromResult(new GitHubAnswer<T>(GitHubStatus.NameRefused, null, "Nothing was asked: a name, a number or a commit in the question is not one LlamaTree puts into an address (a name is letters, digits, \"-\", \"_\" and, for a repository, \".\")."));
 
+    // ---------------------------------------------------------------- what a watch reads
+
+    /// <summary>
+    /// One page of <paramref name="resource"/> (one of <see cref="GitHubEndpoints"/>, made from checked names): its first,
+    /// or the one GitHub named as next when the page before was read (<see cref="GitHubPage.Next"/>). A next page is asked
+    /// for only when its address is this same resource's on the same host, and is made and checked here again like any other.
+    /// With <paramref name="unless"/>, the page is asked for only if it has changed (If-None-Match), and only while the
+    /// credential is still the one that validator was given to: <see cref="GitHubStatus.NotModified"/> then says the
+    /// representation that validator was of still stands.
+    /// </summary>
+    public async Task<GitHubPage> ReadAsync(string host, GitHubResource? resource, string? next = null, GitHubCondition? unless = null, CancellationToken ct = default)
+    {
+        if (resource == null || resource != null) return new(GitHubStatus.NotAllowed, "Reading a page isn't there yet.", null, null, null, 0, Anonymous);
+        if (resource == null) return new(GitHubStatus.NotAllowed, "Nothing was asked: that is not a name, a number or a commit GitHub gives.", null, null, null, 0, Anonymous);
+        if (next != null && !resource.Continues(next)) return new(GitHubStatus.NotAllowed, "Nothing was asked: the next page GitHub named is not a page of what was being read.", null, null, null, 0, Anonymous);
+        return Page(await SendAsync(host, HttpMethod.Get, next ?? resource.First, unless, null, ct), resource);
+    }
+
+    /// <summary>The words of the one question asked of GitHub's GraphQL API. It reads; there is no other.</summary>
+    internal const string ReviewThreadsQuery =
+        "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){id reviewThreads(first:100,after:$after){totalCount pageInfo{hasNextPage endCursor} "
+        + "nodes{id isResolved isOutdated comments(first:100){totalCount nodes{databaseId}}}}}}}";
+
+    /// <summary>
+    /// A page of a pull request's review threads, with whether each is resolved or outdated: the one thing asked of
+    /// GitHub's GraphQL API (<c>POST /graphql</c>), which has no other way to be asked. The body is
+    /// <see cref="ReviewThreadsQuery"/> and four values; one with the word "mutation" anywhere in it is never sent.
+    /// Not asked without a credential: GitHub answers this to no one who has none.
+    /// </summary>
+    /// <param name="after">Where the page before ended (<c>pageInfo.endCursor</c>), for the next.</param>
+    public async Task<GitHubPage> ReviewThreadsAsync(string host, string owner, string repo, int number, string? after = null, CancellationToken ct = default)
+    {
+        if (host.Length >= 0) return new(GitHubStatus.NotAllowed, "Asking about review threads isn't there yet.", null, null, null, 0, Anonymous);
+        if (!Named(owner, repo) || number <= 0 || after != null && !(after.Length is > 0 and <= 200 && after.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/' or '=' or '_' or '-' or ':')))
+            return new(GitHubStatus.NotAllowed, "Nothing was asked: that is not a name, a number or a cursor GitHub gives.", null, null, null, 0, Anonymous);
+        var body = new System.Text.Json.Nodes.JsonObject
+        {
+            ["query"] = ReviewThreadsQuery,
+            ["variables"] = new System.Text.Json.Nodes.JsonObject { ["owner"] = owner, ["name"] = repo, ["number"] = number, ["after"] = after },
+        }.ToJsonString();
+        if (body.Contains("mutation", StringComparison.OrdinalIgnoreCase))
+            return new(GitHubStatus.NotAllowed, "Nothing was asked: a question with the word \"mutation\" in it is never sent, whatever it means there.", null, null, null, 0, Anonymous);
+        return Page(await SendAsync(host, HttpMethod.Post, "/graphql", null, body, ct), null);
+    }
+
+    private GitHubPage Page(Raw raw, GitHubResource? resource)
+    {
+        if (raw.Status != GitHubStatus.Ok) return new(raw.Status, raw.Message, null, raw.Status == GitHubStatus.NotModified ? raw.ETag : null, null, 0, raw.Principal, raw.ResetAt, raw.Authenticated);
+        try
+        {
+            using var doc = JsonDocument.Parse(raw.Text!, new JsonDocumentOptions { MaxDepth = 64 });
+        }
+        catch (JsonException) { return new(GitHubStatus.Invalid, "GitHub's answer is not JSON.", null, null, null, raw.Bytes, raw.Principal, null, raw.Authenticated); }
+        // The next page is where GitHub says it is only when that is a page of the same thing on the same host. Anything else is not followed, and is said.
+        string? next = null;
+        var strange = false;
+        if (raw.NextLink is { } link)
+        {
+            if (resource != null && Uri.TryCreate(link, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort && uri.UserInfo.Length == 0 && uri.Fragment.Length == 0
+                && Options.ApiHosts.Values.Contains(uri.Host, StringComparer.Ordinal) && resource.Continues(uri.PathAndQuery)) next = uri.PathAndQuery;
+            else strange = true;
+        }
+        return new(GitHubStatus.Ok, "GitHub answered.", raw.Text, raw.ETag, next, raw.Bytes, raw.Principal, null, raw.Authenticated, NextRefused: strange);
+    }
+
     // ---------------------------------------------------------------- one request
+
+    /// <summary>What one request came to, before anything is made of the answer.</summary>
+    private sealed record Raw(string Status, string Message, string? Text, int Bytes, string? ETag, string? NextLink, bool More, DateTimeOffset? ResetAt, bool Authenticated, string Principal);
+
+    /// <summary>Who a credential is, as far as two of them can be told apart, with nothing in it that leads back to the credential.</summary>
+    private static string PrincipalOf(string? token) =>
+        token == null ? Anonymous : "credential-" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("llamatree.github.principal\n" + token)))[..16];
 
     /// <summary>One GET of <paramref name="pathAndQuery"/> (made by the methods above from checked names only) on the API host of <paramref name="host"/>.</summary>
     private async Task<GitHubAnswer<T>> GetAsync<T>(string host, string pathAndQuery, Func<JsonElement, T> read, CancellationToken ct) where T : class
     {
+        var raw = await SendAsync(host, HttpMethod.Get, pathAndQuery, null, null, ct);
+        GitHubAnswer<T> Ended(string status, string message) => new(status, null, message, raw.ResetAt, Authenticated: raw.Authenticated);
+        if (raw.Status != GitHubStatus.Ok) return Ended(raw.Status, raw.Message);
+        try
+        {
+            using var doc = JsonDocument.Parse(raw.Text!, new JsonDocumentOptions { MaxDepth = 64 });
+            return new(GitHubStatus.Ok, read(doc.RootElement), "GitHub answered.", More: raw.More, Authenticated: raw.Authenticated);
+        }
+        catch (JsonException) { return Ended(GitHubStatus.Invalid, "GitHub's answer is not JSON."); }
+        catch (FormatException ex) { return Ended(GitHubStatus.Invalid, ex.Message); }   // GitHubJson's own words: a property's name, nothing of the answer
+        // Nothing in the reading is meant to throw anything else. Should a shape nobody thought of do so, it is still an answer that can't be read, not a failure of the caller's.
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or OverflowException or KeyNotFoundException or IndexOutOfRangeException) { return Ended(GitHubStatus.Invalid, "GitHub's answer is not of the shape that is read."); }
+    }
+
+    /// <summary>
+    /// One request: a GET, or the one POST there is (<see cref="ReviewThreadsAsync"/>), of <paramref name="pathAndQuery"/>
+    /// on the API host of <paramref name="host"/>.
+    /// </summary>
+    private async Task<Raw> SendAsync(string host, HttpMethod method, string pathAndQuery, GitHubCondition? unless, string? body, CancellationToken ct)
+    {
         ct.ThrowIfCancellationRequested();
+        Raw Not(string message) => new(GitHubStatus.NotAllowed, message, null, 0, null, null, false, null, false, Anonymous);
+        var question = method == HttpMethod.Post && pathAndQuery == "/graphql" && body != null && body.Contains(ReviewThreadsQuery, StringComparison.Ordinal) && !body.Contains("mutation", StringComparison.OrdinalIgnoreCase);
+        if (!(method == HttpMethod.Get && body == null) && !question) return Not("Nothing was asked: LlamaTree only reads from GitHub.");
         if (ApiHost(host) is not { } api)
-            return new(GitHubStatus.NotAllowed, null, "Nothing was asked: LlamaTree asks GitHub.com only, and that is another host.");
+            return Not("Nothing was asked: LlamaTree asks GitHub.com only, and that is another host.");
         // Made here and checked again as a whole: HTTPS, that host and no other, its own port, and no name or password in it.
         if (!Uri.TryCreate($"https://{api}{pathAndQuery}", UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || !string.Equals(uri.Host, api, StringComparison.Ordinal)
             || !uri.IsDefaultPort || uri.UserInfo.Length > 0 || uri.Fragment.Length > 0)
-            return new(GitHubStatus.NotAllowed, null, "Nothing was asked: the address would not have been GitHub's.");
+            return Not("Nothing was asked: the address would not have been GitHub's.");
 
         string? token;
         try { token = await credentials.FindAsync(new RepoHost("github", host, "", "", ""), ct); }
@@ -121,23 +221,38 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
         catch (Exception) { token = null; }   // a store that can't be asked is no credential: the question is asked without one
         if (string.IsNullOrWhiteSpace(token)) token = null;
         var authenticated = token != null;
-        GitHubAnswer<T> Ended(string status, string message, DateTimeOffset? resetAt = null) => new(status, null, message, resetAt, Authenticated: authenticated);
+        var principal = PrincipalOf(token);
+        Raw Ended(string status, string message, DateTimeOffset? resetAt = null, string? etag = null) => new(status, message, null, 0, etag, null, false, resetAt, authenticated, principal);
+        // GitHub answers the one question to no one without a credential, so it isn't asked without one.
+        if (question && token == null) return Ended(GitHubStatus.Unauthorized, "GitHub wants a credential for this, and none is stored.");
+        // A validator is sent only by whoever it was given to: someone else's unchanged page is not this one's.
+        var validator = unless != null && unless.Principal == principal && Validator(unless.ETag) ? unless.ETag : null;
 
         using var limit = new CancellationTokenSource(Options.Timeout, Time);
         using var both = CancellationTokenSource.CreateLinkedTokenSource(ct, limit.Token);
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            using var request = new HttpRequestMessage(method, uri);
             request.Headers.UserAgent.ParseAdd("LlamaTree");
             request.Headers.Accept.ParseAdd("application/vnd.github+json");
             request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
             if (token != null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            if (validator != null) request.Headers.TryAddWithoutValidation("If-None-Match", validator);
+            if (body != null) request.Content = new StringContent(body, Encoding.UTF8, "application/json");
             using var response = await http.SendAsync(request, both.Token);
 
             // A handler that followed a redirect by itself says where the answer came from. Anywhere but where it was asked is not an answer.
             if (response.RequestMessage?.RequestUri is { } from && from != uri)
                 return Ended(GitHubStatus.Redirected, "GitHub's answer came from another address than was asked. It was not read.");
             var code = (int)response.StatusCode;
+            if (code == 304 && validator != null)
+            {
+                // Unchanged is said of the validator that was sent. One that names another is not an answer to the question.
+                var named = ETagOf(response);
+                return named == null || Weak(named) == Weak(validator)
+                    ? Ended(GitHubStatus.NotModified, "GitHub answered that this has not changed since it was read.", etag: validator)
+                    : Ended(GitHubStatus.Invalid, "GitHub answered that something else than was asked about has not changed.");
+            }
             if (code is >= 300 and < 400)
                 return Ended(GitHubStatus.Redirected, "GitHub answered that this is somewhere else now (the repository was renamed or moved). LlamaTree doesn't follow that: it has to be looked up again.");
             if (code == 401)
@@ -169,20 +284,16 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
             var text = Encoding.UTF8.GetString(bytes);
             // An answer never has the credential in it. Should one repeat it, it goes no further than here.
             if (token != null && text.Contains(token, StringComparison.Ordinal)) text = text.Replace(token, Scrubbed, StringComparison.Ordinal);
-            try
+            // And again once the answer is read as JSON, where an escape is the character it stands for: every text
+            // and name in it is looked at for the credential as it is and encoded (see CredentialScrub for which ways).
+            if (token != null)
             {
-                // And again once the answer is read as JSON, where an escape is the character it stands for: every text
-                // and name in it is looked at for the credential as it is and encoded (see CredentialScrub for which ways).
-                if (token != null)
-                    text = CredentialScrub.Clean(System.Text.Json.Nodes.JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { MaxDepth = 64 }), token)?.ToJsonString() ?? "null";
-                using var doc = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 64 });
-                var more = response.Headers.TryGetValues("Link", out var links) && links.Any(l => l.Contains("rel=\"next\"", StringComparison.OrdinalIgnoreCase));
-                return new(GitHubStatus.Ok, read(doc.RootElement), "GitHub answered.", More: more, Authenticated: authenticated);
+                try { text = CredentialScrub.Clean(System.Text.Json.Nodes.JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { MaxDepth = 64 }), token)?.ToJsonString() ?? "null"; }
+                catch (JsonException) { return Ended(GitHubStatus.Invalid, "GitHub's answer is not JSON."); }
             }
-            catch (JsonException) { return Ended(GitHubStatus.Invalid, "GitHub's answer is not JSON."); }
-            catch (FormatException ex) { return Ended(GitHubStatus.Invalid, ex.Message); }   // GitHubJson's own words: a property's name, nothing of the answer
-            // Nothing in the reading is meant to throw anything else. Should a shape nobody thought of do so, it is still an answer that can't be read, not a failure of the caller's.
-            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or OverflowException or KeyNotFoundException or IndexOutOfRangeException) { return Ended(GitHubStatus.Invalid, "GitHub's answer is not of the shape that is read."); }
+            var links = response.Headers.TryGetValues("Link", out var values) ? values.ToList() : [];
+            var more = links.Any(l => l.Contains("rel=\"next\"", StringComparison.OrdinalIgnoreCase));
+            return new(GitHubStatus.Ok, "GitHub answered.", text, bytes.Length, ETagOf(response), NextOf(links, token), more, null, authenticated, principal);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw new OperationCanceledException(ct); }
         catch (OperationCanceledException) { return Ended(GitHubStatus.TimedOut, "GitHub didn't answer in time."); }
@@ -191,6 +302,30 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
             // What failed is not said in its own words: they are the network's, and may hold what was sent.
             return Ended(GitHubStatus.Offline, "GitHub couldn't be reached.");
         }
+    }
+
+    /// <summary>Whether <paramref name="text"/> is a validator as GitHub gives one: a quoted word, strong or weak, of a length.</summary>
+    private static bool Validator(string? text) =>
+        text is { Length: >= 2 and <= 200 } && text.All(c => c > ' ' && c < 0x7f) && Weak(text) is { Length: >= 2 } quoted && quoted[0] == '"' && quoted[^1] == '"' && quoted.Count(c => c == '"') == 2;
+
+    private static string Weak(string etag) => etag.StartsWith("W/", StringComparison.Ordinal) ? etag[2..] : etag;
+
+    private static string? ETagOf(HttpResponseMessage response) =>
+        response.Headers.TryGetValues("ETag", out var values) && values.FirstOrDefault()?.Trim() is { } value && Validator(value) ? value : null;
+
+    /// <summary>The address GitHub gives for the next page (<c>Link: &lt;…&gt;; rel="next"</c>), as text and unchecked; empty for one that can't be an address or has the credential in it; null when it names none.</summary>
+    private static string? NextOf(IEnumerable<string> links, string? token)
+    {
+        foreach (var part in links.SelectMany(l => l.Split(',')))
+        {
+            var pieces = part.Split(';');
+            if (pieces.Length < 2 || !pieces.Skip(1).Any(p => p.Trim().Equals("rel=\"next\"", StringComparison.OrdinalIgnoreCase))) continue;
+            var address = pieces[0].Trim();
+            if (address.Length is < 3 or > 2000 || address[0] != '<' || address[^1] != '>') return "";
+            address = address[1..^1];
+            return token != null && address.Contains(token, StringComparison.Ordinal) ? "" : address;
+        }
+        return null;
     }
 
     private static string? Header(HttpResponseMessage response, string name) =>
@@ -212,4 +347,114 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     }
 
     public void Dispose() => http.Dispose();
+}
+
+/// <summary>Something of a repository that is read a page at a time. Made only by <see cref="GitHubEndpoints"/>, from names, numbers and commits that were checked.</summary>
+internal sealed record GitHubResource
+{
+    internal GitHubResource(string name, string owner, string repo, string tail, string query, string? items = null, bool single = false) =>
+        (Name, Owner, Repo, Tail, Query, Items, Single) = (name, owner, repo, tail, query, items, single);
+
+    /// <summary>What it is, for whoever keeps pages apart ("checkRuns").</summary>
+    public string Name { get; }
+    public string Owner { get; }
+    public string Repo { get; }
+    /// <summary>The path after the repository's own.</summary>
+    public string Tail { get; }
+    /// <summary>The first page's query, without "?".</summary>
+    public string Query { get; }
+    /// <summary>For a list GitHub wraps in an object: the property the list is under (beside <c>total_count</c>). Null for a plain list, or one thing.</summary>
+    public string? Items { get; }
+    /// <summary>Whether it is one thing and no list.</summary>
+    public bool Single { get; }
+    /// <summary>GitHub's number for the repository, where it is known: a next page GitHub names by that number is this resource's only under that number.</summary>
+    public long? RepositoryId { get; init; }
+
+    /// <summary>The first page: path and query.</summary>
+    public string First => $"/repos/{Owner}/{Repo}{Tail}{(Query.Length > 0 ? "?" + Query : "")}";
+
+    /// <summary>
+    /// Whether <paramref name="pathAndQuery"/> is a further page of this very thing: the same path (GitHub also names
+    /// a repository by its number there, <c>/repositories/{id}</c>), and a query of the plain kind a page has.
+    /// </summary>
+    public bool Continues(string pathAndQuery)
+    {
+        if (Single || pathAndQuery.Length > 2000) return false;
+        var cut = pathAndQuery.IndexOf('?');
+        if (cut <= 0 || cut == pathAndQuery.Length - 1) return false;
+        var (path, query) = (pathAndQuery[..cut], pathAndQuery[(cut + 1)..]);
+        if (!query.All(c => char.IsAsciiLetterOrDigit(c) || c is '=' or '&' or '_' or '-' or '.' or '%' or '+' or '~')) return false;
+        if (string.Equals(path, $"/repos/{Owner}/{Repo}{Tail}", StringComparison.OrdinalIgnoreCase)) return true;
+        const string byId = "/repositories/";
+        if (!path.StartsWith(byId, StringComparison.Ordinal)) return false;
+        var rest = path[byId.Length..];
+        var end = rest.IndexOf('/');
+        if (end is <= 0 or > 19 || !rest[..end].All(char.IsAsciiDigit) || !string.Equals(rest[end..], Tail, StringComparison.OrdinalIgnoreCase)) return false;
+        return RepositoryId == null || rest[..end] == RepositoryId.Value.ToString(CultureInfo.InvariantCulture);
+    }
+}
+
+/// <summary>
+/// Everything of a pull request that is read from GitHub's REST API, each a GET of an address made here from a
+/// repository's names, a number GitHub gave, or a commit's full id. Null for anything that is not one of those: then
+/// nothing is asked.
+/// </summary>
+internal static class GitHubEndpoints
+{
+    private static bool Named(string owner, string repo) => GitHubNames.Owner(owner) && GitHubNames.Repo(repo);
+    private static string N(long number) => number.ToString(CultureInfo.InvariantCulture);
+    private static GitHubResource? When(bool ok, Func<GitHubResource> make) => ok ? make() : null;
+    private static bool BranchName(string branch) => FactRules.Ref("refs/heads/" + branch) && branch.All(c => char.IsAsciiLetterOrDigit(c) || c is '/' or '-' or '_' or '.');
+    private const string Hundred = "per_page=100";
+
+    /// <summary><c>GET /repos/{owner}/{repo}/pulls/{number}</c>.</summary>
+    public static GitHubResource? Pull(string owner, string repo, int number) => When(Named(owner, repo) && number > 0, () => new("pull", owner, repo, $"/pulls/{N(number)}", "", single: true));
+    /// <summary><c>GET /repos/{owner}/{repo}/commits/{commit}</c>: a commit, for its parents (the test merge's).</summary>
+    public static GitHubResource? Commit(string owner, string repo, string commit) => When(Named(owner, repo) && GitIds.Full(commit), () => new("commit", owner, repo, $"/commits/{commit}", "", single: true));
+    /// <summary><c>GET …/commits/{commit}/check-runs?filter=all</c>: every check run of the commit, earlier goes included.</summary>
+    public static GitHubResource? CheckRuns(string owner, string repo, string commit) => When(Named(owner, repo) && GitIds.Full(commit), () => new("checkRuns", owner, repo, $"/commits/{commit}/check-runs", Hundred + "&filter=all", "check_runs"));
+    /// <summary><c>GET …/commits/{commit}/check-suites</c>.</summary>
+    public static GitHubResource? CheckSuites(string owner, string repo, string commit) => When(Named(owner, repo) && GitIds.Full(commit), () => new("checkSuites", owner, repo, $"/commits/{commit}/check-suites", Hundred, "check_suites"));
+    /// <summary><c>GET …/check-runs/{id}/annotations</c>, by the id GitHub gave the check run.</summary>
+    public static GitHubResource? Annotations(string owner, string repo, long checkRun) => When(Named(owner, repo) && checkRun > 0, () => new("annotations", owner, repo, $"/check-runs/{N(checkRun)}/annotations", "per_page=50"));
+    /// <summary><c>GET …/commits/{commit}/statuses</c>: every status of the commit, older ones too.</summary>
+    public static GitHubResource? Statuses(string owner, string repo, string commit) => When(Named(owner, repo) && GitIds.Full(commit), () => new("statuses", owner, repo, $"/commits/{commit}/statuses", Hundred));
+    /// <summary><c>GET …/commits/{commit}/status</c>: the latest status of each context, and what they come to.</summary>
+    public static GitHubResource? CombinedStatus(string owner, string repo, string commit) => When(Named(owner, repo) && GitIds.Full(commit), () => new("combinedStatus", owner, repo, $"/commits/{commit}/status", Hundred, "statuses"));
+    /// <summary><c>GET …/actions/runs?head_sha={commit}</c>: the workflow runs of the commit, which is where a run's id is taken from.</summary>
+    public static GitHubResource? ActionsRuns(string owner, string repo, string commit) => When(Named(owner, repo) && GitIds.Full(commit), () => new("actionsRuns", owner, repo, "/actions/runs", $"head_sha={commit}&" + Hundred, "workflow_runs"));
+    /// <summary><c>GET …/actions/runs/{run_id}</c>: a run as it stands, which is its latest go.</summary>
+    public static GitHubResource? ActionsRun(string owner, string repo, long run) => When(Named(owner, repo) && run > 0, () => new("actionsRun", owner, repo, $"/actions/runs/{N(run)}", "", single: true));
+    /// <summary><c>GET …/actions/runs/{run_id}/attempts/{attempt_number}</c>: an earlier go at a run.</summary>
+    public static GitHubResource? ActionsAttempt(string owner, string repo, long run, int attempt) => When(Named(owner, repo) && run > 0 && attempt > 0, () => new("actionsAttempt", owner, repo, $"/actions/runs/{N(run)}/attempts/{N(attempt)}", "", single: true));
+    /// <summary><c>GET …/actions/runs/{run_id}/attempts/{attempt_number}/jobs</c>.</summary>
+    public static GitHubResource? ActionsJobs(string owner, string repo, long run, int attempt) => When(Named(owner, repo) && run > 0 && attempt > 0, () => new("actionsJobs", owner, repo, $"/actions/runs/{N(run)}/attempts/{N(attempt)}/jobs", Hundred, "jobs"));
+    /// <summary><c>GET …/pulls/{number}/reviews</c>.</summary>
+    public static GitHubResource? Reviews(string owner, string repo, int number) => When(Named(owner, repo) && number > 0, () => new("reviews", owner, repo, $"/pulls/{N(number)}/reviews", Hundred));
+    /// <summary><c>GET …/pulls/{number}/comments</c>: comments on lines of the change.</summary>
+    public static GitHubResource? ReviewComments(string owner, string repo, int number) => When(Named(owner, repo) && number > 0, () => new("reviewComments", owner, repo, $"/pulls/{N(number)}/comments", Hundred));
+    /// <summary><c>GET …/issues/{number}/comments</c>: the conversation.</summary>
+    public static GitHubResource? Conversation(string owner, string repo, int number) => When(Named(owner, repo) && number > 0, () => new("conversation", owner, repo, $"/issues/{N(number)}/comments", Hundred));
+    /// <summary><c>GET …/branches/{branch}</c>: whether the branch is protected at all.</summary>
+    public static GitHubResource? Branch(string owner, string repo, string branch) => When(Named(owner, repo) && BranchName(branch), () => new("branch", owner, repo, $"/branches/{branch}", "", single: true));
+    /// <summary><c>GET …/branches/{branch}/protection</c>: what the branch's protection requires. Often only an administrator may read it.</summary>
+    public static GitHubResource? Protection(string owner, string repo, string branch) => When(Named(owner, repo) && BranchName(branch), () => new("protection", owner, repo, $"/branches/{branch}/protection", "", single: true));
+    /// <summary><c>GET …/rules/branches/{branch}</c>: the rules of every ruleset that applies to the branch.</summary>
+    public static GitHubResource? BranchRules(string owner, string repo, string branch) => When(Named(owner, repo) && BranchName(branch), () => new("branchRules", owner, repo, $"/rules/branches/{branch}", Hundred));
+}
+
+/// <summary>The validator a page was read with, and whose credential it was given to.</summary>
+internal sealed record GitHubCondition(string ETag, string Principal);
+
+/// <summary>What asking for one page came to.</summary>
+/// <param name="Status">A <see cref="GitHubStatus"/>; <see cref="GitHubStatus.NotModified"/> when the page was asked for unless changed, and has not.</param>
+/// <param name="Message">For a person, in LlamaTree's own words.</param>
+/// <param name="Body">The answer as text that is JSON, with the credential taken out should it be in there; there exactly when the status is <see cref="GitHubStatus.Ok"/>. Everything in it is someone else's text.</param>
+/// <param name="ETag">The validator GitHub gave with the page; for <see cref="GitHubStatus.NotModified"/>, the one that was sent.</param>
+/// <param name="Next">The next page, when GitHub named one that is a page of the same thing: to hand to <see cref="GitHubClient.ReadAsync"/> again.</param>
+/// <param name="Principal">Who asked, as far as one credential is told from another (<see cref="GitHubClient.Anonymous"/> for none). Nothing of the credential.</param>
+/// <param name="NextRefused">GitHub named a next page that is somewhere else, or of something else. It is not followed, and what was read is not all there is.</param>
+internal sealed record GitHubPage(string Status, string Message, string? Body, string? ETag, string? Next, int Bytes, string Principal, DateTimeOffset? ResetAt = null, bool Authenticated = false, bool NextRefused = false)
+{
+    public bool Ok => Status == GitHubStatus.Ok && Body != null;
 }

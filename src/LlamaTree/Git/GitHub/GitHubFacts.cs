@@ -35,6 +35,8 @@ internal static class GitHubStatus
     public const string NotAllowed = "notAllowed";
     /// <summary>Nothing was sent: a name, a number or a commit is not one LlamaTree puts into an address. That says nothing of the host.</summary>
     public const string NameRefused = "nameRefused";
+    /// <summary>304 to a question asked unless changed: what was read before still stands. Only <see cref="GitHubClient.ReadAsync"/> ends so.</summary>
+    public const string NotModified = "notModified";
 }
 
 /// <summary>What one request came to.</summary>
