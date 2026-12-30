@@ -250,8 +250,8 @@ internal static class PullRequestChecks
         var policy = o?.HostPolicy;
         var hostKnown = Whole(PrSource.Policy) && policy is { Protected: not null, RequiredChecks: not null, RuleTypes: not null }
             && policy.RequiredChecks.All(c => c != null && !string.IsNullOrWhiteSpace(c.Context));
-        var understood = hostKnown && policy!.RuleTypes.All(t => t != null && RulesWithoutChecks.Contains(t));
-        var hostWants = hostKnown ? policy!.RequiredChecks.Select(c => (c.Context, c.AppId)).Distinct().ToList() : [];
+        var understood = hostKnown && policy!.RuleTypes!.All(t => t != null && RulesWithoutChecks.Contains(t));
+        var hostWants = hostKnown ? policy!.RequiredChecks!.Select(c => (c.Context, c.AppId)).Distinct().ToList() : [];
         // The project's list is gone by only when it is the very one the snapshot was read against.
         var projectKept = s.ProjectList != null;
         var projectKnown = projectKept && o?.ProjectExpectations is { Checks: not null } list && list.Checks.All(n => !string.IsNullOrWhiteSpace(n)) && list.Digest == s.ProjectList;
@@ -349,7 +349,7 @@ internal static class PullRequestChecks
         if (s.Completeness != PrCompleteness.Complete)
             Because(PrChecksReason.SourceIncomplete, $"Not everything of the pull request was read ({string.Join(", ", PrSource.Observed.Where(x => !Whole(x)))}): what is missing could be a failure.");
         if (!hostKnown) Because(PrChecksReason.HostPolicyUnknown, "What GitHub itself requires of the branch was not read, so whether everything it requires passed isn't known.");
-        else if (!understood) Because(PrChecksReason.RuleNotUnderstood, $"A rule applies to the branch that this LlamaTree doesn't know to ask for no check ({Names(policy!.RuleTypes.Where(t => t == null || !RulesWithoutChecks.Contains(t)).Select(t => t ?? "(none)"))}).");
+        else if (!understood) Because(PrChecksReason.RuleNotUnderstood, $"A rule applies to the branch that this LlamaTree doesn't know to ask for no check ({Names(policy!.RuleTypes!.Where(t => t == null || !RulesWithoutChecks.Contains(t)).Select(t => t ?? "(none)"))}).");
         if (projectKept && !projectKnown) Because(PrChecksReason.ProjectListMismatch, "The project's own list of expected checks is not at hand as it was when the pull request was read.");
         if (bothKnown && required.Count == 0) Because(PrChecksReason.NothingRequired, "Nothing is required of the pull request, by GitHub or by the project: nothing is said to have passed.");
         if (reasons.Count == 0) Because(PrChecksReason.AllRequiredPassed, $"Every required check passed on this head ({required.Count.ToString(CultureInfo.InvariantCulture)}).");
