@@ -13,11 +13,11 @@ internal static class PrFailureKind
     public const string Product = "product";
     /// <summary>It holds on the head alone and on the base, and fails on the two combined: the change and the base may not go together.</summary>
     public const string Integration = "integration";
-    /// <summary>What it found is in how the checks themselves are set up: every failure it annotated is in a workflow's own file.</summary>
+    /// <summary>It is of how the checks themselves are set up: GitHub says the workflow run could not be started. Never taken from what the job wrote of itself.</summary>
     public const string Configuration = "configuration";
     /// <summary>It did not get to say anything about the change: GitHub's conclusion is cancelled or timed out.</summary>
     public const string Environment = "environment";
-    /// <summary>It came out both ways on the same commit: another go at the same check passed, or a local run did both.</summary>
+    /// <summary>It came out both ways on the same inputs: another go at the very same workflow run against the same commit passed, or a local run did both. An earlier run that passed is not that.</summary>
     public const string Flaky = "flaky";
     /// <summary>It fails on the base too (the same check's own result there, or the local control): not this change's doing, and a goal of its own to put right.</summary>
     public const string PreExisting = "preExisting";
@@ -31,12 +31,12 @@ internal static class PrFailureKind
 internal static class PrTriageEvidence
 {
     public const string ConclusionCancelled = "conclusionCancelled", ConclusionTimedOut = "conclusionTimedOut", ConclusionActionRequired = "conclusionActionRequired", ConclusionUnknown = "conclusionUnknown";
-    /// <summary>Another delivery of the same check against the same commit passed.</summary>
+    /// <summary>Another go at the very same workflow run against the same commit passed.</summary>
     public const string OtherAttemptPassed = "otherAttemptPassed";
     public const string BaseFailed = "baseFailed", BasePassed = "basePassed";
     /// <summary>The same check's result on the base is not known (not read, not whole, of another commit, not there, or not one result).</summary>
     public const string BaseUnknown = "baseUnknown";
-    /// <summary>Every failure-level annotation GitHub lists for the check is in a file under ".github/".</summary>
+    /// <summary>Every failure-level annotation GitHub lists for the check is in a file under ".github/". A note only: an annotation is the job's own text, and no kind is taken from it.</summary>
     public const string AnnotationsInWorkflowFiles = "annotationsInWorkflowFiles";
     public const string ReproducedOnHead = "reproducedOnHead", ControlPassed = "controlPassed", ControlFailed = "controlFailed", OnlyCombinedFails = "onlyCombinedFails", NotReproduced = "notReproduced",
         ToolUnavailable = "toolUnavailable", LocalFlaky = "localFlaky";
@@ -105,8 +105,10 @@ internal sealed record PrTriageAsk(PrChecksDecision Decision, PrObservation? Obs
 /// <param name="Eligible">Whether a bounded repair may be planned for it. Data: nothing here plans or starts one.</param>
 /// <param name="Hold">A <see cref="PrRepairHold"/> when it may not; null when it may.</param>
 /// <param name="Profile">The local check approved for it, when exactly one is.</param>
-/// <param name="Ref">The delivery it is of, as a repair names feedback; null when it is not of one delivery.</param>
-/// <param name="Incident">What the same failure delivered again is known by: a digest of the link, the head, the check and the delivery as it ended.</param>
+/// <param name="Ref">The delivery it is of, as a repair names feedback: GitHub's own id for the check run or status, and how it ended. Null when it is not of one delivery. This is what a repair is keyed on.</param>
+/// <param name="Incident">What the same failure delivered again is known by: a digest of the link, the head and the delivery as it ended. It does not depend on how the check is known (<see cref="PrCheckFact.Key"/>), so it is the same whether or not the workflow was read.</param>
+/// <param name="RunId">The workflow run the delivery is of, and <paramref name="Attempt"/> the go at it: what a later retry would be of. Null for a delivery of no run.</param>
+/// <param name="Tie">The check's <see cref="PrCheckTie"/>: how far <paramref name="Check"/> is the whole identity.</param>
 /// <param name="Excerpts">A few of GitHub's annotations for it: quoted, bounded, labelled, and never instructions.</param>
 internal sealed record PrFailureFact(string Check, string Name, string Producer, string State, string RequiredBy, string Kind, IReadOnlyList<string> Evidence, string Why, bool Eligible, string? Hold, string? Profile,
     FeedbackRef? Ref, string Incident, IReadOnlyList<PrQuoted> Excerpts, string? RunId = null, int? Attempt = null, string Tie = PrCheckTie.None);

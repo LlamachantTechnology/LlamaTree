@@ -340,7 +340,7 @@ internal static class PullRequestChecks
                 first.Source == PrCheckSource.CheckRun && apps.Count == 1 ? apps[0] : null, first.Name, identity.Workflow, identity.Event, together, WhyOf(together), one == null ? null : Delivery(one), [.. deliveries.Select(Delivery)],
                 failedBefore, PrRequiredBy.Unknown, atHead.Count > 0 ? head : null, null,
                 identity.Event == "merge_group" ? PrCheckLinkage.MergeGroup : identity.Event == "pull_request" ? PrCheckLinkage.TestMerge : PrCheckLinkage.ReportedOnly,
-                identity.WorkflowId, identity.Tie, standing.Any(x => x.Carried)),
+                identity.WorkflowId, identity.Tie, standing.Any(x => x.Carried), one?.RunId is { } ofRun && goes.GetValueOrDefault(ofRun) is { Status: PrCheckStatus.Completed } went ? went.Conclusion : null),
                 standing.Any(x => x.State == PrCheckState.Failed), atHead.Count > 0, makers, own, unordered));
         }
         sorted = [.. sorted.OrderBy(x => x.Fact.Name, StringComparer.Ordinal).ThenBy(x => x.Fact.Source, StringComparer.Ordinal).ThenBy(x => x.Fact.Producer, StringComparer.Ordinal)
