@@ -553,6 +553,9 @@ internal sealed class EngineeringJournal
     /// <summary>Whether words a caller made up have the shape of a credential, by the wider look that free words get (<see cref="JournalSecrets.InWords"/>).</summary>
     private static bool SecretWords(string? words) => JournalSecrets.InWords(words);
 
+    // (A shape only, for the tests of how long a look takes: nothing is refused by it yet.)
+    public const int MaxLooked = 8192;
+
     /// <summary>What a host answered, as it is kept: a status and a short word. Never a body.</summary>
     private static bool Answer(string text) => text.Length is > 0 and <= JournalState.MaxAnswer && !string.IsNullOrWhiteSpace(text) && text.All(c => char.IsAsciiLetterOrDigit(c) || c is ' ' or '_' or '.' or ':' or '-' or '/' or '(' or ')');
 
