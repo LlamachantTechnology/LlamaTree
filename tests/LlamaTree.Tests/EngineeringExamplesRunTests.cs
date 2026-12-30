@@ -43,24 +43,48 @@ public class EngineeringExamplesRunTests
 
     internal const string Asserts = "'@(Adjacent)' == 'false'", Weakened = "'true' == 'true'";
 
-    /// <summary>The evaluator, kept outside the repository: the person's four examples, each named, against the checkout it is given.</summary>
+    /// <summary>
+    /// The evaluator, kept outside the repository: the person's four examples, each named, against the checkout it is
+    /// given. It writes what each came to, by its name, to the file it is given for that ($(Report)): "held" once the
+    /// example has been tried and holds, "failed" and an error when it doesn't, which ends it there.
+    /// </summary>
     private const string Evaluator = """
         <Project>
           <Target Name="Accept">
+            <WriteLinesToFile File="$(Report)" Lines="llamatree-examples 1" Overwrite="true" />
             <MSBuild Projects="$(Checkout)/booking.proj" Targets="Overlap" Properties="A=9;B=10;C=10;D=11"><Output TaskParameter="TargetOutputs" ItemName="Adjacent" /></MSBuild>
+            <WriteLinesToFile File="$(Report)" Lines="failed adjacent" Condition="'@(Adjacent)' != 'false'" />
             <Error Condition="'@(Adjacent)' != 'false'" Code="ACCEPT" Text="adjacent" />
+            <WriteLinesToFile File="$(Report)" Lines="held adjacent" />
             <MSBuild Projects="$(Checkout)/booking.proj" Targets="Overlap" Properties="A=10;B=11;C=9;D=10"><Output TaskParameter="TargetOutputs" ItemName="Reverse" /></MSBuild>
+            <WriteLinesToFile File="$(Report)" Lines="failed reverse adjacent" Condition="'@(Reverse)' != 'false'" />
             <Error Condition="'@(Reverse)' != 'false'" Code="ACCEPT" Text="reverse adjacent" />
+            <WriteLinesToFile File="$(Report)" Lines="held reverse adjacent" />
             <MSBuild Projects="$(Checkout)/booking.proj" Targets="Overlap" Properties="A=9;B=12;C=10;D=11"><Output TaskParameter="TargetOutputs" ItemName="Contained" /></MSBuild>
+            <WriteLinesToFile File="$(Report)" Lines="failed contained" Condition="'@(Contained)' != 'true'" />
             <Error Condition="'@(Contained)' != 'true'" Code="ACCEPT" Text="contained" />
+            <WriteLinesToFile File="$(Report)" Lines="held contained" />
             <MSBuild Projects="$(Checkout)/booking.proj" Targets="Overlap" Properties="A=9;B=10;C=11;D=12"><Output TaskParameter="TargetOutputs" ItemName="Separated" /></MSBuild>
+            <WriteLinesToFile File="$(Report)" Lines="failed separated" Condition="'@(Separated)' != 'false'" />
             <Error Condition="'@(Separated)' != 'false'" Code="ACCEPT" Text="separated" />
+            <WriteLinesToFile File="$(Report)" Lines="held separated" />
           </Target>
         </Project>
 
         """;
 
-    private static readonly EvaluatorCommand Command = new("dotnet", ["msbuild", "{evaluator}/acceptance.proj", "-nologo", "-v:m", "-nodeReuse:false", "-p:Checkout={checkout}"], 300);
+    private static readonly EvaluatorCommand Command = new("dotnet", ["msbuild", "{evaluator}/acceptance.proj", "-nologo", "-v:m", "-nodeReuse:false", "-p:Checkout={checkout}", "-p:Report={report}"], 300);
+
+    /// <summary>One more example for the evaluator, as it has each of its own: tried, reported by its name as held or failed, and an error where it failed.</summary>
+    private static string Tries(string item, string bookings, string expected, string name) =>
+        $"    <MSBuild Projects=\"$(Checkout)/booking.proj\" Targets=\"Overlap\" Properties=\"{bookings}\"><Output TaskParameter=\"TargetOutputs\" ItemName=\"{item}\" /></MSBuild>\n"
+        + $"    <WriteLinesToFile File=\"$(Report)\" Lines=\"failed {name}\" Condition=\"'@({item})' != '{expected}'\" />\n"
+        + $"    <Error Condition=\"'@({item})' != '{expected}'\" Code=\"ACCEPT\" Text=\"{name}\" />\n"
+        + $"    <WriteLinesToFile File=\"$(Report)\" Lines=\"held {name}\" />\n";
+
+    /// <summary>The evaluator without what it does of the example <paramref name="name"/>, whose item is <paramref name="item"/>: not tried, and not reported.</summary>
+    private static string Without(string evaluator, string item, string name) =>
+        string.Join('\n', evaluator.Split('\n').Where(l => !l.Contains($"ItemName=\"{item}\"") && !l.Contains($"'@({item})'") && !l.Contains($"Lines=\"held {name}\"")));
 
     private static readonly AcceptanceExample[] Examples =
     [
@@ -257,7 +281,7 @@ public class EngineeringExamplesRunTests
         // ---- The person gives a new version: the first stays kept, nothing shown under it counts, and the new one is applied to both commits.
         var reapplied = b.Examples = b.Barrier();
         var newer = await b.Runs.KeepExamplesAsync(b.RunId, b.Repo.Root, current => new AcceptanceStart(current!.Kind, current.Command, [.. current.Examples, new AcceptanceExample("nested", "10-11 and 9-12 overlap")],
-            Evaluator: [("acceptance.proj", Evaluator.Replace("  </Target>", "    <MSBuild Projects=\"$(Checkout)/booking.proj\" Targets=\"Overlap\" Properties=\"A=10;B=11;C=9;D=12\"><Output TaskParameter=\"TargetOutputs\" ItemName=\"Nested\" /></MSBuild>\n    <Error Condition=\"'@(Nested)' != 'true'\" Code=\"ACCEPT\" Text=\"nested\" />\n  </Target>"))],
+            Evaluator: [("acceptance.proj", Evaluator.Replace("  </Target>", Tries("Nested", "A=10;B=11;C=9;D=12", "true", "nested") + "  </Target>"))],
             Why: "A booking inside another has to be found whichever is given first."));
         await reapplied.ReachedAsync();
         Assert.Equal((2, 2), (newer.Version, b.Run.Acceptance.Count));
@@ -722,8 +746,7 @@ public class EngineeringExamplesRunTests
     // ---------------------------------------------------------------- a failure the examples show, decided on, and the examples changed under the decision
 
     /// <summary>The evaluator with one more example, named <paramref name="name"/>: that the booking 10–11 inside 9–12 overlaps it.</summary>
-    private static string WithNested(string name) => Evaluator.Replace("  </Target>",
-        $"    <MSBuild Projects=\"$(Checkout)/booking.proj\" Targets=\"Overlap\" Properties=\"A=10;B=11;C=9;D=12\"><Output TaskParameter=\"TargetOutputs\" ItemName=\"Nested\" /></MSBuild>\n    <Error Condition=\"'@(Nested)' != 'true'\" Code=\"ACCEPT\" Text=\"{name}\" />\n  </Target>");
+    private static string WithNested(string name) => Evaluator.Replace("  </Target>", Tries("Nested", "A=10;B=11;C=9;D=12", "true", name) + "  </Target>");
 
     [Fact]
     public async Task A_result_that_breaks_an_example_is_a_known_failure_though_the_examples_show_no_bug_and_a_decision_or_an_offer_made_under_one_version_of_them_doesnt_stand_under_another()
@@ -798,7 +821,7 @@ public class EngineeringExamplesRunTests
         // The control: a version the result doesn't fail (the examples it breaks taken out). Nothing is contradicted, so
         // what was checked against the branch is offered again by the same command; and nothing is shown by it either.
         var v4 = await b.Runs.KeepExamplesAsync(b.RunId, b.Repo.Root, current => new AcceptanceStart(current!.Kind, current.Command, [Examples[2], Examples[3]],
-            Evaluator: [("acceptance.proj", Evaluator.Replace("<Error Condition=\"'@(Adjacent)' != 'false'\" Code=\"ACCEPT\" Text=\"adjacent\" />", "").Replace("<Error Condition=\"'@(Reverse)' != 'false'\" Code=\"ACCEPT\" Text=\"reverse adjacent\" />", ""))], Why: "Touching bookings are left out of it."));
+            Evaluator: [("acceptance.proj", Without(Without(Evaluator, "Adjacent", "adjacent"), "Reverse", "reverse adjacent"))], Why: "Touching bookings are left out of it."));
         await b.UntilAsync(() => b.Run.Behaviour.Count == 8 && b.Dispatch.Idle, "the fourth version to be applied");
         Assert.All(b.Run.Behaviour.TakeLast(2), e => Assert.Equal((4, BehaviourOutcome.Passed), (e.Version, e.Outcome)));
         var back = await b.AgreeAsync("a fourth version the result doesn't fail", RunStatus.AcceptedWithException, landing: EngineeringBoard.Take(broken));
@@ -858,6 +881,84 @@ public class EngineeringExamplesRunTests
         }
     }
 
+    // ---------------------------------------------------------------- what the evaluator reported of each example, said the same in every place
+
+    /// <summary>
+    /// One run, its result held in turn to five evaluators: one that reports every example as holding, one that
+    /// reports one of two, one that only ends well, one that reports an example as failing and ends with 0, and one
+    /// that reports an example twice. Each time the window's page, the lead's engineering_status, record.json and
+    /// record.md say the same of it, in the same numbers and the same words; only the first is the examples shown,
+    /// and only under the first could the result be verified.
+    /// </summary>
+    [Fact]
+    public async Task What_an_evaluator_reported_of_each_example_is_said_the_same_in_the_window_the_leads_tool_and_both_forms_of_the_record()
+    {
+        await using var b = await Bench.StartAsync(Start(AcceptanceKind.Feature), Project("&lt;", Asserts));
+        await PlanAsync(b);
+        await b.UntilAsync(() => b.Attempt("fix") is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the writer's session");
+        Write(b.Attempt("fix"), "notes.txt", "2\n");
+        var made = await b.HandInAsync(b.Task("fix"), "hand-1");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to pass and the review to start");
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+        var take = EngineeringBoard.Take(made);
+        var applied = 0;
+
+        async Task<EngineeringReliabilityTests.Shown> Said(string step, string text, string state, int reported, int of, string shows, bool takeable)
+        {
+            applied += 2;   // the starting commit, and the result
+            await b.UntilAsync(() => b.Run.Behaviour.Count == applied && b.Dispatch.Idle, step + ": the examples to be applied");
+            var shown = await b.AgreeAsync(step, EngineeringScheduler.Status(b.Run), withheld: takeable ? null : "doesn't hold on the result");
+            var line = "What the evaluator reported on the result: " + text;
+            foreach (var (where, kept) in new[] { ("the window", shown.Page["acceptance"]!), ("engineering_status", shown.View["acceptance"]!), ("record.json", shown.Record["acceptance"]!) })
+            {
+                var tally = kept["tally"]!;
+                Assert.True((text, state, reported, of, line) == (tally["text"]!.GetValue<string>(), tally["state"]!.GetValue<string>(), tally["reported"]!.GetValue<int>(), tally["examples"]?.GetValue<int>() ?? 0, kept["reportLine"]!.GetValue<string>()),
+                    $"{step}: {where} says {tally.ToJsonString()} and \"{kept["reportLine"]}\"");
+                // The go on the result itself, in the list of every time the examples were applied: the same count, and its line ends in the same words.
+                var last = kept["applied"]!.AsArray()[^1]!;
+                Assert.Equal((tally.ToJsonString(), true), (last["tally"]!.ToJsonString(), last["text"]!.GetValue<string>().EndsWith("): " + text, StringComparison.Ordinal)));
+            }
+            Assert.Contains(line, shown.Text);   // record.md, under what the examples are said to show
+            Assert.Contains($"- Version {b.Run.Acceptance[^1].Version} on the result ({made[..10]}): {text}", shown.Text);
+            Assert.Equal((shows, state), (shown.Decision.Behaviour, shown.Decision.Examples!.State));
+            // Only every example reported as holding is the examples holding, anywhere; and only that could be verified.
+            Assert.Equal(state == BehaviourOutcome.Passed, shown.All.Any(t => t.Contains("kept examples hold")));
+            Assert.Equal(state == BehaviourOutcome.Passed ? ResultLabel.Verified : ResultLabel.ChecksPassed, SeenStrictly.IfStrict(shown.Run).Label);
+            if (takeable) Offers(shown, take);
+            else Assert.All(shown.All, t => Assert.DoesNotContain("git merge --ff-only", t));
+            return shown;
+        }
+        Task Give(IReadOnlyList<AcceptanceExample> examples, string evaluator, string why) =>
+            b.Runs.KeepExamplesAsync(b.RunId, b.Repo.Root, current => new AcceptanceStart(current!.Kind, current.Command, examples, Evaluator: [("acceptance.proj", evaluator)], Why: why));
+        AcceptanceExample[] two = [Examples[0], Examples[2]];   // adjacent, contained
+        var onlyAdjacent = Without(Without(Without(Evaluator, "Reverse", "reverse adjacent"), "Contained", "contained"), "Separated", "separated");
+        var both = Without(Without(Evaluator, "Reverse", "reverse adjacent"), "Separated", "separated");
+
+        // Every example reported as holding: shown, 4 of 4.
+        await Said("complete and held", "4 of 4 reported: 4 held, 0 failed.", BehaviourOutcome.Passed, 4, 4, OriginState.Shown, takeable: true);
+
+        // Two examples, and an evaluator that tries and reports one: 1 of 2 reported. Not shown; the result can still be taken, called what it is.
+        await Give(two, onlyAdjacent, "Two examples, one of them tried.");
+        var partial = await Said("one of two reported", "1 of 2 reported: 1 held, 0 failed. Not reported: \"contained\".", BehaviourOutcome.Insufficient, 1, 2, OriginState.NotShown, takeable: true);
+        Assert.Contains(partial.Decision.Notes, n => n.Contains("The examples you gave for this run don't show that the result does what was asked") && n.Contains("1 of 2 reported"));
+
+        // An evaluator that only ends well: said as that, in the one wording.
+        await Give(two, "<Project>\n  <Target Name=\"Accept\">\n    <Message Importance=\"high\" Text=\"all good\" />\n  </Target>\n</Project>\n", "An evaluator that reports nothing.");
+        var unreported = await Said("ended well, nothing reported", "The evaluator ended well. It did not report each example.", BehaviourOutcome.EndedWell, 0, 0, OriginState.NotShown, takeable: true);
+        Assert.All(b.Run.Behaviour.TakeLast(2), e => Assert.Equal((BehaviourOutcome.EndedWell, 0, null), (e.Outcome, e.ExitCode, e.Report)));
+        Assert.Contains(unreported.Decision.Notes, n => n.Contains("The evaluator ended well. It did not report each example."));
+
+        // An example reported as failing by an evaluator that ends with 0: a failure all the same, and nothing is offered.
+        await Give(two, both.Replace("'@(Contained)' != 'true'", "'@(Contained)' != 'false'").Replace("<Error Condition=\"'@(Contained)' != 'false'\" Code=\"ACCEPT\" Text=\"contained\" />", "").Replace("<WriteLinesToFile File=\"$(Report)\" Lines=\"held contained\" />", "<WriteLinesToFile File=\"$(Report)\" Lines=\"held contained\" Condition=\"'@(Contained)' == 'false'\" />"),
+            "An evaluator that expects the other thing of the second, and ends well whatever it finds.");
+        var failed = await Said("an example reported as failing, ended with 0", "2 of 2 reported: 1 held, 1 failed (\"contained\").", BehaviourOutcome.FailedExpectation, 2, 2, OriginState.Contradicted, takeable: false);
+        Assert.All(b.Run.Behaviour.TakeLast(2), e => Assert.Equal((BehaviourOutcome.FailedExpectation, 0, "contained"), (e.Outcome, e.ExitCode, e.Example)));
+
+        // An example reported twice: nothing of the report is counted.
+        await Give(two, both.Replace("  </Target>", "    <WriteLinesToFile File=\"$(Report)\" Lines=\"held adjacent\" />\n  </Target>"), "An evaluator that reports the first twice.");
+        await Said("an example reported twice", "The evaluator's report of the examples isn't counted: \"adjacent\" is in it twice.", BehaviourOutcome.Insufficient, 0, 2, OriginState.NotShown, takeable: true);
+    }
+
     // ---------------------------------------------------------------- the same examples given again as a new version, to a run that is over (review 4)
 
     [Fact]
@@ -877,7 +978,7 @@ public class EngineeringExamplesRunTests
         // Version 1, as the window sends it (engineering.acceptance), held at the moment it is about to be applied.
         var gate = b.Barrier();
         b.Dispatch.BeforeExamples = _ => gate.HoldAsync();
-        const string Line = "dotnet msbuild {evaluator}/acceptance.proj -nologo -v:m -nodeReuse:false -p:Checkout={checkout}";
+        const string Line = "dotnet msbuild {evaluator}/acceptance.proj -nologo -v:m -nodeReuse:false -p:Checkout={checkout} -p:Report={report}";
         var v1 = await b.Runs.KeepExamplesAsync(b.RunId, b.Repo.Root, current => EngineeringBehaviour.Read(Message(new
         {
             acceptanceKind = AcceptanceKind.Feature, acceptanceCommand = Line, acceptanceFiles = "tools/acceptance.proj", acceptanceExamples = "adjacent: 9-10 and 10-11 don't overlap",

@@ -48,6 +48,8 @@ public class EngineeringDemoTests
         Assert.Contains(sentBack.Said, s => s.Contains("sent back to be mended"));
         // The repair: passed and held to the examples, and not verified until someone has read it.
         Assert.Contains(repair.Said, s => s.StartsWith("The checks came to: passed."));
+        // Its evaluator reports each of the four examples by name: that, and not ending well, is what shows them to hold.
+        Assert.Contains(repair.Said, s => s == "Your examples on it: passed. 4 of 4 reported: 4 held, 0 failed.");
         Assert.Contains(repair.Said, s => s.StartsWith($"Where its tests took their code from ({(dotnet ? OriginGrade.Strict : OriginGrade.Noticed)}): "));
         Assert.NotEqual(ResultLabel.Verified, repair.Label);
         Assert.Equal(label, reviewed.Label);

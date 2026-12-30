@@ -15,8 +15,8 @@ internal static class AcceptanceKind
     public const string Feature = "feature";
 }
 
-/// <summary>One thing the person expects, by the name the evaluator reports when it doesn't hold.</summary>
-/// <param name="Name">What the evaluator prints as its assertion's message when this example fails ("adjacent").</param>
+/// <summary>One thing the person expects, by the name the evaluator reports it by.</summary>
+/// <param name="Name">What the evaluator calls this example in its report of each of them, and prints as its assertion's message when it fails ("adjacent").</param>
 /// <param name="Expected">The expected value or behaviour in the person's words.</param>
 internal sealed record AcceptanceExample(string Name, string Expected);
 
@@ -25,8 +25,9 @@ internal sealed record AcceptanceExample(string Name, string Expected);
 internal sealed record KeptFile(string Name, string Hash, bool Evaluator);
 
 /// <summary>
-/// How the evaluator is started. In <paramref name="Arguments"/>, "{checkout}" stands for the folder being judged and
-/// "{evaluator}" for the folder the kept files are in; it runs in the latter.
+/// How the evaluator is started. In <paramref name="Arguments"/>, "{checkout}" stands for the folder being judged,
+/// "{evaluator}" for the folder the kept files are in (it runs in the latter), and "{report}" for the file it
+/// reports each example in, made anew for each go (<see cref="ExampleReports"/>).
 /// </summary>
 internal sealed record EvaluatorCommand(string Executable, IReadOnlyList<string> Arguments, int TimeoutSeconds = 300);
 
@@ -50,8 +51,23 @@ internal sealed record AcceptanceSet(int Version, string Kind, string BaseCommit
 /// <summary>What applying a set to one commit came to.</summary>
 internal static class BehaviourOutcome
 {
-    /// <summary>Every example held.</summary>
+    /// <summary>
+    /// Every example held, each by its own name: the evaluator reported every kept example as holding, none twice and
+    /// none that isn't kept, and ended with 0. The only outcome under which the examples are shown to hold, and no
+    /// result has it without that report (<see cref="BehaviourEvidence.Outcome"/>).
+    /// </summary>
     public const string Passed = "passed";
+    /// <summary>
+    /// The evaluator ended with 0 and reported no example: it ended well, and nothing says which examples it tried.
+    /// Never taken as the examples holding. What a result kept before examples were reported one by one is read as.
+    /// </summary>
+    public const string EndedWell = "ended-unreported";
+    /// <summary>
+    /// The evaluator reported, and what it reported isn't enough to go by: not every kept example, one twice, a name
+    /// that isn't kept, a report that can't be read, or every example as holding from an evaluator that ended badly.
+    /// Not a pass, and not a failure.
+    /// </summary>
+    public const string Insufficient = "insufficient";
     /// <summary>The evaluator reached an example and it didn't hold: the expected behaviour isn't there.</summary>
     public const string FailedExpectation = "failed-expectation";
     /// <summary>The evaluator didn't get as far as an example: a build error, something missing, a crash, its time ran out. Says nothing about the behaviour.</summary>
@@ -64,6 +80,34 @@ internal static class BehaviourRole
     public const string Base = "base", Candidate = "candidate", Repaired = "repaired", Landing = "landing";
 }
 
+/// <summary>
+/// What an evaluator reported of the kept examples one by one, in the file LlamaTree gave it for that go
+/// (<see cref="ExampleReports"/>), held against the names of the set it was run for. Kept inside the result of that
+/// go (<see cref="BehaviourEvidence.Report"/>) and nowhere else, so it is bound to what that result is bound to: the
+/// version, the identity, the commit and the tree.
+/// </summary>
+/// <param name="Held">The kept examples reported as holding, in the set's order.</param>
+/// <param name="Failed">Those reported as not holding.</param>
+/// <param name="Missing">Those not reported. With a <paramref name="Problem"/>: all of them, since nothing of such a report is counted.</param>
+/// <param name="Problem">Why the report can't be gone by at all (one twice, a name that isn't kept, unreadable, too large, another format); null when it can.</param>
+internal sealed record ExampleReport(IReadOnlyList<string> Held, IReadOnlyList<string> Failed, IReadOnlyList<string> Missing, string? Problem = null)
+{
+    // Read from a file that leaves one of them out, each is empty: a report with nothing in it, which is never whole.
+    public IReadOnlyList<string> Held { get; init; } = Held ?? [];
+    public IReadOnlyList<string> Failed { get; init; } = Failed ?? [];
+    public IReadOnlyList<string> Missing { get; init; } = Missing ?? [];
+
+    /// <summary>How many examples the set has.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public int Of => Held.Count + Failed.Count + Missing.Count;
+    /// <summary>How many of them were reported.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public int Reported => Held.Count + Failed.Count;
+    /// <summary>Whether every kept example was reported, and as holding. The one place that says so.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public bool Whole => Problem == null && Held.Count > 0 && Failed.Count == 0 && Missing.Count == 0 && Held.Distinct(StringComparer.Ordinal).Count() == Held.Count;
+
+    /// <summary>For a test, and nothing else: the report of an evaluator that found every example of <paramref name="set"/> to hold.</summary>
+    internal static ExampleReport AllHeld(AcceptanceSet set) => new([.. set.Examples.Select(e => e.Name)], [], []);
+}
+
 /// <summary>One application of a set to one commit. Made to be kept in the run.</summary>
 /// <param name="Version">The set's version, and <paramref name="Identity"/> its identity, as it was applied.</param>
 /// <param name="Role">A <see cref="BehaviourRole"/>.</param>
@@ -71,13 +115,73 @@ internal static class BehaviourRole
 /// <param name="Example">The example that didn't hold, by name, when one didn't.</param>
 /// <param name="Message">What the evaluator said as it ended badly: its assertion's message, or the last thing it printed.</param>
 /// <param name="LogRef">The artifact holding everything it printed.</param>
-internal sealed record BehaviourEvidence(int Version, string Identity, string Commit, string Tree, string Role, string Outcome, int? ExitCode, string? Example, string? Message, string? LogRef, DateTime At);
+/// <param name="Report">What the evaluator reported of the examples one by one; null when it reported nothing, as in every result kept before reports were read.</param>
+internal sealed record BehaviourEvidence(int Version, string Identity, string Commit, string Tree, string Role, string Outcome, int? ExitCode, string? Example, string? Message, string? LogRef, DateTime At, ExampleReport? Report = null)
+{
+    /// <summary>
+    /// A <see cref="BehaviourOutcome"/>. Never <see cref="BehaviourOutcome.Passed"/> without a report of every example
+    /// holding, however the result was made or read: a pass with no report (what ending with 0 was kept as before
+    /// examples were reported one by one) is <see cref="BehaviourOutcome.EndedWell"/>, and one whose report isn't
+    /// whole is <see cref="BehaviourOutcome.Insufficient"/>. So a result read from a file opens as the weaker thing
+    /// by what it holds, whatever it says of itself.
+    /// </summary>
+    public string Outcome { get; init; } = Outcome != BehaviourOutcome.Passed || Report is { Whole: true } ? Outcome : Report == null ? BehaviourOutcome.EndedWell : BehaviourOutcome.Insufficient;
+}
+
+/// <summary>
+/// What a go at the examples came to, counted: the one place that says how many were reported, how many held, how
+/// many failed and which are missing, in numbers and in words. The window, the lead's tools and both forms of the
+/// record take it from here (<see cref="Of"/>).
+/// </summary>
+/// <param name="State">The go's <see cref="BehaviourOutcome"/>.</param>
+/// <param name="Examples">How many examples the set has, where the go knows; null for a go kept without that.</param>
+/// <param name="Reported">How many of them the evaluator reported, each once and by a kept name. 0 when it reported none, or its report isn't counted.</param>
+/// <param name="Text">All of it as a sentence or two for a person.</param>
+internal sealed record ExampleTally(string State, int? Examples, int Reported, IReadOnlyList<string> Held, IReadOnlyList<string> Failed, IReadOnlyList<string> Missing, string? Problem, string Text)
+{
+    /// <summary>What an evaluator that ended with 0 and reported nothing is said to have done, wherever it is said.</summary>
+    public const string Unreported = "The evaluator ended well. It did not report each example.";
+
+    public static ExampleTally Of(BehaviourEvidence e)
+    {
+        static string Names(IReadOnlyList<string> names) => string.Join(", ", names.Select(n => $"\"{n}\""));
+        var r = e.Report;
+        var said = e.Message is { Length: > 0 } m ? $" ({m.TrimEnd('.')})" : "";
+        string text;
+        if (r is { Problem: { } problem }) text = $"The evaluator's report of the examples isn't counted: {problem.TrimEnd('.')}.";
+        else if (r != null)
+        {
+            text = $"{r.Reported} of {r.Of} reported: {r.Held.Count} held, {r.Failed.Count} failed{(r.Failed.Count > 0 ? $" ({Names(r.Failed)})" : "")}."
+                + (r.Missing.Count > 0 ? $" Not reported: {Names(r.Missing)}." : "")
+                + (e.Outcome == BehaviourOutcome.Insufficient && e.ExitCode is { } code and not 0 ? $" The evaluator ended badly (exit code {code}){said}, which isn't the examples holding." : "");
+        }
+        else text = e.Outcome switch
+        {
+            BehaviourOutcome.EndedWell => Unreported,
+            BehaviourOutcome.FailedExpectation => $"The example \"{e.Example}\" didn't hold, by what the evaluator printed. It did not report each example.",
+            // A go that never got to the commit's files ran no evaluator: said as that.
+            _ => (EngineeringBehaviour.Unread(e) ? "The examples couldn't be applied" : "The evaluator didn't get as far as an example") + said + ".",
+        };
+        // A go that didn't get as far as an example says that, whatever it had begun of a report.
+        if (r != null && e.Outcome == BehaviourOutcome.Broken) text = (EngineeringBehaviour.Unread(e) ? "The examples couldn't be applied" : "The evaluator didn't get as far as an example") + said + ".";
+        return new ExampleTally(e.Outcome, r?.Of, r?.Reported ?? 0, r?.Held ?? [], r?.Failed ?? [], r?.Missing ?? [], r?.Problem, text);
+    }
+
+    /// <summary>As the window, the lead's tools and the record carry it.</summary>
+    public System.Text.Json.Nodes.JsonObject ToJson() => new()
+    {
+        ["state"] = State, ["examples"] = Examples, ["reported"] = Reported,
+        ["held"] = new System.Text.Json.Nodes.JsonArray([.. Held.Select(n => (System.Text.Json.Nodes.JsonNode)n)]), ["failed"] = new System.Text.Json.Nodes.JsonArray([.. Failed.Select(n => (System.Text.Json.Nodes.JsonNode)n)]),
+        ["missing"] = new System.Text.Json.Nodes.JsonArray([.. Missing.Select(n => (System.Text.Json.Nodes.JsonNode)n)]), ["problem"] = Problem, ["text"] = Text,
+    };
+}
 
 /// <summary>What the kept examples show about one tree (<see cref="AcceptanceRules.Judge"/>).</summary>
 /// <param name="State">An <see cref="OriginState"/>: shown, not shown (something is still to be run, or what ran shows nothing), or contradicted (an example doesn't hold).</param>
 /// <param name="Needed">What must still be applied, by role ("base", or the role of the tree asked about), under the current set.</param>
 /// <param name="Invalidated">Evidence that no longer counts, because the evaluator or the examples changed after it was made. It is kept, and not used.</param>
-internal sealed record BehaviourVerdict(string State, string Why, IReadOnlyList<string> Needed, IReadOnlyList<BehaviourEvidence> Invalidated)
+/// <param name="Tally">What the go this rests on for the tree asked about came to, counted (<see cref="ExampleTally"/>); null while the examples as they are haven't been applied to it.</param>
+internal sealed record BehaviourVerdict(string State, string Why, IReadOnlyList<string> Needed, IReadOnlyList<BehaviourEvidence> Invalidated, ExampleTally? Tally = null)
 {
     /// <summary>The verdict as the fourth fact of a step's origin.</summary>
     public OriginFact Fact => new(State, Why);
@@ -221,11 +325,122 @@ internal sealed class AcceptanceStore(EngineeringStore store, TimeProvider? time
 }
 
 /// <summary>
+/// The file an evaluator reports each example in, and how it is read. LlamaTree makes a folder for one go, new and
+/// empty, in its temporary folder: outside the copy being judged, outside the repository and outside the kept files.
+/// The evaluator is told the file's path where its command says "{report}", and nowhere else (not in a variable of
+/// its environment, which every program it starts would be given). It is read once, when the evaluator has ended,
+/// into the result of that go, and the folder is removed: a report is never looked for anywhere else, so one left by
+/// another go, version, evaluator, commit or tree is never this go's.
+/// </summary>
+/// <remarks>
+/// The format, version 1: text, UTF-8 (UTF-16 with its mark is read too), lines ending in LF or CRLF. The first line
+/// is "llamatree-examples 1". Each line after it is "held NAME" or "failed NAME", NAME being a kept example's name
+/// exactly; empty lines are passed over. Up to <see cref="MaxBytes"/> bytes. Anything else (another first line,
+/// another word, a name that isn't kept, a name twice, a file that is too large, isn't a plain file or can't be read)
+/// leaves the whole report uncounted: that is never a pass. An empty file is no report.
+/// </remarks>
+internal static class ExampleReports
+{
+    public const int Format = 1, MaxBytes = 64 * 1024, ReadSeconds = 10;
+    public const string Header = "llamatree-examples", Placeholder = "{report}", FileName = "examples.report", Held = "held", Failed = "failed";
+
+    /// <summary>A new, empty folder for one go's report, and the file's path in it. Throws what making a folder throws.</summary>
+    public static (string Folder, string File) Fresh(string? temp)
+    {
+        var folder = Path.Combine(temp ?? Path.GetTempPath(), "llamatree-reported-" + Guid.NewGuid().ToString("N"));
+        // New by its name; and were there one of that name all the same, it isn't used.
+        if (Directory.Exists(folder) || File.Exists(folder)) throw new IOException("The folder for the evaluator's report was there already.");
+        Directory.CreateDirectory(folder);
+        return (folder, Path.Combine(folder, FileName));
+    }
+
+    /// <summary>
+    /// What the evaluator left at <paramref name="file"/>, held against <paramref name="set"/>'s names: null when it
+    /// left nothing (no file, or an empty one), else the report, with why where it can't be gone by.
+    /// </summary>
+    public static ExampleReport? Read(AcceptanceSet set, string file)
+    {
+        var names = set.Examples.Select(e => e.Name).ToList();
+        ExampleReport Not(string problem) => new([], [], names, problem);
+        byte[] bytes;
+        try
+        {
+            var folder = new DirectoryInfo(Path.GetDirectoryName(file)!);
+            if (!folder.Exists) return Not("the folder LlamaTree made for it was gone when the evaluator ended");
+            if (folder.Attributes.HasFlag(FileAttributes.ReparsePoint) || folder.LinkTarget != null) return Not("the folder LlamaTree made for it had been replaced by a link");
+            var info = new FileInfo(file);
+            if (!info.Exists) return Directory.Exists(file) ? Not("there is a folder where the report file was to be") : null;
+            if (info.Attributes.HasFlag(FileAttributes.ReparsePoint) || info.LinkTarget != null) return Not("the report file is a link to something else, not a file");
+            if (info.Length == 0) return null;
+            if (info.Length > MaxBytes) return Not($"it is larger than {MaxBytes / 1024} KiB");
+            // Read apart, with a limit: what stands there may be something that never gives its contents (a pipe
+            // nobody writes to), and applying the examples must not wait on it for ever.
+            var reading = Task.Run(() =>
+            {
+                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                var read = new byte[MaxBytes + 1];
+                return read[..stream.ReadAtLeast(read, read.Length, throwOnEndOfStream: false)];
+            });
+            if (!reading.Wait(TimeSpan.FromSeconds(ReadSeconds))) return Not($"it couldn't be read in {ReadSeconds} seconds: what is there isn't a file with its contents in it");
+            bytes = reading.Result;
+            if (bytes.Length > MaxBytes) return Not($"it is larger than {MaxBytes / 1024} KiB");
+        }
+        catch (AggregateException ex) when (ex.InnerException is IOException or UnauthorizedAccessException or System.Security.SecurityException or NotSupportedException) { return Not("it couldn't be read: " + ex.InnerException!.Message); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or NotSupportedException) { return Not("it couldn't be read: " + ex.Message); }
+        return Parse(names, bytes);
+    }
+
+    /// <summary>The report in <paramref name="bytes"/>, held against the kept <paramref name="names"/>.</summary>
+    internal static ExampleReport Parse(IReadOnlyList<string> names, byte[] bytes)
+    {
+        ExampleReport Not(string problem) => new([], [], names, problem);
+        string text;
+        using (var reader = new StreamReader(new MemoryStream(bytes), new UTF8Encoding(false, throwOnInvalidBytes: true), detectEncodingFromByteOrderMarks: true))
+        {
+            try { text = reader.ReadToEnd(); }
+            catch (DecoderFallbackException) { return Not("it isn't text in UTF-8"); }
+        }
+        var lines = text.Split('\n').Select(l => l.TrimEnd('\r').Trim()).Where(l => l.Length > 0).ToList();
+        if (lines.Count == 0) return Not("it holds no line");
+        if (lines[0] != $"{Header} {Format}")
+            return Not(lines[0].StartsWith(Header + " ", StringComparison.Ordinal) ? $"it is in a format this LlamaTree doesn't read (\"{Clip(lines[0])}\"; this one reads \"{Header} {Format}\")" : $"its first line isn't \"{Header} {Format}\"");
+        var said = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var line in lines.Skip(1))
+        {
+            var at = line.IndexOfAny([' ', '\t']);
+            var (word, name) = at < 0 ? (line, "") : (line[..at], line[(at + 1)..].Trim());
+            if (word is not (Held or Failed) || name.Length == 0) return Not($"the line \"{Clip(line)}\" isn't \"{Held} NAME\" or \"{Failed} NAME\"");
+            if (!names.Contains(name, StringComparer.Ordinal)) return Not($"\"{Clip(name)}\" isn't the name of a kept example");
+            if (!said.TryAdd(name, word)) return Not($"\"{Clip(name)}\" is in it twice");
+        }
+        return new ExampleReport([.. names.Where(n => said.GetValueOrDefault(n) == Held)], [.. names.Where(n => said.GetValueOrDefault(n) == Failed)], [.. names.Where(n => !said.ContainsKey(n))]);
+    }
+
+    private static string Clip(string s) => s.Length > 80 ? s[..79] + "…" : s;
+
+    /// <summary>Removes a go's report folder with what is in it. Never throws: a folder left behind is never read again.</summary>
+    public static void Remove(string folder)
+    {
+        try
+        {
+            var info = new DirectoryInfo(folder);
+            if (!info.Exists) return;
+            // A link put where the folder was is taken away as a link: what it points at is nobody's to delete here.
+            if (info.Attributes.HasFlag(FileAttributes.ReparsePoint)) info.Delete();
+            else info.Delete(recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+}
+
+/// <summary>
 /// Runs a kept evaluator against one checkout. The evaluator lives outside the checkout and is given its folder; it
 /// runs as a check does (<see cref="KeptProcess"/>): credentials withheld, a time limit, everything printed kept. Its
-/// exit code is the verdict, and its assertion's message says which example didn't hold.
+/// It says what each example came to in the file it is given for that (<see cref="ExampleReports"/>): ending with 0
+/// alone says that it ended well, and of the examples nothing.
 /// </summary>
-internal sealed partial class EvaluatorRunner(EngineeringStore store, AcceptanceStore sets, TimeProvider? time = null)
+/// <param name="temp">Where each go's report folder is made; the machine's temporary folder when null.</param>
+internal sealed partial class EvaluatorRunner(EngineeringStore store, AcceptanceStore sets, TimeProvider? time = null, string? temp = null)
 {
     private readonly TimeProvider time = time ?? TimeProvider.System;
 
@@ -238,18 +453,37 @@ internal sealed partial class EvaluatorRunner(EngineeringStore store, Acceptance
         output.Split('\n').Select(l => Assertion().Match(l.TrimEnd('\r'))).LastOrDefault(m => m.Success)?.Groups[1].Value.Trim();
 
     /// <summary>
-    /// What a go at the evaluator came to. Ending with 0 is a pass. Ending badly is a failed expectation only when the
-    /// evaluator names an example of the set as the assertion that failed: anything else (a build error, a module that
-    /// isn't there, a crash, no time left) is <see cref="BehaviourOutcome.Broken"/>, and shows nothing of the behaviour.
+    /// What a go at the evaluator came to, from how it ended and what it reported (<paramref name="report"/>; null
+    /// when it reported nothing). The first of these that applies:
+    /// <list type="number">
+    /// <item>Not installed, or stopped at its time limit: <see cref="BehaviourOutcome.Broken"/>. What a stopped evaluator had written of a report is not read as one.</item>
+    /// <item>A report that can't be gone by (a name twice, a name that isn't kept, unreadable, too large, another format): <see cref="BehaviourOutcome.Insufficient"/>, however it ended and whatever it printed.</item>
+    /// <item>A report that says a kept example failed: <see cref="BehaviourOutcome.FailedExpectation"/>, also when the evaluator ended with 0, and also when it left others out.</item>
+    /// <item>Ended badly, and what it printed names a kept example as the assertion that failed, one its report doesn't
+    /// say held: <see cref="BehaviourOutcome.FailedExpectation"/>, by that name.</item>
+    /// <item>Ended badly otherwise, having reported some example as holding (all of them, even):
+    /// <see cref="BehaviourOutcome.Insufficient"/>. It didn't end well, so nothing holds by it; and no example is
+    /// named as the one that failed, so it isn't a failure seen either.</item>
+    /// <item>Ended badly otherwise (a build error, a module that isn't there, a crash before any example):
+    /// <see cref="BehaviourOutcome.Broken"/>, which shows nothing of the behaviour.</item>
+    /// <item>Ended with 0, every kept example reported as holding: <see cref="BehaviourOutcome.Passed"/>. Some left out, or none reported in a report that was begun: <see cref="BehaviourOutcome.Insufficient"/>.</item>
+    /// <item>Ended with 0 with no report: <see cref="BehaviourOutcome.EndedWell"/>, which is not a pass.</item>
+    /// </list>
     /// </summary>
-    internal static (string Outcome, string? Example, string? Message) Classify(AcceptanceSet set, ProcessRan ran)
+    internal static (string Outcome, string? Example, string? Message) Classify(AcceptanceSet set, ProcessRan ran, ExampleReport? report = null)
     {
         if (ran.Missing) return (BehaviourOutcome.Broken, null, $"\"{set.Command.Executable}\" isn't installed here, or isn't on the path.");
         if (ran.TimedOut) return (BehaviourOutcome.Broken, null, $"The evaluator was stopped after {set.Command.TimeoutSeconds} s without finishing.");
-        if (ran.ExitCode == 0) return (BehaviourOutcome.Passed, null, null);
+        if (report is { Problem: not null }) return (BehaviourOutcome.Insufficient, null, null);
         var said = AssertionOf(ran.Output);
-        if (said != null && set.Examples.FirstOrDefault(e => e.Name == said) is { } example) return (BehaviourOutcome.FailedExpectation, example.Name, said);
-        return (BehaviourOutcome.Broken, null, said ?? ran.Output.Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.Length > 0) ?? $"It ended with exit code {ran.ExitCode} and printed nothing.");
+        if (report is { Failed.Count: > 0 }) return (BehaviourOutcome.FailedExpectation, report.Failed[0], said != null && report.Failed.Contains(said) ? said : report.Failed[0]);
+        if (ran.ExitCode != 0)
+        {
+            if (said != null && set.Examples.FirstOrDefault(e => e.Name == said) is { } example && report?.Held.Contains(example.Name) != true) return (BehaviourOutcome.FailedExpectation, example.Name, said);
+            var last = said ?? ran.Output.Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.Length > 0) ?? $"It ended with exit code {ran.ExitCode} and printed nothing.";
+            return (report is { Reported: > 0 } ? BehaviourOutcome.Insufficient : BehaviourOutcome.Broken, null, last);
+        }
+        return (report == null ? BehaviourOutcome.EndedWell : report.Whole ? BehaviourOutcome.Passed : BehaviourOutcome.Insufficient, null, null);
     }
 
     /// <summary>
@@ -259,14 +493,32 @@ internal sealed partial class EvaluatorRunner(EngineeringStore store, Acceptance
     /// </summary>
     public async Task<BehaviourEvidence> RunAsync(string runId, AcceptanceSet set, string checkout, string commit, string tree, string role, CancellationToken ct = default)
     {
-        BehaviourEvidence Evidence(string outcome, int? exit, string? example, string? message, string? log) =>
-            new(set.Version, set.Identity, commit, tree, role, outcome, exit, example, message, log, time.GetUtcNow().UtcDateTime);
+        BehaviourEvidence Evidence(string outcome, int? exit, string? example, string? message, string? log, ExampleReport? report = null) =>
+            new(set.Version, set.Identity, commit, tree, role, outcome, exit, example, message, log, time.GetUtcNow().UtcDateTime, report);
         if (sets.Changed(runId, set) is { } changed) return Evidence(BehaviourOutcome.Broken, null, null, changed + " It wasn't run.", null);
         var home = sets.FolderOf(runId, set.Version);
         var full = Path.GetFullPath(checkout);
-        var arguments = set.Command.Arguments.Select(a => a.Replace("{checkout}", full).Replace("{evaluator}", home)).ToList();
-        var ran = await KeptProcess.RunAsync(set.Command.Executable, arguments, home, null, set.Command.TimeoutSeconds, ct);
-        var (outcome, example, message) = Classify(set, ran);
+        // Where this go's report is to be written: a folder made now, for this go alone, and read once it has ended.
+        string reports, reportFile;
+        try { (reports, reportFile) = ExampleReports.Fresh(temp); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return Evidence(BehaviourOutcome.Broken, null, null, "No folder could be made for the evaluator's report, so it wasn't started: " + ex.Message, null); }
+        // Never in what is judged, nor beside what judges: were the temporary folder itself inside one of them, the work or the kept files would hold the report.
+        if (OriginPaths.Inside(reports, full) || OriginPaths.Inside(reports, home))
+        {
+            ExampleReports.Remove(reports);
+            return Evidence(BehaviourOutcome.Broken, null, null, "The folder for the evaluator's report would lie inside the files being judged or the kept files, so the evaluator wasn't started.", null);
+        }
+        ProcessRan ran;
+        ExampleReport? report;
+        var arguments = set.Command.Arguments.Select(a => a.Replace("{checkout}", full).Replace("{evaluator}", home).Replace(ExampleReports.Placeholder, reportFile)).ToList();
+        try
+        {
+            ran = await KeptProcess.RunAsync(set.Command.Executable, arguments, home, null, set.Command.TimeoutSeconds, ct);
+            // Read once, now. An evaluator that was stopped, or was never started, reported nothing that is read.
+            report = ran.Missing || ran.TimedOut ? null : ExampleReports.Read(set, reportFile);
+        }
+        finally { ExampleReports.Remove(reports); }
+        var (outcome, example, message) = Classify(set, ran, report);
         string? log = null;
         try { log = store.WriteArtifact(runId, $"Examples version {set.Version} ({set.Identity}) on {commit}\n$ {set.Command.Executable} {string.Join(' ', arguments)}\n{ran.Output}\n[exit code {ran.ExitCode}]\n"); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -274,7 +526,7 @@ internal sealed partial class EvaluatorRunner(EngineeringStore store, Acceptance
             // A result nobody can look into isn't one to rely on.
             return Evidence(BehaviourOutcome.Broken, ran.ExitCode, null, "The evaluator's output couldn't be kept: " + ex.Message, null);
         }
-        return Evidence(outcome, ran.Missing || ran.TimedOut ? null : ran.ExitCode, example, message, log);
+        return Evidence(outcome, ran.Missing || ran.TimedOut ? null : ran.ExitCode, example, message, log, report);
     }
 }
 
@@ -296,6 +548,24 @@ internal static class AcceptanceRules
     /// <summary>Whether <paramref name="e"/> was made under <paramref name="set"/> itself: its version, and its evaluator and examples by their hashes. The one place that says so.</summary>
     public static bool Counts(AcceptanceSet set, BehaviourEvidence e) => e.Version == set.Version && e.Identity == set.Identity;
 
+    /// <summary>
+    /// Whether <paramref name="e"/> shows every example of <paramref name="set"/> to hold: a pass
+    /// (<see cref="BehaviourOutcome.Passed"/>, which no result has without a whole report) whose report names this
+    /// set's examples, each of them and no other. The one thing "shown" can rest on (<see cref="Judge"/>): an
+    /// evaluator that only ended well, or reported some of them, never is.
+    /// </summary>
+    public static bool Holds(AcceptanceSet set, BehaviourEvidence e) =>
+        e is { Outcome: BehaviourOutcome.Passed, Report: { Whole: true } report } && report.Held.Count == set.Examples.Count && set.Examples.All(x => report.Held.Contains(x.Name, StringComparer.Ordinal));
+
+    /// <summary>What the examples are shown as: whether <paramref name="state"/> (an <see cref="OriginState"/>) is the examples shown to hold. Asked wherever something is called by it.</summary>
+    public static bool Shown(string? state) => state == OriginState.Shown;
+
+    /// <summary>
+    /// Whether what the examples show (<paramref name="state"/>) leaves a result free to be called verified: they are
+    /// shown to hold, or the run keeps none. The one place that says so, for the run's result and for what would land.
+    /// </summary>
+    public static bool AllowsVerified(string? state) => Shown(state) || state == OriginState.NotApplicable;
+
     public static BehaviourVerdict Judge(AcceptanceSet current, IReadOnlyList<BehaviourEvidence> evidence, string tree, string role = BehaviourRole.Candidate)
     {
         bool Counts(BehaviourEvidence e) => AcceptanceRules.Counts(current, e);
@@ -307,7 +577,8 @@ internal static class AcceptanceRules
         // A go that never got to the starting commit's files isn't the evaluator getting nowhere there: nothing was applied, and it is still to be.
         if (onBase != null && EngineeringBehaviour.Unread(onBase)) onBase = null;
         var onTree = evidence.LastOrDefault(e => Counts(e) && e.Tree == tree && e.Commit != current.BaseCommit) ?? evidence.LastOrDefault(e => Counts(e) && e.Tree == tree);
-        BehaviourVerdict Not(string state, string why, params string[] needed) => new(state, why + stale, needed, invalid);
+        var tally = onTree == null ? null : ExampleTally.Of(onTree);
+        BehaviourVerdict Not(string state, string why, params string[] needed) => new(state, why + stale, needed, invalid, tally);
         string Said(BehaviourEvidence e) => e.Message is { Length: > 0 } m ? $" (\"{m}\")" : "";
 
         // A known failure first, whatever the starting commit shows: an example that doesn't hold on this tree is
@@ -318,7 +589,7 @@ internal static class AcceptanceRules
         // starting commit describes no behaviour to keep, and is said as that below.)
         if (onTree?.Outcome == BehaviourOutcome.FailedExpectation && !(current.Kind == AcceptanceKind.Refactor && onBase is { Outcome: BehaviourOutcome.FailedExpectation } && onBase.Example == onTree.Example))
             return Not(OriginState.Contradicted, $"The example \"{onTree.Example}\" doesn't hold on this tree."
-                + (current.Kind == AcceptanceKind.Feature || onBase == null ? "" : onBase.Outcome == BehaviourOutcome.Passed ? " It held on the commit the run started from."
+                + (current.Kind == AcceptanceKind.Feature || onBase == null ? "" : Holds(current, onBase) ? " It held on the commit the run started from."
                     : onBase.Outcome == BehaviourOutcome.Broken ? " On the commit the run started from the evaluator didn't get as far as an example." : ""),
                 current.Kind != AcceptanceKind.Feature && onBase == null ? [BehaviourRole.Base] : []);
         // Then the starting commit: what the examples are worth is decided there.
@@ -326,7 +597,7 @@ internal static class AcceptanceRules
         {
             if (onBase == null)
                 return Not(OriginState.NotShown, $"Version {current.Version} of the examples hasn't been applied to the commit the run started from.", onTree == null ? [BehaviourRole.Base, role] : [BehaviourRole.Base]);
-            if (current.Kind == AcceptanceKind.BugFix && onBase.Outcome == BehaviourOutcome.Passed)
+            if (current.Kind == AcceptanceKind.BugFix && Holds(current, onBase))
                 return Not(OriginState.NotShown, "The examples already hold on the commit the run started from, so they don't show the bug: their holding on the result shows no fix.");
             if (onBase.Outcome == BehaviourOutcome.Broken)
                 return Not(OriginState.NotShown, current.Kind == AcceptanceKind.BugFix
@@ -334,10 +605,23 @@ internal static class AcceptanceRules
                     : $"On the commit the run started from the evaluator didn't get as far as an example{Said(onBase)}, so nothing shows the behaviour that is to be kept.");
             if (current.Kind == AcceptanceKind.Refactor && onBase.Outcome == BehaviourOutcome.FailedExpectation)
                 return Not(OriginState.NotShown, $"The example \"{onBase.Example}\" doesn't hold on the commit the run started from, so it doesn't describe behaviour to keep. Change the examples (a new version), or call the work a bug fix.");
+            // Whatever else it came to there shows nothing of the starting commit: a bug fix rests on an example seen to
+            // fail there, by its name, and a refactor on every example reported as holding there. An evaluator that
+            // only ended well, or whose report isn't enough to go by, is neither.
+            if (current.Kind == AcceptanceKind.BugFix ? onBase is not { Outcome: BehaviourOutcome.FailedExpectation, Example.Length: > 0 } : !Holds(current, onBase))
+                return Not(OriginState.NotShown, $"On the commit the run started from: {ExampleTally.Of(onBase).Text} " + (current.Kind == AcceptanceKind.BugFix
+                    ? "No example was seen to fail there by its name, so nothing shows the bug: the expected behaviour has to be seen to fail there."
+                    : "So nothing shows the behaviour that is to be kept."));
         }
         if (onTree == null) return Not(OriginState.NotShown, $"Version {current.Version} of the examples hasn't been applied to this tree.", role);
         if (onTree.Outcome == BehaviourOutcome.Broken)
             return Not(OriginState.NotShown, $"On this tree the evaluator didn't get as far as an example{Said(onTree)}.");
+
+        if (onTree.Outcome == BehaviourOutcome.EndedWell)
+            return Not(OriginState.NotShown, $"{tally!.Text} So nothing says which of the {current.Examples.Count} kept example{(current.Examples.Count == 1 ? "" : "s")} it tried on this tree, and none is said to hold.");
+        // Shown rests on one thing only: every kept example reported as holding, by its name.
+        if (!Holds(current, onTree))
+            return Not(OriginState.NotShown, $"On this tree: {tally!.Text} That isn't every kept example reported as holding, so they aren't said to hold.");
 
         var n = current.Examples.Count;
         var all = n == 1 ? "The kept example holds" : $"All {n} kept examples hold";
@@ -346,7 +630,7 @@ internal static class AcceptanceRules
             AcceptanceKind.BugFix => $"{all} on this tree, and \"{onBase!.Example}\" didn't on the commit the run started from: the behaviour asked for is there now and wasn't before.",
             AcceptanceKind.Refactor => $"{all} on this tree and on the commit the run started from: the behaviour is kept.",
             _ => $"{all} on this tree. They say what the new feature is to do"
-                + (onBase == null ? "; they weren't tried on the commit the run started from." : onBase.Outcome == BehaviourOutcome.Passed ? "; they held on the commit the run started from too, so they don't tell the feature from what was there." : "."),
+                + (onBase == null ? "; they weren't tried on the commit the run started from." : Holds(current, onBase) ? "; they held on the commit the run started from too, so they don't tell the feature from what was there." : "."),
         });
     }
 }

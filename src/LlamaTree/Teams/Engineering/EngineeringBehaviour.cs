@@ -62,7 +62,7 @@ internal static class EngineeringBehaviour
     {
         if (Current(run) is not { } set) return null;
         var files = Verdict(run, tree, role);
-        if (files is not { State: OriginState.Shown } || run.Behaviour.LastOrDefault(e => AcceptanceRules.Counts(set, e) && e.Commit == commit) is not { } last || !Unread(last)) return files;
+        if (files == null || !AcceptanceRules.Shown(files.State) || run.Behaviour.LastOrDefault(e => AcceptanceRules.Counts(set, e) && e.Commit == commit) is not { } last || !Unread(last)) return files;
         return new BehaviourVerdict(OriginState.NotShown, GivenUp(run, commit) is { } why ? $"Version {set.Version} of the examples couldn't be applied to this commit: {why}"
             : $"Version {set.Version} of the examples hasn't been applied to this commit: the last go at it didn't get to its files, and it is tried again.", [role], [.. run.Behaviour.Where(e => !AcceptanceRules.Counts(set, e))]);
     }
@@ -91,7 +91,8 @@ internal static class EngineeringBehaviour
         {
             if (onBase == null) return null;
             // What the starting commit shows is what stands in the way: the examples hold there already, the evaluator got nowhere there, or a behaviour to keep isn't there.
-            if (onBase.Outcome == BehaviourOutcome.Broken || (set.Kind == AcceptanceKind.BugFix && onBase.Outcome == BehaviourOutcome.Passed) || (set.Kind == AcceptanceKind.Refactor && onBase.Outcome == BehaviourOutcome.FailedExpectation)) return onBase;
+            // (For a bug fix that is anything but an example seen to fail there by its name; for a refactor, anything but every example reported as holding there.)
+            if (set.Kind == AcceptanceKind.BugFix ? onBase.Outcome != BehaviourOutcome.FailedExpectation : !AcceptanceRules.Holds(set, onBase)) return onBase;
         }
         return onTree;
     }
@@ -181,6 +182,33 @@ internal static class EngineeringBehaviour
     public static void Stamp(EngineeringRun run, EngineeringLanding l)
     {
         if (l is { Commit: { } commit, Tree: not null } && Verdict(run, commit, l.Tree, commit == l.Result ? RoleOf(run) : BehaviourRole.Landing) is { } v) (l.Behaviour, l.BehaviourWhy) = (v.State, v.Why);
+    }
+
+    /// <summary>
+    /// For a kept run being opened: nothing in it stays said to be shown by the examples that isn't, by what is kept
+    /// of applying them as that is read now. A result kept from an evaluator that ended with 0 and reported no
+    /// example says that it ended well (<see cref="BehaviourOutcome.EndedWell"/>), and the file may still call a
+    /// step's fact, or a go at landing, shown by it. Each of those is asked again of its tree and, where the examples
+    /// are no longer shown to hold on it, says what they show now; a go at landing kept as verified with that is no
+    /// longer called so. Only ever lowers: what was kept as less than shown stays as it was kept, and the go that can
+    /// be the one to take is graded again whole by <see cref="EngineeringCombined.Sync"/>. With no examples nothing is touched.
+    /// </summary>
+    public static void Opened(EngineeringRun run)
+    {
+        if (Current(run) == null) return;
+        foreach (var e in run.Evidence.Where(e => e.Steps != null && e.TreeId.Length > 0))
+        {
+            if (!e.Steps!.Any(s => AcceptanceRules.Shown(s.Origin?.Behaviour.State))) continue;
+            var fact = Verdict(run, e.TreeId, e.AttemptId?.StartsWith("landing:", StringComparison.Ordinal) == true ? BehaviourRole.Landing : RoleOf(run))!.Fact;
+            if (AcceptanceRules.Shown(fact.State)) continue;
+            foreach (var s in e.Steps!.Where(s => AcceptanceRules.Shown(s.Origin?.Behaviour.State))) s.Origin = s.Origin! with { Behaviour = fact };
+        }
+        foreach (var l in run.Landings.Where(l => l is { Commit: not null, Tree: not null } && AcceptanceRules.Shown(l.Behaviour)))
+        {
+            if (Verdict(run, l.Tree, l.Commit == l.Result ? RoleOf(run) : BehaviourRole.Landing) is not { } now || AcceptanceRules.Shown(now.State)) continue;
+            (l.Behaviour, l.BehaviourWhy) = (now.State, now.Why);
+            if (l.Label == ResultLabel.Verified) (l.Label, l.NotVerifiedWhy) = (l.Commit == l.Result ? ResultLabel.ChecksPassed : null, l.Commit == l.Result ? l.NotVerifiedWhy : EngineeringCombined.Unverified(run, l));
+        }
     }
 
     /// <summary>
@@ -282,17 +310,9 @@ internal static class EngineeringBehaviour
         BehaviourRole.Base => "the commit the run started from", BehaviourRole.Repaired => "the mended result", BehaviourRole.Landing => "what would land on your branch", _ => "the result",
     };
 
-    private static string OutcomeText(BehaviourEvidence e) => e.Outcome switch
-    {
-        BehaviourOutcome.Passed => "every example held",
-        BehaviourOutcome.FailedExpectation => $"the example \"{e.Example}\" didn't hold",
-        // A go that never got to the commit's files ran no evaluator: said as that.
-        _ => (Unread(e) ? "the examples couldn't be applied" : "the evaluator didn't get as far as an example") + (e.Message is { Length: > 0 } m ? $" ({m.TrimEnd('.')})" : ""),
-    };
-
-    /// <summary>One application in a line, for the person.</summary>
+    /// <summary>One application in a line, for the person: where it was applied, and what it came to as <see cref="ExampleTally"/> counts and words it.</summary>
     public static string Line(EngineeringRun run, BehaviourEvidence e) =>
-        $"Version {e.Version} on {RoleText(e.Role)} ({e.Commit[..Math.Min(10, e.Commit.Length)]}): {OutcomeText(e)}."
+        $"Version {e.Version} on {RoleText(e.Role)} ({e.Commit[..Math.Min(10, e.Commit.Length)]}): {ExampleTally.Of(e).Text}"
         + (Current(run) is not { } set || AcceptanceRules.Counts(set, e) ? "" : e.Identity != set.Identity ? " Made with other examples or another evaluator: not counted." : " Made under another version of the examples: not counted.");
 
     /// <summary>What a go flagged in the work's own tests, as the window, the lead's tools and the record list it. Null when the diff wasn't read.</summary>
@@ -310,7 +330,9 @@ internal static class EngineeringBehaviour
     /// The run's kept examples as the window, the lead's tools and the record all carry them: the version the result
     /// is held to with its identity, kind, command, examples and files; the earlier versions, which stay; what they
     /// show of the result now and what is still to be run; and each time one was applied, with whether it counts.
-    /// Null for a run that keeps none.
+    /// What the evaluator reported of the examples one by one is carried as <see cref="ExampleTally"/> made it, in
+    /// numbers and as its one text: for the result ("tally", with "reportLine" as the line that says it) and for
+    /// each application ("tally" in each of "applied"). Null for a run that keeps none.
     /// </summary>
     /// <param name="digest">For the record: gives a digest of what was printed, by its reference.</param>
     public static JsonObject? Json(EngineeringRun run, Func<string?, string?>? digest = null)
@@ -328,13 +350,15 @@ internal static class EngineeringBehaviour
             ["earlier"] = new JsonArray([.. run.Acceptance.Where(s => s != set).Select(s => (JsonNode)new JsonObject { ["version"] = s.Version, ["identity"] = s.Identity, ["kind"] = s.Kind, ["keptAt"] = s.At.ToString("o"), ["why"] = s.Why })]),
             // What they show of the result as it is: null while there is no result to ask it of.
             ["state"] = result?.State, ["stateText"] = result == null ? null : StateText(result.State), ["said"] = result?.Why,
+            // What the go the result's examples rest on came to, counted: null while they haven't been applied to it as they are.
+            ["tally"] = result?.Tally?.ToJson(), ["reportLine"] = ReportLine(result),
             ["stillToRun"] = new JsonArray([.. Needed(run).Select(n => (JsonNode)new JsonObject { ["commit"] = n.Commit, ["on"] = n.Role })]),
             ["applied"] = new JsonArray([.. run.Behaviour.Select(e =>
             {
                 var o = new JsonObject
                 {
                     ["version"] = e.Version, ["identity"] = e.Identity, ["counts"] = AcceptanceRules.Counts(set, e), ["commit"] = e.Commit, ["tree"] = e.Tree, ["on"] = e.Role, ["outcome"] = e.Outcome, ["exitCode"] = e.ExitCode,
-                    ["example"] = e.Example, ["message"] = e.Message, ["output"] = e.LogRef, ["at"] = e.At.ToString("o"), ["text"] = Line(run, e),
+                    ["example"] = e.Example, ["message"] = e.Message, ["output"] = e.LogRef, ["at"] = e.At.ToString("o"), ["tally"] = ExampleTally.Of(e).ToJson(), ["text"] = Line(run, e),
                 };
                 if (digest != null) o["outputDigest"] = digest(e.LogRef);
                 return (JsonNode)o;
@@ -343,6 +367,12 @@ internal static class EngineeringBehaviour
         };
     }
 
+    /// <summary>
+    /// The line that says what the evaluator reported on the result, as the window and the record's text show it
+    /// under what the examples are said to show: null while they haven't been applied to the result as they are.
+    /// </summary>
+    public static string? ReportLine(BehaviourVerdict? result) => result?.Tally is { } tally ? "What the evaluator reported on the result: " + tally.Text : null;
+
     /// <summary>The same for a person to read: a few lines for the Run panel and the record's text. Empty for a run that keeps none.</summary>
     public static string Text(EngineeringRun run)
     {
@@ -350,7 +380,7 @@ internal static class EngineeringBehaviour
         var result = Result(run);
         return $"Version {set.Version} ({set.Identity}), for {KindText(set.Kind)}: {string.Join("; ", set.Examples.Select(x => x.Expected.Length > 0 ? $"\"{x.Name}\" ({x.Expected})" : $"\"{x.Name}\""))}."
             + (run.Acceptance.Count > 1 ? $" Earlier versions kept: {string.Join(", ", run.Acceptance.Where(s => s != set).Select(s => s.Version))}." : "")
-            + (result != null ? $"\n\nOf the result: {StateText(result.State)}. {result.Why}" : "")
+            + (result != null ? $"\n\nOf the result: {StateText(result.State)}. {result.Why}" + (ReportLine(result) is { } line ? " " + line : "") : "")
             + string.Concat(run.Behaviour.Select(e => "\n- " + Line(run, e)))
             + "\n\n" + Protection;
     }
@@ -359,8 +389,8 @@ internal static class EngineeringBehaviour
 
     /// <summary>
     /// The examples as the window sends them, with a new run or as a new version: the kind (<c>acceptanceKind</c>),
-    /// the evaluator's command as one line (<c>acceptanceCommand</c>; "{checkout}" stands for the folder judged and
-    /// "{evaluator}" for the folder the kept files are in), the files to keep a line each (<c>acceptanceFiles</c>),
+    /// the evaluator's command as one line (<c>acceptanceCommand</c>; "{checkout}" stands for the folder judged,
+    /// "{evaluator}" for the folder the kept files are in and "{report}" for the file it reports each example in), the files to keep a line each (<c>acceptanceFiles</c>),
     /// the examples a line each as "name: what is expected" (<c>acceptanceExamples</c>), how long the evaluator may
     /// take (<c>acceptanceSeconds</c>) and, for a new version, why (<c>acceptanceWhy</c>). What isn't sent is taken
     /// from <paramref name="current"/> when there is one. Null when nothing of it is sent: the run then has no
@@ -441,7 +471,7 @@ internal sealed class BehaviourRunner(EngineeringStore store, string? temp = nul
             var written = read.Ok ? await GitService.RunAsync(repo, ["checkout-index", "-a", "-u"], environment: env, timeout: TimeSpan.FromMinutes(10), ct: ct) : read;
             if (!written.Ok) return Not("The commit's files couldn't be written out to apply the examples to: " + written.Error.Trim().TrimEnd('.') + ".");
             copied = true;
-            return await new EvaluatorRunner(store, Sets).RunAsync(run.RunId, set, folder, commit, tree, role, ct);
+            return await new EvaluatorRunner(store, Sets, temp: temp).RunAsync(run.RunId, set, folder, commit, tree, role, ct);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

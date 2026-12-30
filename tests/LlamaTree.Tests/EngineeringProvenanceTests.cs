@@ -432,7 +432,8 @@ public class EngineeringProvenanceTests
         [new AcceptanceExample("adjacent", "9-10 and 10-11 don't overlap")], [], new string('e', 64), examples.PadRight(64, '0'), T0);
 
     private static BehaviourEvidence Applied(AcceptanceSet set, string outcome) =>
-        new(set.Version, set.Identity, "candidate", "tree-candidate", BehaviourRole.Candidate, outcome, outcome == BehaviourOutcome.Passed ? 0 : 1, outcome == BehaviourOutcome.Passed ? null : "adjacent", outcome == BehaviourOutcome.Passed ? null : "adjacent", "log", T0);
+        new(set.Version, set.Identity, "candidate", "tree-candidate", BehaviourRole.Candidate, outcome, outcome == BehaviourOutcome.Passed ? 0 : 1, outcome == BehaviourOutcome.Passed ? null : "adjacent", outcome == BehaviourOutcome.Passed ? null : "adjacent", "log", T0,
+            outcome == BehaviourOutcome.Passed ? ExampleReport.AllHeld(set) : null);   // a pass is every example reported as holding
 
     [Fact]
     public void A_failed_check_accepted_while_the_run_kept_no_examples_doesnt_cover_the_first_examples_it_is_given_when_the_result_fails_them()
@@ -805,7 +806,8 @@ public class EngineeringProvenanceTests
         var set = new AcceptanceSet(1, AcceptanceKind.Feature, "base", new EvaluatorCommand("python", ["{evaluator}/acceptance.py", "{checkout}"]), [new AcceptanceExample("adjacent", "")], [],
             "e1".PadRight(64, '0'), "x1".PadRight(64, '0'), T0);
         BehaviourEvidence Applied(string commit, string tree, string role, string outcome) => new(set.Version, set.Identity, commit, tree, role, outcome, outcome == BehaviourOutcome.Passed ? 0 : null, null,
-            outcome == BehaviourOutcome.Passed ? null : "That commit couldn't be read.", outcome == BehaviourOutcome.Passed ? "log" : null, T0);
+            outcome == BehaviourOutcome.Passed ? null : "That commit couldn't be read.", outcome == BehaviourOutcome.Passed ? "log" : null, T0,
+            outcome == BehaviourOutcome.Passed ? ExampleReport.AllHeld(set) : null);   // a pass is every example reported as holding
         run.Acceptance.Add(set);
         run.Behaviour.Add(Applied("candidate", "tree-candidate", BehaviourRole.Candidate, BehaviourOutcome.Passed));
         EngineeringBehaviour.Stamp(run);
@@ -850,6 +852,68 @@ public class EngineeringProvenanceTests
             Assert.Contains("the examples you gave for this run aren't shown to hold on it: Version 1 of the examples couldn't be applied to this commit", l.NotVerifiedWhy);
         });
         Assert.Equal(ResultLabel.Verified, ResultDecision.Of(now).Label);   // and the run's own result is what it was
+    }
+
+    /// <summary>
+    /// A run kept by a LlamaTree before examples were reported one by one: what a check against the branch combined
+    /// has the result's very files, was reviewed clean and is kept as verified with the examples "shown" on it, by an
+    /// evaluator that ended with 0. The file holds no report of that go. Opened, the go is an evaluator that ended
+    /// well and reported nothing, so nothing kept as shown by it stays so: not the go at landing that is the one to
+    /// take, and not one that another has taken the place of either, which is otherwise left as it was kept.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Opening_a_kept_run_whose_examples_were_shown_by_an_evaluator_that_only_ended_well_leaves_no_go_at_landing_shown_or_verified_by_them(bool superseded)
+    {
+        using var temp = new TempFolder();
+        var (s, run) = AtLanding();
+        var set = new AcceptanceSet(1, AcceptanceKind.Feature, "base", new EvaluatorCommand("python", ["{evaluator}/acceptance.py", "{checkout}"]), [new AcceptanceExample("adjacent", ""), new AcceptanceExample("contained", "")], [],
+            "e1".PadRight(64, '0'), "x1".PadRight(64, '0'), T0);
+        run.Acceptance.Add(set);
+        run.Behaviour.Add(new BehaviourEvidence(set.Version, set.Identity, "candidate", "tree-candidate", BehaviourRole.Candidate, BehaviourOutcome.Passed, 0, null, null, "log", T0, ExampleReport.AllHeld(set)));
+        EngineeringBehaviour.Stamp(run);
+        var combined = Combined();
+        combined.Tree = "tree-candidate";
+        Ok(s.Apply(run, new RecordLanding(combined, [Made(run, CheckPurpose.Landing, "landed", "tree-candidate", "e-landed")]), T0));
+        var first = run.Landings[^1];
+        ReviewCombined(run, first);
+        Ok(s.Apply(run, new Tick(), T0));
+        if (superseded)
+        {
+            Ok(s.Apply(run, new OfferLanding("l2", "candidate", "main", "tip2"), T0.AddMinutes(5)));
+            var second = Combined();
+            (second.Id, second.Tip, second.Commit, second.Tree) = ("l2", "tip2", "landed2", "tree-landed2");
+            Ok(s.Apply(run, new RecordLanding(second, [Made(run, CheckPurpose.Landing, "landed2", "tree-landed2", "e-landed2")]), T0.AddMinutes(5)));
+        }
+        // The control: with every example reported as holding it is verified, and opens as it was kept.
+        Assert.Equal((OriginState.Shown, ResultLabel.Verified, ResultLabel.Verified), (first.Behaviour, first.Label, ResultDecision.Of(run).Label));
+        var reported = Path.Combine(temp.Path, "reported");
+        new EngineeringStore(reported).Save(run);
+        var (same, _, _, _) = await OpenedInFullAsync(reported, 0);
+        Assert.Equal((OriginState.Shown, ResultLabel.Verified), (same.Behaviour, same.Label));
+
+        // As the earlier LlamaTree left it: the go "passed", with nothing of a report.
+        var folder = Path.Combine(temp.Path, "kept");
+        var store = new EngineeringStore(folder);
+        store.Save(run);
+        var node = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(store.PathOf(run.RunId)))!;
+        Assert.Equal("passed", node["behaviour"]![0]!["outcome"]!.GetValue<string>());
+        Assert.True(node["behaviour"]![0]!.AsObject().Remove("report"));
+        Assert.Equal((OriginState.Shown, ResultLabel.Verified), (node["landings"]![0]!["behaviour"]!.GetValue<string>(), node["landings"]![0]!["label"]!.GetValue<string>()));
+        File.WriteAllText(store.PathOf(run.RunId), node.ToJsonString());
+
+        var (opened, later, kept, now) = await OpenedInFullAsync(folder, 0);
+        Assert.Equal(BehaviourOutcome.EndedWell, Assert.Single(now.Behaviour).Outcome);
+        Assert.All(new[] { opened, later, kept }, l =>
+        {
+            Assert.True((l.Label, l.Behaviour) == (null, OriginState.NotShown), $"called {l.Label ?? "nothing"} with the examples {l.Behaviour} on it");
+            Assert.StartsWith(ExampleTally.Unreported, l.BehaviourWhy);
+            Assert.Contains("the examples you gave for this run aren't shown to hold on it: " + ExampleTally.Unreported, l.NotVerifiedWhy);
+        });
+        Assert.Equal((ResultLabel.ChecksPassed, OriginState.NotShown), (ResultDecision.Of(now).Label, ResultDecision.Of(now).Behaviour));
+        Assert.DoesNotContain(now.Landings, l => l.Label == ResultLabel.Verified || l.Behaviour == OriginState.Shown);
+        Assert.DoesNotContain(now.Evidence.SelectMany(e => e.Steps ?? []), step => step.Origin?.Behaviour.State == OriginState.Shown);
     }
 
     [Fact]

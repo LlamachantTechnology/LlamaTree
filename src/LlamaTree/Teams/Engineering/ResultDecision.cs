@@ -91,7 +91,7 @@ internal sealed record AcceptedException(string TaskId, string Title, string Kin
 /// <param name="Notes">What keeps it short of verified, or limits what it says, a line each, in words for the person.</param>
 internal sealed record ResultDecision(string Status, string Label, string? Commit, string? Tree, string Checks, string Coverage, string Reviews,
     IReadOnlyList<ReviewDecision> Review, IReadOnlyList<AcceptedException> Exceptions, IReadOnlyList<string> Evidence, int? PolicyVersion, IReadOnlyList<string> Notes,
-    string Behaviour = OriginState.NotApplicable, string? BehaviourWhy = null, string Origin = OriginState.NotApplicable, string? OriginWhy = null)
+    string Behaviour = OriginState.NotApplicable, string? BehaviourWhy = null, string Origin = OriginState.NotApplicable, string? OriginWhy = null, ExampleTally? Examples = null)
 {
     // Origin: the weakest grade (an OriginGrade) among the steps that run tests in the passes this rests on, the only
     // one that can stand behind "Verified" being strict; "not-applicable" where the checks didn't pass or no step runs
@@ -204,7 +204,7 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
         var label = !has ? ResultLabel.None
             : exceptions.Count > 0 ? ResultLabel.Accepted
             // Verified only on complete evidence: every test by name, and every step that runs tests strict in where its tests took their code from.
-            : checks == CheckFact.Passed && coverage == TestCoverage.Identities && origin == OriginGrade.Strict && reviews == ReviewFact.Clean && behaviour is OriginState.Shown or OriginState.NotApplicable ? ResultLabel.Verified
+            : checks == CheckFact.Passed && coverage == TestCoverage.Identities && origin == OriginGrade.Strict && reviews == ReviewFact.Clean && AcceptanceRules.AllowsVerified(behaviour) ? ResultLabel.Verified
             : ResultLabel.ChecksPassed;
 
         if (has)
@@ -228,7 +228,7 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
 
         var used = results.OfType<EngineeringEvidence>().ToList();
         return new ResultDecision(status, label, has ? candidate : null, has ? used.LastOrDefault(e => e.TreeId.Length > 0)?.TreeId : null, checks, coverage, reviews, review, exceptions,
-            [.. used.Select(e => e.EvidenceId)], used.Count > 0 ? used.Min(e => e.PolicyVersion) : null, notes, behaviour, examples?.Why, origin, originWhy);
+            [.. used.Select(e => e.EvidenceId)], used.Count > 0 ? used.Min(e => e.PolicyVersion) : null, notes, behaviour, examples?.Why, origin, originWhy, examples?.Tally);
     }
 
     /// <summary>What begins the line that says why checks that passed aren't strict evidence, wherever the result's notes are shown.</summary>
@@ -273,7 +273,7 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
             ["task"] = x.TaskId, ["title"] = x.Title, ["kind"] = x.Kind, ["reason"] = x.Reason, ["for"] = x.For?.ToJson(), ["at"] = x.At?.ToString("o"),
         })]),
         ["evidence"] = new JsonArray([.. Evidence.Select(e => (JsonNode)e)]),
-        ["behaviour"] = Behaviour, ["behaviourText"] = BehaviourText, ["behaviourWhy"] = BehaviourWhy,
+        ["behaviour"] = Behaviour, ["behaviourText"] = BehaviourText, ["behaviourWhy"] = BehaviourWhy, ["tally"] = Examples?.ToJson(),
         // Where the tests took their code from, at its weakest: only "strict" can stand behind "verified".
         ["origin"] = Origin, ["originWhy"] = OriginWhy,
         ["policyVersion"] = PolicyVersion,

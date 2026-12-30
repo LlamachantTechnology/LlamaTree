@@ -96,7 +96,7 @@ internal static class RecordParts
             if (r.State is ReviewFact.GuardMissing or ReviewFact.GuardWaived) missing.Add(("reviews", "A review was made by a session started without the guard its role requires: it found nothing, and wasn't held to reading."));
         }
         if (run.Acceptance.Count == 0) missing.Add(("what was asked", "No examples were given for the run: only the project's own checks say what the result does."));
-        else if (decision.Behaviour != OriginState.Shown) missing.Add(("what was asked", $"The examples given for the run don't show that the result does what was asked ({decision.BehaviourText}){(decision.BehaviourWhy != null ? ": " + decision.BehaviourWhy : ".")}"));
+        else if (!AcceptanceRules.Shown(decision.Behaviour)) missing.Add(("what was asked", $"The examples given for the run don't show that the result does what was asked ({decision.BehaviourText}){(decision.BehaviourWhy != null ? ": " + decision.BehaviourWhy : ".")}"));
         foreach (var p in run.Preflight?.Checks ?? [])
             if (p.Unavailable != null) missing.Add(("the starting commit", $"The checks \"{p.ProfileId}\" couldn't be tried on the commit the run started from: {p.Unavailable}"));
         if (run.Preflight == null && run.Evidence.Count > 0) missing.Add(("the starting commit", "What the checks came to on the commit the run started from isn't kept."));

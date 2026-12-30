@@ -416,8 +416,25 @@
     return ['Not offered', 'danger'];
   }
 
+  /**
+   * What the window says of the person's examples under the run's result: lines, as the host worded them, never
+   * worked out here. acceptance is run.acceptance as the host gives it (EngineeringBehaviour.Json); notes are the
+   * decision's notes, already shown beside this. The first line is what the examples are said to show of the result
+   * and why; it is left out when a note already says that. The second is what the evaluator reported there, counted
+   * ("1 of 2 reported: …", or that it ended well and did not report each example): always shown once there is one,
+   * so that examples said to hold are seen to rest on a report of each. Empty for a run with no examples, or none
+   * applied to the result yet.
+   */
+  function examplesLines(acceptance, notes) {
+    if (!acceptance || typeof acceptance.said !== 'string') return [];
+    const lines = [];
+    if (!(notes || []).some((n) => typeof n === 'string' && n.includes(acceptance.said))) lines.push(`The examples you gave: ${acceptance.stateText}. ${acceptance.said}`);
+    if (typeof acceptance.reportLine === 'string') lines.push(acceptance.reportLine);
+    return lines;
+  }
+
   const api = {
-    landingBadge,
+    landingBadge, examplesLines,
     newId, newRow, rowsFromLines, rowsFromProfile, untouched, splitRow, edit, move, remove, clearSettings, takeSuggestion, sentRow, sentRows, described, requests, fillAround,
     startMessage, constraintState, defaults, limit, limitsState, startState, concurrency, modes, defaultMode, modeState, independentState, budgetLimits, budgetState, budgetFields, raiseBudgetMessage, raiseBudgetLabels,
   };

@@ -6330,9 +6330,9 @@ function showStartRunDialog(s) {
     field('What the checks can’t share', shared, 'Optional. If two goes at these checks at once would get in each other’s way (one database, one port), name each such thing, with commas between. A go waits its turn for each, whichever run it is for. Leave empty and goes may overlap.'),
     h('div', { class: 'help' }, 'Examples of your own (optional). The result is held to them besides its own tests: LlamaTree keeps them and the program that judges them in its own folder, outside the repository and every worktree, and runs that program itself on the commit the run starts from and on each result. Leave the three boxes empty for a run without them.'),
     field('The examples are for', exampleKind),
-    field('Command that judges them', exampleCommand, 'One command, run by LlamaTree in a clean copy. {checkout} stands for the folder of the commit being judged, {evaluator} for the folder the kept files are in. It ends well when every example holds; when one doesn’t, it prints which.'),
+    field('Command that judges them', exampleCommand, 'One command, run by LlamaTree in a clean copy. {checkout} stands for the folder of the commit being judged, {evaluator} for the folder the kept files are in, {report} for a file LlamaTree makes room for each time. The command writes “llamatree-examples 1” to that file, then a line for each example: “held NAME” or “failed NAME”. The examples are shown to hold only when every one of them is reported as held; a command that only ends well shows nothing of them.'),
     field('Files to keep with them', exampleFiles, 'A line each, from this session’s folder or by full path: the program that judges, and anything it reads. They are copied as they are now.'),
-    field('Examples', examples, 'A line each: the name the command prints when the example doesn’t hold, a colon, and what is expected.'),
+    field('Examples', examples, 'A line each: the name the command reports the example by, a colon, and what is expected.'),
     h('label', { class: 'help run-left', title: 'A writer that has handed a task in keeps its session. With this ticked, it is told when another task is ready and takes it itself; one nobody takes in ten minutes is given out as usual.' }, choose, ' Writers take their next task themselves'),
     h('div', { class: 'help' }, 'Other limits: up to 12 tasks (time waiting for you is not counted against a task), two tries at mending a result that fails, and three changes of plan.'),
     error,
@@ -6529,6 +6529,8 @@ function showRunDialog(s) {
         run.decision.exceptions.map((x) => h('div', { class: 'help' }, `Accepted as it is: ${x.title}: ${x.reason}`,
           x.for && ` (accepted for ${short(x.for.candidate)}${x.for.evidence ? ', the checks’ results ' + x.for.evidence : ''}${x.for.reviewAttempt ? ', the review ' + x.for.reviewAttempt : ''})`)),
         run.decision.notes.filter((n) => !n.startsWith('Accepted as it is:')).map((n) => h('div', { class: 'help' }, n)),
+        // The person's examples: what they are said to show, and what the evaluator reported of each, in the host's words (engineering-checks.js, examplesLines).
+        EngineeringChecks.examplesLines(run.acceptance, run.decision.notes).map((line) => h('div', { class: 'help' }, line)),
         'The result is commit ', h('code', {}, run.candidate.slice(0, 12)), ', kept in this repository and on no branch of yours.',
         // One command or none. While a check against the branch is under way, after one failed, and when what one came to
         // couldn't be kept, nothing is offered (run.take.withheld says why): what was shown before was for the branch as it was.

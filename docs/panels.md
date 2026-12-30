@@ -61,8 +61,8 @@ The tab's badge says where the run stands:
 
 - **n working**: that many tasks are under way.
 - **Your decision**: a question is waiting for your answer, or something failed or was found that is yours to settle.
-- **Verified**: the checks passed with every test known by name, every check that runs tests was seen to load the result's own build, every review asked for is clean, each of the result as it is, and any examples you gave hold on it.
-- **Checks passed**: the checks passed and something keeps it short of verified. The panel's first item says what: no review was requested, a review whose required guard is missing, tests known only by number, tests not seen to load the result's own build, commands none of which runs tests, or examples of yours not shown to hold.
+- **Verified**: the checks passed with every test known by name, every check that runs tests was seen to load the result's own build, every review asked for is clean, each of the result as it is, and any examples you gave are each reported as holding on it by your evaluator.
+- **Checks passed**: the checks passed and something keeps it short of verified. The panel's first item says what: no review was requested, a review whose required guard is missing, tests known only by number, tests not seen to load the result's own build, commands none of which runs tests, or examples of yours not shown to hold (an evaluator that only ended well, or reported some of them, shows none).
 - **No checks agreed**: the run is over and has no check with a command in it, so nothing passed.
 - **Accepted as it is**: you accepted a failed check or a finding, and the result is not verified.
 - **Held**: LlamaTree couldn't save the run when it opened it again. Nothing is given out, taken or decided until it can; **Try again** is in the run's dialog.

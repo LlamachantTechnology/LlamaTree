@@ -98,6 +98,8 @@ internal sealed partial class EngineeringStore(string dataFolder)
                 Unnoted(run, path);
                 // What the latest go at landing is called is said by the rules as they are now, not as it was kept (in memory, as
                 // the rest). The goes before it are history, and stay as they were kept; nothing is made up for any of them.
+                // And nothing in it is still said to be shown by the examples that isn't, by what is kept of applying them, as that is read now.
+                EngineeringBehaviour.Opened(run);
                 EngineeringCombined.Sync(run, opened: true);
                 runs.Add(run);
             }

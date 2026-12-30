@@ -247,8 +247,14 @@ internal static class OriginRules
     /// file that reads one of those names was settled on its own default while the build had the runner's value,
     /// and a step could be strict though the work changed a file of an application its tests never loaded. A step
     /// graded strict under 22 may rest on that, with nothing kept that tells: read as earlier rules' too.
+    /// 24: the person's examples are shown to hold only by an evaluator that reported every one of them as holding,
+    /// each by its name (<see cref="ExampleReports"/>). Under 23 an evaluator that ended with 0 was every example
+    /// holding, however many of them it tried, and a result could be verified on examples nothing had looked at. What
+    /// was kept of such a go is read as an evaluator that ended well and reported nothing
+    /// (<see cref="BehaviourOutcome.EndedWell"/>), by what it holds; and a pass of the checks under 23 is read as
+    /// earlier rules' as with every number before.
     /// </summary>
-    public const int PolicyVersion = 23;
+    public const int PolicyVersion = 24;
 
     public static string Grade(StepOrigin o)
     {

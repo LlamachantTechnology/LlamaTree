@@ -478,3 +478,23 @@ test('the boxes that raise a reached budget say they are the whole run\u2019s bu
   assert.doesNotMatch(app, /Token budget from now/);
   assert.match(app, /raiseBudgetLabels\.tokens/);
 });
+
+test('the person\u2019s examples are said under the result in the host\u2019s words, with what the evaluator reported of each', () => {
+  const said = 'On this tree: 1 of 2 reported: 1 held, 0 failed. Not reported: "contained". That isn\u2019t every kept example reported as holding, so they aren\u2019t said to hold.';
+  const partial = { state: 'not-shown', stateText: 'not shown', said, reportLine: 'What the evaluator reported on the result: 1 of 2 reported: 1 held, 0 failed. Not reported: "contained".' };
+  // What they show is in a note already: only what was reported is added, and it reads as 1 of 2.
+  assert.deepEqual(checks.examplesLines(partial, ['The examples you gave for this run don\u2019t show that the result does what was asked: ' + said]), [partial.reportLine]);
+  // An evaluator that only ended well is said as that, never as examples holding.
+  const unreported = { state: 'not-shown', stateText: 'not shown', said: 'x', reportLine: 'What the evaluator reported on the result: The evaluator ended well. It did not report each example.' };
+  assert.deepEqual(checks.examplesLines(unreported, []), ['The examples you gave: not shown. x', unreported.reportLine]);
+  assert.ok(checks.examplesLines(unreported, []).every((l) => !/\bhold\b|held/.test(l)));
+  // Shown, with no note about it: both lines, the second saying that each was reported.
+  const whole = { state: 'shown', stateText: 'shown', said: 'All 2 kept examples hold on this tree.', reportLine: 'What the evaluator reported on the result: 2 of 2 reported: 2 held, 0 failed.' };
+  assert.deepEqual(checks.examplesLines(whole, ['No review requested: nobody but its writers has read the result.']), ['The examples you gave: shown. All 2 kept examples hold on this tree.', whole.reportLine]);
+  // Nothing is made up: no examples, or none applied to the result yet.
+  assert.deepEqual(checks.examplesLines(null, []), []);
+  assert.deepEqual(checks.examplesLines(undefined, undefined), []);
+  assert.deepEqual(checks.examplesLines({ state: null, stateText: null, said: null, reportLine: null }, []), []);
+  // Said without a report line while the examples as they are haven't been applied to the result.
+  assert.deepEqual(checks.examplesLines({ state: 'not-shown', stateText: 'not shown', said: 'Version 2 of the examples hasn\u2019t been applied to this tree.', reportLine: null }, []), ['The examples you gave: not shown. Version 2 of the examples hasn\u2019t been applied to this tree.']);
+});

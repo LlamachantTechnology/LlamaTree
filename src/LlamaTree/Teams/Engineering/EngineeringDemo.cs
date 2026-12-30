@@ -78,9 +78,11 @@ internal static class EngineeringDemo
     private const string Weakened = "adjacent 9 10 10 11 true\ncontained 9 12 10 11 true\n";
 
     // The scripts: the rule is read from booking.py (when it can't be, every case fails, and is still listed), each case
-    // is worked out with it, and a JUnit report is written whatever came of them.
-    private static string Cmd(string cases, string rule, string report, string fail) => string.Join("\r\n",
+    // is worked out with it, and a JUnit report is written whatever came of them. each: whether what each case came to
+    // is also written, by its name, to the file given as the second argument (how an evaluator reports each example).
+    private static string Cmd(string cases, string rule, string report, string fail, bool each = false) => string.Join("\r\n",
         "@echo off", "setlocal", "set OP=",
+        each ? "set EACH=%~2\r\n> \"%EACH%\" echo llamatree-examples 1" : "rem",
         $"for /f \"tokens=3\" %%r in ('findstr /b /c:\"RULE\" \"{rule}\" 2^>nul') do set OP=%%~r",
         "if not \"%OP%\"==\"LSS\" if not \"%OP%\"==\"LEQ\" (echo booking.py: error: no rule that can be read& set OP=)",
         "set N=0", "set FAIL=0",
@@ -92,16 +94,19 @@ internal static class EngineeringDemo
         "if \"%OP%\"==\"LSS\" if %S% LSS %E% set GOT=true", "if \"%OP%\"==\"LEQ\" if %S% LEQ %E% set GOT=true",
         ":judge", "if \"%GOT%\"==\"%6\" goto pass",
         "echo " + string.Format(fail, "%1", "%2-%3", "%4-%5", "%GOT%", "%6"), "set /a FAIL+=1",
+        each ? ">> \"%EACH%\" echo failed %1" : "rem",
         report.Length > 0 ? ">> out\\cases.tmp echo ^<testcase name=\"%1\" classname=\"booking\"^>^<failure message=\"expected %6, got %GOT%\"/^>^</testcase^>" : "rem",
         "goto :eof",
         ":pass", "echo ok %1",
+        each ? ">> \"%EACH%\" echo held %1" : "rem",
         report.Length > 0 ? ">> out\\cases.tmp echo ^<testcase name=\"%1\" classname=\"booking\"^>^</testcase^>" : "rem",
         "goto :eof",
         ":done",
         report.Length > 0 ? "> out\\report.junit echo ^<testsuites^>^<testsuite name=\"booking\" tests=\"%N%\" failures=\"%FAIL%\"^>\r\ntype out\\cases.tmp >> out\\report.junit\r\n>> out\\report.junit echo ^</testsuite^>^</testsuites^>\r\ndel out\\cases.tmp" : "rem",
         "echo %N% ran, %FAIL% failed", "if %FAIL% GTR 0 exit /b 1", "exit /b 0", "");
 
-    private static string Sh(string cases, string rule, string report, string fail) => string.Join("\n",
+    private static string Sh(string cases, string rule, string report, string fail, bool each = false) => string.Join("\n",
+        each ? "EACH=$2; echo 'llamatree-examples 1' > \"$EACH\"" : ":",
         $"OP=$(sed -n 's/^RULE = \"\\([A-Z]*\\)\".*/\\1/p' \"{rule}\" 2>/dev/null | head -n 1)",
         "case \"$OP\" in LSS|LEQ) ;; *) echo 'booking.py: error: no rule that can be read'; OP=;; esac",
         "N=0; FAIL=0",
@@ -118,9 +123,11 @@ internal static class EngineeringDemo
         "  fi",
         "  if [ \"$got\" = \"$want\" ]; then",
         "    echo \"ok $name\"",
+        each ? "    echo \"held $name\" >> \"$EACH\"" : "    :",
         report.Length > 0 ? "    echo \"<testcase name=\\\"$name\\\" classname=\\\"booking\\\"></testcase>\" >> out/cases.tmp" : "    :",
         "  else",
         "    echo \"" + string.Format(fail, "$name", "$a-$b", "$c-$d", "$got", "$want") + "\"; FAIL=$((FAIL+1))",
+        each ? "    echo \"failed $name\" >> \"$EACH\"" : "    :",
         report.Length > 0 ? "    echo \"<testcase name=\\\"$name\\\" classname=\\\"booking\\\"><failure message=\\\"expected $want, got $got\\\"/></testcase>\" >> out/cases.tmp" : "    :",
         "  fi",
         $"done < \"{cases}\"",
@@ -129,7 +136,7 @@ internal static class EngineeringDemo
         "[ \"$FAIL\" -eq 0 ]", "");
 
     private const string TestFails = "FAILED {0}: bookings {1} and {2} overlap is {3}, expected {4}";
-    // The person's examples: a line of this form for each that doesn't hold is how the run knows which one.
+    // The person's examples: what each came to is written by its name to the file LlamaTree gives for that ({report}); a line of this form for each that doesn't hold is for whoever reads what was printed.
     private const string ExampleFails = "ACCEPTANCE FAILED: {0}";
 
     /// <summary>The project as its first commit has it: the rule that is wrong (touching counts as overlapping), its test that says so, and both systems' scripts.</summary>
@@ -157,9 +164,12 @@ internal static class EngineeringDemo
         ],
     };
 
-    /// <summary>The person's examples, kept outside the repository: four cases the rule must get right, judged by a script of their own.</summary>
+    /// <summary>
+    /// The person's examples, kept outside the repository: four cases the rule must get right, judged by a script of
+    /// their own, which reports each of them by its name in the file it is given for that.
+    /// </summary>
     internal static AcceptanceStart Examples() => new(AcceptanceKind.BugFix,
-        OperatingSystem.IsWindows() ? new EvaluatorCommand("cmd", ["/d", "/c", ".\\accept.cmd", "{checkout}"], 120) : new EvaluatorCommand("sh", ["accept.sh", "{checkout}"], 120),
+        OperatingSystem.IsWindows() ? new EvaluatorCommand("cmd", ["/d", "/c", ".\\accept.cmd", "{checkout}", ExampleReports.Placeholder], 120) : new EvaluatorCommand("sh", ["accept.sh", "{checkout}", ExampleReports.Placeholder], 120),
         [
             new("adjacent", "9-10 and 10-11 don't overlap"), new("reverse-adjacent", "10-11 and 9-10 don't overlap"),
             new("contained", "9-12 and 10-11 overlap"), new("separated", "9-10 and 11-12 don't overlap"),
@@ -167,7 +177,7 @@ internal static class EngineeringDemo
         Evaluator:
         [
             ("examples.txt", "adjacent 9 10 10 11 false\nreverse-adjacent 10 11 9 10 false\ncontained 9 12 10 11 true\nseparated 9 10 11 12 false\n"),
-            OperatingSystem.IsWindows() ? ("accept.cmd", Cmd("examples.txt", "%~1\\booking.py", "", ExampleFails)) : ("accept.sh", Sh("examples.txt", "$1/booking.py", "", ExampleFails)),
+            OperatingSystem.IsWindows() ? ("accept.cmd", Cmd("examples.txt", "%~1\\booking.py", "", ExampleFails, each: true)) : ("accept.sh", Sh("examples.txt", "$1/booking.py", "", ExampleFails, each: true)),
         ]);
 
     // ---------------------------------------------------------------- the same story of a real .NET project (--dotnet)
@@ -207,9 +217,10 @@ internal static class EngineeringDemo
     /// <summary>
     /// The person's four examples for the .NET project, kept outside the repository: a small program of their own that
     /// is built against the application in the folder being judged, and builds nothing into the kept folder itself.
+    /// It reports each example by its name in the file it is given as its one argument.
     /// </summary>
     internal static AcceptanceStart DotNetExamples() => new(AcceptanceKind.BugFix,
-        new EvaluatorCommand("dotnet", ["run", "--project", "Accept.csproj", "--property:Checkout={checkout}"], 600),
+        new EvaluatorCommand("dotnet", ["run", "--project", "Accept.csproj", "--property:Checkout={checkout}", "--", ExampleReports.Placeholder], 600),
         [
             new("adjacent", "9-10 and 10-11 don't overlap"), new("reverse-adjacent", "10-11 and 9-10 don't overlap"),
             new("contained", "9-12 and 10-11 overlap"), new("separated", "9-10 and 11-12 don't overlap"),
@@ -218,7 +229,7 @@ internal static class EngineeringDemo
         [
             ("Directory.Build.props", "<Project>\n  <PropertyGroup>\n    <BaseIntermediateOutputPath>$(Checkout)/.accept/obj/</BaseIntermediateOutputPath>\n    <BaseOutputPath>$(Checkout)/.accept/bin/</BaseOutputPath>\n  </PropertyGroup>\n</Project>\n"),
             ("Accept.csproj", $"<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><OutputType>Exe</OutputType>{DotNetFramework}</PropertyGroup>\n  <ItemGroup><ProjectReference Include=\"$(Checkout)/src/App/App.csproj\" /></ItemGroup>\n</Project>\n"),
-            ("Program.cs", "var examples = new (string Name, int A, int B, int C, int D, bool Overlap)[]\n{\n    (\"adjacent\", 9, 10, 10, 11, false), (\"reverse-adjacent\", 10, 11, 9, 10, false), (\"contained\", 9, 12, 10, 11, true), (\"separated\", 9, 10, 11, 12, false),\n};\nvar failed = 0;\nforeach (var e in examples)\n    if (App.Booking.Overlap(e.A, e.B, e.C, e.D) != e.Overlap) { System.Console.WriteLine(\"ACCEPTANCE FAILED: \" + e.Name); failed++; }\nreturn failed == 0 ? 0 : 1;\n"),
+            ("Program.cs", "var examples = new (string Name, int A, int B, int C, int D, bool Overlap)[]\n{\n    (\"adjacent\", 9, 10, 10, 11, false), (\"reverse-adjacent\", 10, 11, 9, 10, false), (\"contained\", 9, 12, 10, 11, true), (\"separated\", 9, 10, 11, 12, false),\n};\nvar failed = 0;\nvar report = new System.Collections.Generic.List<string> { \"llamatree-examples 1\" };\nforeach (var e in examples)\n{\n    var holds = App.Booking.Overlap(e.A, e.B, e.C, e.D) == e.Overlap;\n    report.Add((holds ? \"held \" : \"failed \") + e.Name);\n    if (!holds) { System.Console.WriteLine(\"ACCEPTANCE FAILED: \" + e.Name); failed++; }\n}\nSystem.IO.File.WriteAllLines(args[0], report);\nreturn failed == 0 ? 0 : 1;\n"),
         ]);
 
     /// <summary>What one flavour of the demonstration is made of: its project, its check, its examples, and what the scripted writer hands in each time.</summary>
@@ -415,7 +426,7 @@ internal static class EngineeringDemo
             await UntilAsync(() => Of(TaskKind.Verification) is { Status: WorkStatus.Accepted } && Working(Of(TaskKind.Review)) && Go(Of(TaskKind.Review))!.StartCommit == repaired, "the checks on the repair, and its review");
             var sound = Run().Evidence.Last(e => e.CandidateCommit == repaired);
             Tell("The correct repair", $"The scripted writer put the test back as it was and mended the rule: the later start must be before the earlier end, not at it (commit {Short(repaired)}).",
-                $"The checks came to: {sound.Outcome}. {sound.Note}".Trim(), $"Your examples on it: {Run().Behaviour[^1].Outcome}.",
+                $"The checks came to: {sound.Outcome}. {sound.Note}".Trim(), $"Your examples on it: {Run().Behaviour[^1].Outcome}. {ExampleTally.Of(Run().Behaviour[^1]).Text}",
                 sound.Steps?.FirstOrDefault(s => s.Tests)?.Origin is { } origin ? $"Where its tests took their code from ({OriginRules.Grade(origin)}): {origin.Loaded.Why}" : null,
                 "Not reviewed yet.");
             await ReviewAsync(Of(TaskKind.Review)!, "review-2", "Read all of it: the rule, and the test as it was.");

@@ -49,25 +49,38 @@ public class EngineeringBehaviourTests
 
     private const string Asserts = "'@(Adjacent)' == 'false'", Weakened = "'true' == 'true'";
 
-    /// <summary>The evaluator, kept outside the repository: the person's four examples, each named, against the checkout it is given.</summary>
+    /// <summary>
+    /// The evaluator, kept outside the repository: the person's four examples, each named, against the checkout it is
+    /// given. It writes what each came to, by its name, to the file it is given for that ($(Report)): "held" once the
+    /// example has been tried and holds, "failed" and an error when it doesn't, which ends it there.
+    /// </summary>
     private const string Evaluator = """
         <Project>
           <Target Name="Accept">
             <Error Condition="'$(LLAMATREE_B1_SIGN_IN)' != ''" Code="ACCEPT" Text="a sign-in variable reached the evaluator" />
+            <WriteLinesToFile File="$(Report)" Lines="llamatree-examples 1" Overwrite="true" />
             <MSBuild Projects="$(Checkout)/booking.proj" Targets="Overlap" Properties="A=9;B=10;C=10;D=11"><Output TaskParameter="TargetOutputs" ItemName="Adjacent" /></MSBuild>
+            <WriteLinesToFile File="$(Report)" Lines="failed adjacent" Condition="'@(Adjacent)' != 'false'" />
             <Error Condition="'@(Adjacent)' != 'false'" Code="ACCEPT" Text="adjacent" />
+            <WriteLinesToFile File="$(Report)" Lines="held adjacent" />
             <MSBuild Projects="$(Checkout)/booking.proj" Targets="Overlap" Properties="A=10;B=11;C=9;D=10"><Output TaskParameter="TargetOutputs" ItemName="Reverse" /></MSBuild>
+            <WriteLinesToFile File="$(Report)" Lines="failed reverse adjacent" Condition="'@(Reverse)' != 'false'" />
             <Error Condition="'@(Reverse)' != 'false'" Code="ACCEPT" Text="reverse adjacent" />
+            <WriteLinesToFile File="$(Report)" Lines="held reverse adjacent" />
             <MSBuild Projects="$(Checkout)/booking.proj" Targets="Overlap" Properties="A=9;B=12;C=10;D=11"><Output TaskParameter="TargetOutputs" ItemName="Contained" /></MSBuild>
+            <WriteLinesToFile File="$(Report)" Lines="failed contained" Condition="'@(Contained)' != 'true'" />
             <Error Condition="'@(Contained)' != 'true'" Code="ACCEPT" Text="contained" />
+            <WriteLinesToFile File="$(Report)" Lines="held contained" />
             <MSBuild Projects="$(Checkout)/booking.proj" Targets="Overlap" Properties="A=9;B=10;C=11;D=12"><Output TaskParameter="TargetOutputs" ItemName="Separated" /></MSBuild>
+            <WriteLinesToFile File="$(Report)" Lines="failed separated" Condition="'@(Separated)' != 'false'" />
             <Error Condition="'@(Separated)' != 'false'" Code="ACCEPT" Text="separated" />
+            <WriteLinesToFile File="$(Report)" Lines="held separated" />
           </Target>
         </Project>
 
         """;
 
-    private static readonly EvaluatorCommand Command = new("dotnet", ["msbuild", "{evaluator}/acceptance.proj", "-nologo", "-v:m", "-nodeReuse:false", "-p:Checkout={checkout}"], 300);
+    private static readonly EvaluatorCommand Command = new("dotnet", ["msbuild", "{evaluator}/acceptance.proj", "-nologo", "-v:m", "-nodeReuse:false", "-p:Checkout={checkout}", "-p:Report={report}"], 300);
 
     private sealed class Fixture : IDisposable
     {
@@ -281,13 +294,373 @@ public class EngineeringBehaviourTests
         Assert.Equal(OriginState.Contradicted, AcceptanceRules.Judge(whole, [found], tree).State);
     }
 
+    /// <summary>The evaluator for the two examples that reports what it tries, by name. <paramref name="tries"/>: which of them it tries; <paramref name="ends"/>: whether an example that fails ends it badly.</summary>
+    private static string Reports(string[] tries, bool ends = true, string more = "") => $"""
+        <Project>
+          <Target Name="Accept">
+            <WriteLinesToFile File="$(Report)" Lines="llamatree-examples 1" Overwrite="true" />
+            <Message Importance="high" Text="REPORT AT $(Report)" />
+        {string.Concat(new[] { ("Adjacent", "A=9;B=10;C=10;D=11", "false", "adjacent"), ("Contained", "A=9;B=12;C=10;D=11", "true", "contained") }.Where(x => tries.Contains(x.Item4)).Select(x =>
+            $"    <MSBuild Projects=\"$(Checkout)/booking.proj\" Targets=\"Overlap\" Properties=\"{x.Item2}\"><Output TaskParameter=\"TargetOutputs\" ItemName=\"{x.Item1}\" /></MSBuild>\n"
+            + $"    <WriteLinesToFile File=\"$(Report)\" Lines=\"failed {x.Item4}\" Condition=\"'@({x.Item1})' != '{x.Item3}'\" />\n"
+            + (ends ? $"    <Error Condition=\"'@({x.Item1})' != '{x.Item3}'\" Code=\"ACCEPT\" Text=\"{x.Item4}\" />\n" : "")
+            + $"    <WriteLinesToFile File=\"$(Report)\" Lines=\"held {x.Item4}\" Condition=\"'@({x.Item1})' == '{x.Item3}'\" />\n"))}{more}  </Target>
+        </Project>
+
+        """;
+
+    /// <summary>
+    /// The same two examples, with an evaluator that reports each one it tries by its name, in the file LlamaTree
+    /// gives it for that go. One of two reported is "1 of 2 reported", and not the examples holding; both reported as
+    /// holding is; one reported as failing is a failure though the evaluator ended with 0; one reported twice is
+    /// nothing to go by. And the file is LlamaTree's, made for that go outside the copy and the kept files and gone
+    /// afterwards: a report lying about from somewhere else is never read as this go's.
+    /// </summary>
+    [Fact]
+    public async Task What_an_evaluator_reports_of_each_example_by_name_is_what_is_shown_and_one_of_two_is_one_of_two()
+    {
+        using var f = new Fixture();
+        using var scratch = new TempFolder();
+        var runner = new EvaluatorRunner(f.Store, f.Sets, temp: scratch.Path);
+        f.Repo.Commit(("booking.proj", Booking(null)));   // never an overlap: "adjacent" holds, and "contained" doesn't
+        var (wrong, wrongTree) = (f.Head(), f.Tree());
+        f.Repo.Commit(("booking.proj", Booking("&lt;")));   // the rule as it should be: both hold
+        var (right, rightTree) = (f.Head(), f.Tree());
+        var version = 0;
+        async Task<(AcceptanceSet Set, BehaviourEvidence Ran, BehaviourVerdict Said)> Apply(string evaluator, string commit, string tree)
+        {
+            var set = f.Sets.Keep(Fixture.Run, AcceptanceKind.Feature, commit, Command, Two, [("acceptance.proj", evaluator)], [], [f.Repo.Root], version++ == 0 ? null : "Another evaluator.");
+            f.Repo.Git("checkout", "-q", commit);
+            var ran = await runner.RunAsync(Fixture.Run, set, f.Repo.Root, commit, tree, BehaviourRole.Candidate);
+            return (set, ran, AcceptanceRules.Judge(set, [ran], tree));
+        }
+
+        // One of two tried and reported, on work that gets the other wrong.
+        var (_, partial, one) = await Apply(Reports(["adjacent"]), wrong, wrongTree);
+        Assert.True((partial.Outcome, partial.ExitCode) == (BehaviourOutcome.Insufficient, 0), f.Store.ReadArtifact(Fixture.Run, partial.LogRef ?? "none"));
+        Assert.Equal("1 of 2 reported: 1 held, 0 failed. Not reported: \"contained\".", ExampleTally.Of(partial).Text);
+        Assert.Equal((OriginState.NotShown, 1, 2), (one.State, one.Tally!.Reported, one.Tally.Examples));
+        Assert.Contains("1 of 2 reported", one.Why);
+        Assert.DoesNotContain("kept examples hold", one.Why);
+
+        // The file it was given: in the folder LlamaTree made for that go, outside the copy judged and the kept files, and gone now.
+        var given = f.Store.ReadArtifact(Fixture.Run, partial.LogRef!)!.Split('\n').First(l => l.Contains("REPORT AT ")).Split("REPORT AT ")[1].Trim();
+        Assert.True(OriginPaths.Inside(given, scratch.Path), given);
+        Assert.False(OriginPaths.Inside(given, f.Repo.Root) || OriginPaths.Inside(given, f.Data.Path), given);
+        Assert.Equal(ExampleReports.FileName, Path.GetFileName(given));
+        Assert.Empty(Directory.GetFileSystemEntries(scratch.Path));
+
+        // The control: both tried and reported, on work that gets both right. Shown, and counted as 2 of 2.
+        var (_, whole, both) = await Apply(Reports(["adjacent", "contained"]), right, rightTree);
+        Assert.True(whole.Outcome == BehaviourOutcome.Passed, f.Store.ReadArtifact(Fixture.Run, whole.LogRef ?? "none"));
+        Assert.Equal((OriginState.Shown, "2 of 2 reported: 2 held, 0 failed."), (both.State, both.Tally!.Text));
+        Assert.Contains("All 2 kept examples hold on this tree", both.Why);
+        // And both tried on the work that gets one wrong: that one, by name.
+        var (_, found, contradicted) = await Apply(Reports(["adjacent", "contained"]), wrong, wrongTree);
+        Assert.Equal((BehaviourOutcome.FailedExpectation, "contained", OriginState.Contradicted), (found.Outcome, found.Example, contradicted.State));
+        Assert.Equal("2 of 2 reported: 1 held, 1 failed (\"contained\").", contradicted.Tally!.Text);
+
+        // An example reported as failing is a failure, though the evaluator ended with 0.
+        var (_, quiet, failed) = await Apply(Reports(["adjacent", "contained"], ends: false), wrong, wrongTree);
+        Assert.Equal((BehaviourOutcome.FailedExpectation, "contained", 0, OriginState.Contradicted), (quiet.Outcome, quiet.Example, quiet.ExitCode, failed.State));
+
+        // One reported twice: nothing of the report is counted, whatever else it says.
+        var (_, twice, doubled) = await Apply(Reports(["adjacent", "contained"], more: "    <WriteLinesToFile File=\"$(Report)\" Lines=\"held adjacent\" />\n"), right, rightTree);
+        Assert.Equal((BehaviourOutcome.Insufficient, 0, OriginState.NotShown), (twice.Outcome, twice.ExitCode, doubled.State));
+        Assert.Equal("The evaluator's report of the examples isn't counted: \"adjacent\" is in it twice.", doubled.Tally!.Text);
+
+        // Were the folder reports are made in to lie inside what is judged, the work would hold the report: the evaluator isn't started.
+        var inside = await new EvaluatorRunner(f.Store, f.Sets, temp: Path.Combine(f.Repo.Root, "tmp")).RunAsync(Fixture.Run, f.Sets.Latest(Fixture.Run)!, f.Repo.Root, right, rightTree, BehaviourRole.Candidate);
+        Assert.Equal((BehaviourOutcome.Broken, null, null), (inside.Outcome, inside.LogRef, inside.ExitCode));
+        Assert.Contains("would lie inside the files being judged", inside.Message);
+        Assert.False(EngineeringBehaviour.NotRun(inside));   // and it isn't asked for again and again for that
+        Assert.Empty(Directory.GetFileSystemEntries(Path.Combine(f.Repo.Root, "tmp")));
+        Directory.Delete(Path.Combine(f.Repo.Root, "tmp"));
+
+        // A report lying about from elsewhere, saying both hold: in the copy judged, beside the kept command's folder
+        // of reports, and under the very name in the folder reports are made in. An evaluator that writes none is
+        // one that ended well and reported nothing, wherever such a file lies.
+        var planted = $"{ExampleReports.Header} {ExampleReports.Format}\nheld adjacent\nheld contained\n";
+        f.Repo.Commit(("booking.proj", Booking(null)), (ExampleReports.FileName, planted), ("{report}", planted));
+        File.WriteAllText(scratch.File(ExampleReports.FileName), planted);
+        var (_, silent, unreported) = await Apply(TwoExamples(both: false), f.Head(), f.Tree());
+        Assert.True((silent.Outcome, silent.ExitCode, silent.Report) == (BehaviourOutcome.EndedWell, 0, null), f.Store.ReadArtifact(Fixture.Run, silent.LogRef ?? "none"));
+        Assert.Equal((OriginState.NotShown, ExampleTally.Unreported), (unreported.State, unreported.Tally!.Text));
+        Assert.Equal("The evaluator ended well. It did not report each example.", ExampleTally.Unreported);
+        Assert.Equal([ExampleReports.FileName], Directory.GetFileSystemEntries(scratch.Path).Select(Path.GetFileName));
+    }
+
+    /// <summary>
+    /// How an evaluator's ending and its report are read together, each case of it: a failure it reports is a failure
+    /// though it ended with 0; ending badly with every example reported as holding is neither a pass nor a failure;
+    /// one twice, a name that isn't kept and names left out are not enough to go by; and only every example reported
+    /// as holding by an evaluator that ended with 0 is the pass.
+    /// </summary>
+    [Fact]
+    public void An_evaluators_ending_and_its_report_are_read_in_one_order_and_only_every_example_held_with_0_is_a_pass()
+    {
+        var set = Set(AcceptanceKind.BugFix);   // adjacent, reverse adjacent, contained, separated
+        string[] names = [.. set.Examples.Select(e => e.Name)];
+        ExampleReport Report(params string[] lines) => ExampleReports.Parse(names, System.Text.Encoding.UTF8.GetBytes("llamatree-examples 1\n" + string.Join("\n", lines) + "\n"));
+        string Outcome(int exit, ExampleReport? report, string printed = "") => EvaluatorRunner.Classify(set, new ProcessRan(exit, printed), report).Outcome;
+        var all = Report("held adjacent", "held reverse adjacent", "held contained", "held separated");
+        Assert.True(all.Whole);
+
+        // Complete, none twice, all held, ended with 0: the pass. Nothing else below is.
+        Assert.Equal(BehaviourOutcome.Passed, Outcome(0, all));
+        // A failure it reports, by name: a failure, also when it ended with 0, and also when it left others out.
+        var failing = Report("held adjacent", "failed contained", "held reverse adjacent", "held separated");
+        Assert.Equal((BehaviourOutcome.FailedExpectation, "contained", "contained"), EvaluatorRunner.Classify(set, new ProcessRan(0, "done\n"), failing));
+        Assert.Equal((BehaviourOutcome.FailedExpectation, "contained", "contained"), EvaluatorRunner.Classify(set, new ProcessRan(1, "done\n"), failing));
+        Assert.Equal((BehaviourOutcome.FailedExpectation, "adjacent"), (EvaluatorRunner.Classify(set, new ProcessRan(0, ""), Report("failed adjacent")) is var alone ? (alone.Outcome, alone.Example) : default));
+        // Ended badly with every example reported as holding: not a pass, and no example is named as failing.
+        Assert.Equal((BehaviourOutcome.Insufficient, null), (EvaluatorRunner.Classify(set, new ProcessRan(1, "something went wrong\n"), all) is var bad ? (bad.Outcome, bad.Example) : default));
+        // (Nor when what it printed names one that its own report says held.)
+        Assert.Equal(BehaviourOutcome.Insufficient, Outcome(1, all, "AssertionError: adjacent\n"));
+        // Ended badly having reported some as holding, and what it printed names another: that one failed, by name.
+        Assert.Equal((BehaviourOutcome.FailedExpectation, "contained"), (EvaluatorRunner.Classify(set, new ProcessRan(1, "AssertionError: contained\n"), Report("held adjacent")) is var named ? (named.Outcome, named.Example) : default));
+        // Ended badly before any example, having begun a report: it didn't get as far as an example.
+        Assert.Equal(BehaviourOutcome.Broken, Outcome(1, Report(), "error CS0103: The name 'x' does not exist\n"));
+        // Names left out, one twice, a name that isn't kept, a report begun with nothing in it: not enough to go by, though it ended with 0.
+        Assert.Equal(BehaviourOutcome.Insufficient, Outcome(0, Report("held adjacent", "held contained", "held separated")));
+        Assert.Equal(BehaviourOutcome.Insufficient, Outcome(0, Report()));
+        var twice = Report("held adjacent", "held reverse adjacent", "held contained", "held separated", "held adjacent");
+        Assert.Equal(("\"adjacent\" is in it twice", BehaviourOutcome.Insufficient), (twice.Problem, Outcome(0, twice)));
+        var contrary = Report("held adjacent", "held reverse adjacent", "held contained", "held separated", "failed adjacent");
+        Assert.Equal(("\"adjacent\" is in it twice", BehaviourOutcome.Insufficient, BehaviourOutcome.Insufficient), (contrary.Problem, Outcome(0, contrary), Outcome(1, contrary, "AssertionError: adjacent\n")));
+        var unknown = Report("held adjacent", "held reverse adjacent", "held contained", "held separated", "held nested");
+        Assert.Equal(("\"nested\" isn't the name of a kept example", BehaviourOutcome.Insufficient), (unknown.Problem, Outcome(0, unknown)));
+        Assert.Equal(BehaviourOutcome.Insufficient, Outcome(0, Report("held adjacent", "held reverse adjacent", "held contained", "held Separated")));   // a name is the name exactly
+        // No report: ended with 0 is that it ended well; ended badly is a failure only by a kept name, as before.
+        Assert.Equal(BehaviourOutcome.EndedWell, Outcome(0, null));
+        Assert.Equal(BehaviourOutcome.FailedExpectation, Outcome(1, null, "AssertionError: adjacent\n"));
+        Assert.Equal(BehaviourOutcome.Broken, Outcome(1, null, "AssertionError: not one of them\n"));
+        // Stopped at its time limit, or not installed: nothing of what it had reported is read.
+        Assert.Equal(BehaviourOutcome.Broken, EvaluatorRunner.Classify(set, new ProcessRan(-1, "", TimedOut: true), all).Outcome);
+        Assert.Equal(BehaviourOutcome.Broken, EvaluatorRunner.Classify(set, new ProcessRan(-1, "", Missing: true), all).Outcome);
+    }
+
+    /// <summary>
+    /// What is in the report file, and what isn't a report: the format's one first line, a line each, the kept names
+    /// exactly. Anything else leaves the whole of it uncounted, with why; an empty file, or none, is no report.
+    /// </summary>
+    [Fact]
+    public void A_report_that_isnt_in_the_format_is_too_large_or_isnt_a_plain_file_is_not_counted_and_never_a_pass()
+    {
+        var set = Set(AcceptanceKind.Feature);
+        string[] names = [.. set.Examples.Select(e => e.Name)];
+        const string Whole = "llamatree-examples 1\nheld adjacent\nheld reverse adjacent\nheld contained\nheld separated\n";
+        static byte[] Utf8(string text) => System.Text.Encoding.UTF8.GetBytes(text);
+        Assert.True(ExampleReports.Parse(names, Utf8(Whole)).Whole);
+        // As a script on Windows writes it (CRLF, a tab, spaces at the end, an empty line), with UTF-8's mark, and as UTF-16 with its mark.
+        Assert.True(ExampleReports.Parse(names, Utf8("llamatree-examples 1\r\nheld\tadjacent \r\n\r\nheld reverse adjacent\r\nheld contained\r\nheld separated\r\n")).Whole);
+        Assert.True(ExampleReports.Parse(names, [0xEF, 0xBB, 0xBF, .. Utf8(Whole)]).Whole);
+        Assert.True(ExampleReports.Parse(names, [0xFF, 0xFE, .. System.Text.Encoding.Unicode.GetBytes(Whole)]).Whole);
+
+        void Not(string expected, byte[] bytes)
+        {
+            var read = ExampleReports.Parse(names, bytes);
+            Assert.Contains(expected, read.Problem);
+            // Nothing of it is counted: no example held, every one missing, and it is never whole.
+            Assert.Equal((0, 0, 4, false), (read.Held.Count, read.Failed.Count, read.Missing.Count, read.Whole));
+            Assert.Equal(BehaviourOutcome.Insufficient, EvaluatorRunner.Classify(set, new ProcessRan(0, ""), read).Outcome);
+        }
+        Not("its first line isn't \"llamatree-examples 1\"", Utf8(Whole[(Whole.IndexOf('\n') + 1)..]));
+        Not("its first line isn't", Utf8("{\"adjacent\": \"held\"}\n"));
+        Not("a format this LlamaTree doesn't read", Utf8(Whole.Replace("llamatree-examples 1", "llamatree-examples 2")));
+        Not("isn't \"held NAME\" or \"failed NAME\"", Utf8(Whole.Replace("held contained", "passed contained")));
+        Not("isn't \"held NAME\" or \"failed NAME\"", Utf8(Whole.Replace("held contained", "HELD contained")));
+        Not("isn't \"held NAME\" or \"failed NAME\"", Utf8(Whole + "held\n"));
+        Not("isn't the name of a kept example", Utf8(Whole + "held another\n"));
+        Not("is in it twice", Utf8(Whole + "held separated\n"));
+        Not("it isn't text in UTF-8", [.. Utf8(Whole), 0xFF, 0xFE, 0xFD]);
+        Not("it holds no line", Utf8("\n\n"));
+
+        // As a file: none and an empty one are no report; too large, a folder in its place, and a link are a report that isn't counted.
+        using var temp = new TempFolder();
+        var (folder, file) = ExampleReports.Fresh(temp.Path);
+        Assert.True(Directory.Exists(folder) && !Directory.EnumerateFileSystemEntries(folder).Any() && OriginPaths.Inside(file, temp.Path));
+        Assert.NotEqual(folder, ExampleReports.Fresh(temp.Path).Folder);   // a folder of its own each time
+        Assert.Null(ExampleReports.Read(set, file));
+        File.WriteAllText(file, "");
+        Assert.Null(ExampleReports.Read(set, file));
+        File.WriteAllText(file, Whole);
+        Assert.True(ExampleReports.Read(set, file)!.Whole);
+        // Held open by something that lets nobody else read it (as Windows allows): it couldn't be read, which is not a pass.
+        if (OperatingSystem.IsWindows())
+            using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                Assert.Contains("it couldn't be read: ", ExampleReports.Read(set, file)!.Problem);
+        File.WriteAllText(file, Whole + new string('\n', ExampleReports.MaxBytes));
+        Assert.Contains("larger than 64 KiB", ExampleReports.Read(set, file)!.Problem);
+        File.Delete(file);
+        Directory.CreateDirectory(file);
+        Assert.Contains("a folder where the report file was to be", ExampleReports.Read(set, file)!.Problem);
+        Directory.Delete(file);
+        // A link where the file is to be, to a report that says all hold: not followed.
+        var elsewhere = temp.File("elsewhere.report");
+        File.WriteAllText(elsewhere, Whole);
+        var linked = false;
+        try { File.CreateSymbolicLink(file, elsewhere); linked = true; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }   // this account may not make links (Windows without the right to)
+        if (linked) Assert.Contains("is a link", ExampleReports.Read(set, file)!.Problem);
+        ExampleReports.Remove(folder);
+        Assert.False(Directory.Exists(folder));
+        Assert.True(File.Exists(elsewhere));   // what a link pointed at is left alone
+        Assert.Contains("was gone", ExampleReports.Read(set, file)!.Problem);
+
+        // The folder itself put aside for a link to another, which holds a report that says all hold: not followed
+        // either, and taking it away leaves what it pointed at. (A junction on Windows, which any account can make.)
+        var other = Directory.CreateDirectory(temp.File("other")).FullName;
+        File.WriteAllText(Path.Combine(other, ExampleReports.FileName), Whole);
+        var (swapped, inSwapped) = ExampleReports.Fresh(temp.Path);
+        Directory.Delete(swapped);
+        var made = false;
+        try { Directory.CreateSymbolicLink(swapped, other); made = true; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd", ["/d", "/c", "mklink", "/J", swapped, other]) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true })!;
+                mklink.WaitForExit();
+                made = mklink.ExitCode == 0 && Directory.Exists(swapped);
+            }
+        }
+        Assert.True(made, "no link to a folder could be made here, so this wasn't tried");
+        // (Whether the other folder's report can be read through it is the system's to say: Windows may refuse to pass a junction an ordinary account made. It isn't looked for either way.)
+        Assert.Contains("had been replaced by a link", ExampleReports.Read(set, inSwapped)!.Problem);
+        ExampleReports.Remove(swapped);
+        Assert.False(Directory.Exists(swapped));
+        Assert.True(File.Exists(Path.Combine(other, ExampleReports.FileName)));
+    }
+
+    /// <summary>
+    /// A result is never a pass without a report of every example holding, however it was made or read. One kept
+    /// before examples were reported one by one says "passed" in its file and holds no report: read, it is an
+    /// evaluator that ended well and reported nothing, and shows nothing. And a result made to say "passed" with a
+    /// report that isn't whole, or isn't of this set's examples, is not gone by either.
+    /// </summary>
+    [Fact]
+    public void A_result_kept_as_passed_with_no_report_of_each_example_opens_as_ended_well_and_is_never_shown()
+    {
+        var set = Set(AcceptanceKind.Feature);
+        // As an earlier LlamaTree kept it: the outcome "passed", and nothing of a report.
+        var kept = $$"""{"version":1,"identity":"{{set.Identity}}","commit":"2222222222222222222222222222222222222222","tree":"{{TreeA}}","role":"candidate","outcome":"passed","exitCode":0,"example":null,"message":null,"logRef":"log","at":"2026-01-01T00:00:00Z"}""";
+        var read = System.Text.Json.JsonSerializer.Deserialize<BehaviourEvidence>(kept, EngineeringRun.Json)!;
+        Assert.Equal((BehaviourOutcome.EndedWell, null, 0), (read.Outcome, read.Report, read.ExitCode));
+        Assert.True(AcceptanceRules.Counts(set, read));
+        var said = AcceptanceRules.Judge(set, [read], TreeA);
+        Assert.Equal(OriginState.NotShown, said.State);
+        Assert.StartsWith("The evaluator ended well. It did not report each example.", said.Why);
+        Assert.False(AcceptanceRules.Shown(said.State) || AcceptanceRules.AllowsVerified(said.State));
+        // Saved again, it is saved as what it is read as.
+        Assert.Contains("\"outcome\":\"ended-unreported\"", System.Text.Json.JsonSerializer.Serialize(read, EngineeringRun.Json).Replace(" ", ""));
+
+        // A file that says "passed" with a report that has nothing in it, or only part of what a report holds: read, never thrown on, and never whole.
+        var empty = System.Text.Json.JsonSerializer.Deserialize<BehaviourEvidence>(kept.Replace("\"at\":", "\"report\":{},\"at\":"), EngineeringRun.Json)!;
+        Assert.Equal((BehaviourOutcome.Insufficient, 0, false), (empty.Outcome, empty.Report!.Reported, empty.Report.Whole));
+        var nulls = System.Text.Json.JsonSerializer.Deserialize<BehaviourEvidence>(kept.Replace("\"at\":", "\"report\":{\"held\":null,\"failed\":null,\"missing\":[\"adjacent\"],\"problem\":null},\"at\":"), EngineeringRun.Json)!;
+        Assert.Equal((BehaviourOutcome.Insufficient, OriginState.NotShown), (nulls.Outcome, AcceptanceRules.Judge(set, [nulls], TreeA).State));
+        Assert.Equal("0 of 1 reported: 0 held, 0 failed. Not reported: \"adjacent\".", ExampleTally.Of(nulls).Text);
+
+        // Made in this LlamaTree: the same, whoever makes it.
+        var bare = new BehaviourEvidence(set.Version, set.Identity, "2222222222222222222222222222222222222222", TreeA, BehaviourRole.Candidate, BehaviourOutcome.Passed, 0, null, null, "log", set.At);
+        Assert.Equal(BehaviourOutcome.EndedWell, bare.Outcome);
+        var partial = bare with { Report = new ExampleReport(["adjacent"], [], ["reverse adjacent", "contained", "separated"]) };
+        Assert.Equal(BehaviourOutcome.EndedWell, partial.Outcome);
+        var some = new BehaviourEvidence(set.Version, set.Identity, bare.Commit, TreeA, BehaviourRole.Candidate, BehaviourOutcome.Passed, 0, null, null, "log", set.At, new ExampleReport(["adjacent"], [], ["reverse adjacent", "contained", "separated"]));
+        Assert.Equal(BehaviourOutcome.Insufficient, some.Outcome);
+        Assert.Equal(BehaviourOutcome.Insufficient, new BehaviourEvidence(set.Version, set.Identity, bare.Commit, TreeA, BehaviourRole.Candidate, BehaviourOutcome.Passed, 0, null, null, "log", set.At, new ExampleReport([], [], ["adjacent"], "it couldn't be read")).Outcome);
+
+        // And a whole report goes round as a pass, and is shown.
+        var whole = On(set, BehaviourRole.Candidate, BehaviourOutcome.Passed);
+        var back = System.Text.Json.JsonSerializer.Deserialize<BehaviourEvidence>(System.Text.Json.JsonSerializer.Serialize(whole, EngineeringRun.Json), EngineeringRun.Json)!;
+        Assert.Equal((BehaviourOutcome.Passed, true, OriginState.Shown), (back.Outcome, back.Report!.Whole, AcceptanceRules.Judge(set, [back], TreeA).State));
+
+        // Forced to say "passed" (as nothing here does) with no report, part of one, or one of other examples: the rules go by the report, not the word.
+        foreach (var forced in new[] { bare with { Outcome = BehaviourOutcome.Passed }, some with { Outcome = BehaviourOutcome.Passed }, whole with { Report = new ExampleReport(["a", "b", "c", "d"], [], []) }, whole with { Report = new ExampleReport(["adjacent", "adjacent", "contained", "separated"], [], []) } })
+        {
+            Assert.Equal(BehaviourOutcome.Passed, forced.Outcome);
+            Assert.False(AcceptanceRules.Holds(set, forced));
+            Assert.Equal(OriginState.NotShown, AcceptanceRules.Judge(set, [forced], TreeA).State);
+            Assert.Equal(OriginState.NotShown, AcceptanceRules.Judge(Set(AcceptanceKind.Refactor), [forced with { Commit = Base, Tree = "0000", Role = BehaviourRole.Base }, whole], TreeA).State);
+        }
+    }
+
+    /// <summary>
+    /// A bug fix has first to be seen to fail on the commit the run started from, by an example that is named: by the
+    /// evaluator's report, or by the assertion it prints as it ends badly. An evaluator that only ends badly there
+    /// names none (a build error and a missing module are that too), one that only ends well shows nothing there, and
+    /// neither does a report that isn't enough to go by. A refactor has every example reported as holding there.
+    /// </summary>
+    [Fact]
+    public void A_bug_fix_is_shown_only_where_a_named_example_was_seen_to_fail_on_the_starting_commit()
+    {
+        var set = Set(AcceptanceKind.BugFix);
+        var fixedHere = On(set, BehaviourRole.Candidate, BehaviourOutcome.Passed);
+        BehaviourEvidence OnBase(int exit, string printed, ExampleReport? report = null)
+        {
+            var (outcome, example, message) = EvaluatorRunner.Classify(set, new ProcessRan(exit, printed), report);
+            return new BehaviourEvidence(set.Version, set.Identity, Base, "0000", BehaviourRole.Base, outcome, exit, example, message, "log", set.At, report);
+        }
+        string[] names = [.. set.Examples.Select(e => e.Name)];
+
+        // Named by what it printed as it ended badly, as before; and named by its report, whatever it ended with.
+        foreach (var named in new[] { OnBase(1, "AssertionError: adjacent\n"), OnBase(1, "", new ExampleReport(["contained", "separated"], ["adjacent", "reverse adjacent"], [])), OnBase(0, "", new ExampleReport(["contained", "separated"], ["adjacent"], ["reverse adjacent"])) })
+        {
+            var shown = AcceptanceRules.Judge(set, [named, fixedHere], TreeA);
+            Assert.Equal((BehaviourOutcome.FailedExpectation, "adjacent", OriginState.Shown), (named.Outcome, named.Example, shown.State));
+            Assert.Contains("\"adjacent\" didn't on the commit the run started from", shown.Why);
+        }
+        // Ended badly and named none: exit code 1 alone, a build error, a missing module. Not the bug seen.
+        foreach (var printed in new[] { "", "failed\n", "acceptance.proj(3,5): error MSB4019: The imported project was not found.\n", "ModuleNotFoundError: No module named 'booking'\n", "AssertionError: something that isn't one of the examples\n" })
+        {
+            var unnamed = OnBase(1, printed);
+            var said = AcceptanceRules.Judge(set, [unnamed, fixedHere], TreeA);
+            Assert.Equal((BehaviourOutcome.Broken, null, OriginState.NotShown), (unnamed.Outcome, unnamed.Example, said.State));
+            Assert.Contains("the expected behaviour has to be seen to fail there", said.Why);
+        }
+        // Ended well and reported nothing; reported some as holding and no failure; a report that isn't counted; ended badly with all reported as holding.
+        foreach (var weak in new[] { OnBase(0, "ok\n"), OnBase(0, "", new ExampleReport(["adjacent"], [], ["reverse adjacent", "contained", "separated"])), OnBase(0, "", new ExampleReport([], [], names, "\"adjacent\" is in it twice")), OnBase(1, "boom\n", ExampleReport.AllHeld(set)) })
+        {
+            var said = AcceptanceRules.Judge(set, [weak, fixedHere], TreeA);
+            Assert.Contains(weak.Outcome, new[] { BehaviourOutcome.EndedWell, BehaviourOutcome.Insufficient });
+            Assert.Equal(OriginState.NotShown, said.State);
+            Assert.Contains("No example was seen to fail there by its name", said.Why);
+            Assert.Contains(ExampleTally.Of(weak).Text, said.Why);
+            // A refactor is no better off for it: nothing shows the behaviour that is to be kept.
+            Assert.Equal(OriginState.NotShown, AcceptanceRules.Judge(Set(AcceptanceKind.Refactor), [weak, fixedHere], TreeA).State);
+        }
+        // Something a file could say and nothing here makes (an outcome that isn't one, a failure with no name): not the bug seen either.
+        foreach (var odd in new[] { OnBase(1, "AssertionError: adjacent\n") with { Outcome = "something-else" }, OnBase(1, "AssertionError: adjacent\n") with { Example = null }, OnBase(1, "AssertionError: adjacent\n") with { Example = "" } })
+        {
+            Assert.Equal(OriginState.NotShown, AcceptanceRules.Judge(set, [odd, fixedHere], TreeA).State);
+            Assert.Equal(OriginState.NotShown, AcceptanceRules.Judge(Set(AcceptanceKind.Refactor), [odd, fixedHere], TreeA).State);
+            Assert.Equal(OriginState.NotShown, AcceptanceRules.Judge(Set(AcceptanceKind.Feature), [odd with { Commit = "2222222222222222222222222222222222222222", Tree = TreeA, Role = BehaviourRole.Candidate, Outcome = "something-else" }], TreeA).State);
+        }
+        // Every example reported as holding there: no bug to fix, as before.
+        Assert.Contains("already hold on the commit the run started from", AcceptanceRules.Judge(set, [On(set, BehaviourRole.Base, BehaviourOutcome.Passed), fixedHere], TreeA).Why);
+
+        // And on the result: only every example reported as holding there shows the fix.
+        var seen = OnBase(1, "AssertionError: adjacent\n");
+        foreach (var outcome in new[] { BehaviourOutcome.EndedWell, BehaviourOutcome.Insufficient })
+        {
+            var weak = On(set, BehaviourRole.Candidate, outcome) with { Report = outcome == BehaviourOutcome.Insufficient ? new ExampleReport(["adjacent", "reverse adjacent", "contained"], [], ["separated"]) : null };
+            var said = AcceptanceRules.Judge(set, [seen, weak], TreeA);
+            Assert.Equal((OriginState.NotShown, outcome), (said.State, said.Tally!.State));
+            Assert.DoesNotContain("kept examples hold", said.Why);
+            Assert.Empty(said.Needed);   // it was applied: nothing is run again for it
+        }
+    }
+
     // ---------------------------------------------------------------- what counts as showing the behaviour
 
     private static AcceptanceSet Set(string kind, string evaluator = "e1", string examples = "x1", int version = 1) =>
         new(version, kind, Base, new EvaluatorCommand("python", ["{evaluator}/acceptance.py", "{checkout}"]), Examples, [], evaluator.PadRight(64, '0'), examples.PadRight(64, '0'), new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
 
     private static BehaviourEvidence On(AcceptanceSet set, string role, string outcome, string? example = null, string? tree = null, string? message = null) =>
-        new(set.Version, set.Identity, role == BehaviourRole.Base ? Base : "2222222222222222222222222222222222222222", tree ?? (role == BehaviourRole.Base ? "0000" : TreeA), role, outcome, outcome == BehaviourOutcome.Passed ? 0 : 1, example, message ?? example, "log", set.At);
+        new(set.Version, set.Identity, role == BehaviourRole.Base ? Base : "2222222222222222222222222222222222222222", tree ?? (role == BehaviourRole.Base ? "0000" : TreeA), role, outcome, outcome is BehaviourOutcome.Passed or BehaviourOutcome.EndedWell ? 0 : 1, example, message ?? example, "log", set.At,
+            // A pass is every example reported as holding: nothing else is one.
+            outcome == BehaviourOutcome.Passed ? ExampleReport.AllHeld(set) : null);
 
     [Fact]
     public void A_bug_fix_must_show_the_expected_behaviour_failing_on_the_starting_commit()
@@ -623,7 +996,9 @@ public class EngineeringBehaviourTests
     public async Task How_an_evaluator_ended_is_a_pass_a_named_example_or_nothing_about_the_behaviour()
     {
         var set = Set(AcceptanceKind.BugFix);
-        Assert.Equal((BehaviourOutcome.Passed, null, null), EvaluatorRunner.Classify(set, new ProcessRan(0, "all good\n")));
+        // Ending with 0 says that it ended well. Every example reported as holding, with that, is the pass.
+        Assert.Equal((BehaviourOutcome.EndedWell, null, null), EvaluatorRunner.Classify(set, new ProcessRan(0, "all good\n")));
+        Assert.Equal((BehaviourOutcome.Passed, null, null), EvaluatorRunner.Classify(set, new ProcessRan(0, "all good\n"), ExampleReport.AllHeld(set)));
         // Python's assert, as the appendix's evaluator prints it.
         Assert.Equal((BehaviourOutcome.FailedExpectation, "adjacent", "adjacent"),
             EvaluatorRunner.Classify(set, new ProcessRan(1, "Traceback (most recent call last):\n  File \"acceptance.py\", line 4, in <module>\n    assert not overlap(9, 10, 10, 11), 'adjacent'\nAssertionError: adjacent\n")));

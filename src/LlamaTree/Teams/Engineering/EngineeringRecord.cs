@@ -264,7 +264,7 @@ internal static class EngineeringRecord
         }
         if (record["acceptance"] is { } kept)
         {
-            text.Append($"\n## The examples given for the run\n\nVersion {S(kept["version"])} ({S(kept["identity"])}), for {S(kept["kindText"])}, run with `{S(kept["command"])}`.{(kept["said"] != null ? $" Of the result: {S(kept["stateText"])}. {S(kept["said"])}" : "")}\n\n");
+            text.Append($"\n## The examples given for the run\n\nVersion {S(kept["version"])} ({S(kept["identity"])}), for {S(kept["kindText"])}, run with `{S(kept["command"])}`.{(kept["said"] != null ? $" Of the result: {S(kept["stateText"])}. {S(kept["said"])}" : "")}{(kept["reportLine"] != null ? " " + S(kept["reportLine"]) : "")}\n\n");
             foreach (var x in kept["examples"]!.AsArray()) text.Append($"- \"{S(x!["name"])}\"{(S(x["expected"]).Length > 0 ? ": " + S(x["expected"]) : "")}\n");
             foreach (var f in kept["files"]!.AsArray()) text.Append($"- Kept file {S(f!["name"])}, sha256 {S(f["hash"])}\n");
             foreach (var earlier in kept["earlier"]!.AsArray()) text.Append($"- Earlier version {S(earlier!["version"])} ({S(earlier["identity"])}) stays kept, and nothing shown under it is counted.\n");

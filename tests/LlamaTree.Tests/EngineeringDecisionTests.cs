@@ -865,6 +865,93 @@ public class EngineeringDecisionTests
         NowhereVerified(run);
     }
 
+    /// <summary>
+    /// A run verified on the person's examples under rules version 23, as that LlamaTree left it on disk: the
+    /// evaluator ended with 0, which was every example holding then, and nothing was kept of which examples it tried.
+    /// Opened, that go is an evaluator that ended well and reported nothing, by what the file holds of it; the
+    /// examples are not shown, and the result is verified nowhere, though the file calls it so in every place. That
+    /// holds by the shape of what was kept alone, with the checks' own pass by the rules as they are; and with the
+    /// checks under 23 too, it is a pass by earlier rules besides. A run with no examples under 23 is read as every
+    /// earlier number's is.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_result_verified_on_examples_under_version_23_by_an_evaluator_that_only_ended_well_opens_with_them_not_shown_and_is_not_verified(bool checksUnder23)
+    {
+        using var temp = new TempFolder();
+        static EngineeringRun WithExamples()
+        {
+            var run = Finished(reviewers: 1);
+            var set = new AcceptanceSet(1, AcceptanceKind.Feature, "base", new EvaluatorCommand("python", ["{evaluator}/accept.py", "{checkout}"]), [new AcceptanceExample("adjacent", ""), new AcceptanceExample("contained", "")], [],
+                "e1".PadRight(64, '0'), "x1".PadRight(64, '0'), T0);
+            run.Acceptance.Add(set);
+            run.Behaviour.Add(new BehaviourEvidence(1, set.Identity, "candidate1", EngineeringBehaviour.TreeOf(run, "candidate1")!, BehaviourRole.Candidate, BehaviourOutcome.Passed, 0, null, null, "log", T0, ExampleReport.AllHeld(set)));
+            EngineeringBehaviour.Stamp(run);
+            run.Landings.Add(KeptAsVerified(run));
+            EngineeringBehaviour.Stamp(run);
+            return run;
+        }
+        // The control: with every example reported as holding it is verified, the examples shown, and it opens so.
+        var reported = WithExamples();
+        Assert.Equal((ResultLabel.Verified, OriginState.Shown, OriginState.Shown, OriginState.Shown), (ResultDecision.Of(reported).Label, ResultDecision.Of(reported).Behaviour, reported.Landings[0].Behaviour, reported.Evidence.Single().Steps![0].Origin!.Behaviour.State));
+        var store = new EngineeringStore(Path.Combine(temp.Path, "reported"));
+        store.Save(reported);
+        var same = Assert.Single(store.Load().Runs);
+        Assert.Equal((ResultLabel.Verified, OriginState.Shown, ResultLabel.Verified, BehaviourOutcome.Passed), (ResultDecision.Of(same).Label, same.Landings[0].Behaviour, same.Landings[0].Label, same.Behaviour[0].Outcome));
+
+        // As version 23 left it: the same file, the go at the examples "passed" with no report in it, and everything it was called then.
+        var kept = new EngineeringStore(Path.Combine(temp.Path, "kept"));
+        kept.Save(reported);
+        var path = kept.PathOf(reported.RunId);
+        var node = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        var go = node["behaviour"]![0]!.AsObject();
+        Assert.Equal("passed", go["outcome"]!.GetValue<string>());
+        Assert.True(go.Remove("report"));
+        if (checksUnder23)
+        {
+            node["evidence"]![0]!["policyVersion"] = 23;
+            node["preflight"]!["checks"]![0]!["policyVersion"] = 23;
+        }
+        var file = node.ToJsonString();
+        Assert.Contains("\"label\":\"verified\"", file);
+        Assert.Contains("\"behaviour\":\"shown\"", file);
+        File.WriteAllText(path, file);
+        var run = Assert.Single(kept.Load().Runs);
+
+        var applied = Assert.Single(run.Behaviour);
+        Assert.Equal((BehaviourOutcome.EndedWell, null, 0), (applied.Outcome, applied.Report, applied.ExitCode));
+        var d = ResultDecision.Of(run);
+        Assert.Equal((ResultLabel.ChecksPassed, OriginState.NotShown, checksUnder23 ? CheckFact.EarlierRules : CheckFact.Passed, BehaviourOutcome.EndedWell), (d.Label, d.Behaviour, d.Checks, d.Examples!.State));
+        Assert.StartsWith(ExampleTally.Unreported, d.BehaviourWhy);
+        Assert.Contains(d.Notes, n => n.Contains("don't show that the result does what was asked: " + ExampleTally.Unreported));
+        if (checksUnder23) Assert.Contains(EngineeringBoard.EarlierNote, d.Notes);
+        // Nothing that was kept as shown by them still says so: the go at landing, and the step of the checks' go.
+        Assert.Equal((OriginState.NotShown, ResultLabel.ChecksPassed), (run.Landings[0].Behaviour, run.Landings[0].Label));
+        Assert.StartsWith(ExampleTally.Unreported, run.Landings[0].BehaviourWhy);
+        Assert.Equal(OriginState.NotShown, run.Evidence.Single().Steps![0].Origin!.Behaviour.State);
+        NowhereVerified(run);
+        // Said the same in each place, in the one wording; and the examples aren't applied again for it.
+        var (page, view, record) = (EngineeringBoard.Page(run), LlamaTree.Panels.EngineeringTools.View(run, "lead"), EngineeringRecord.Build(run, _ => null, T0));
+        const string Line = "What the evaluator reported on the result: " + ExampleTally.Unreported;
+        Assert.All(new[] { page, view, record }, shown => Assert.Equal((Line, BehaviourOutcome.EndedWell, 0), (shown["acceptance"]!["reportLine"]!.GetValue<string>(), shown["acceptance"]!["tally"]!["state"]!.GetValue<string>(), shown["acceptance"]!["tally"]!["reported"]!.GetValue<int>())));
+        Assert.Contains(Line, EngineeringRecord.Text(record));
+        Assert.DoesNotContain("kept examples hold", EngineeringRecord.Text(record) + page.ToJsonString() + view.ToJsonString() + record.ToJsonString());
+        Assert.DoesNotContain(EngineeringBehaviour.Needed(run), n => n.Commit == "candidate1");
+        Assert.Null(EngineeringBehaviour.Unheld(run, run.Landings[0]));   // it can still be taken, called what it is
+
+        // A run that keeps no examples, its checks passed under 23: a pass by earlier rules, as with every number before.
+        var plain = Finished(reviewers: 1);
+        (plain.Evidence.Single().PolicyVersion, plain.Preflight!.Checks.Single().PolicyVersion) = (23, 23);
+        plain.Landings.Add(KeptAsVerified(plain));
+        var third = new EngineeringStore(Path.Combine(temp.Path, "plain"));
+        third.Save(plain);
+        var opened = Assert.Single(third.Load().Runs);
+        var p = ResultDecision.Of(opened);
+        Assert.Equal((ResultLabel.ChecksPassed, CheckFact.EarlierRules, 23, OriginState.NotApplicable), (p.Label, p.Checks, p.PolicyVersion, p.Behaviour));
+        NowhereVerified(opened);
+    }
+
     [Fact]
     public void Opening_a_kept_run_says_what_the_go_to_take_is_called_now_and_leaves_an_earlier_go_as_it_was_kept()
     {

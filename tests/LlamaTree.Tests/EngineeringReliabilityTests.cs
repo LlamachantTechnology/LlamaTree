@@ -486,6 +486,15 @@ public class EngineeringReliabilityTests
                     if (!text.Contains("- " + EngineeringBehaviour.Line(run, a))) wrong.Add("the kept examples: the record's text doesn't say: " + EngineeringBehaviour.Line(run, a));
                     if (!details.Contains("- " + EngineeringBehaviour.Line(run, a))) wrong.Add("the kept examples: the Run panel doesn't say: " + EngineeringBehaviour.Line(run, a));
                 }
+                // What the evaluator reported on the result, counted: the one line, in each place, and each go's count as ExampleTally makes it.
+                var reported = EngineeringBehaviour.ReportLine(EngineeringBehaviour.Result(run));
+                Same("the kept examples: what the evaluator reported on the result", reported, ("the page", S(page["acceptance"]!["reportLine"])), ("the lead's tool", S(view["acceptance"]!["reportLine"])), ("the record", S(record["acceptance"]!["reportLine"])));
+                if (reported != null && !text.Contains(reported)) wrong.Add("the kept examples: the record's text doesn't say: " + reported);
+                if (reported != null && !details.Contains(reported)) wrong.Add("the kept examples: the Run panel doesn't say: " + reported);
+                Same("the kept examples: what each go reported, counted", Lines(run.Behaviour.Select(a => ExampleTally.Of(a).ToJson().ToJsonString())),
+                    ("the page", Lines(kept0["applied"]!.AsArray().Select(a => a!["tally"]!.ToJsonString()))), ("the lead's tool", Lines(view["acceptance"]!["applied"]!.AsArray().Select(a => a!["tally"]!.ToJsonString()))),
+                    ("the record", Lines(record["acceptance"]!["applied"]!.AsArray().Select(a => a!["tally"]!.ToJsonString()))));
+                Same("the kept examples: what the result's go reported, in the decision", decision.Examples?.ToJson().ToJsonString(), ("the page", page["decision"]!["tally"]?.ToJsonString()), ("the lead's tool", view["decision"]!["tally"]?.ToJsonString()), ("the record", record["decision"]!["tally"]?.ToJsonString()));
                 if (!text.Contains($"Version {examples.Version} ({examples.Identity})")) wrong.Add("the kept examples: the record's text doesn't name the version the result is held to");
                 if (behaves != null && !(text.Contains(behaves.Why) && details.Contains(behaves.Why))) wrong.Add("the kept examples: the record's text or the Run panel doesn't say why: " + behaves.Why);
                 // Every step of every go carries what the examples show of the tree that go was of, as its fourth fact.

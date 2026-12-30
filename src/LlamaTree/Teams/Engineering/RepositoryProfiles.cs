@@ -238,7 +238,7 @@ internal static class RepositoryProfiles
             if (r.State == ReviewFact.Findings) blocks.Add(Block("A reviewer found something in the result, and it wasn't mended or accepted: the result isn't verified.", true, Decide, "Have it mended, or accept it as it is", a => a["task"] = r.TaskId));
             if (r.State == ReviewFact.GuardMissing) blocks.Add(Block("A review found nothing, by a session started without the guard its role requires: it isn't counted as clean, so the result isn't verified.", true, Decide, "Accept it as it is, with your reason", a => a["task"] = r.TaskId));
         }
-        if (run.Acceptance.Count > 0 && decision.Behaviour != OriginState.Shown && decision.Behaviour != OriginState.NotApplicable)
+        if (run.Acceptance.Count > 0 && !AcceptanceRules.AllowsVerified(decision.Behaviour))
         {
             // What there is to read is what the evaluator printed for the version and the commit this is about, and
             // nothing else: never an earlier version's, or what it printed on another commit of the run. Where that
