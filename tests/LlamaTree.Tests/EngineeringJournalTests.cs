@@ -389,6 +389,7 @@ public class EngineeringJournalTests
         using var temp = new TempFolder();
         var journal = Open(temp);
         Ok(journal.Cursor("page", 1, "first"));
+        Ok(journal.Cursor("page", 2, "second"));   // so that there is a copy before it, which this version could read
         var newer = """{ "schema": 2, "journal": "llamatree-engineering-journal", "revision": 7, "intents": [ { "shape": "something this version has never heard of" } ] }""";
         File.WriteAllText(journal.Path, newer);
         var before = Directory.GetFiles(journal.Folder).Select(Path.GetFileName).Where(f => f != EngineeringJournal.LockName).Order().ToList();
@@ -401,7 +402,7 @@ public class EngineeringJournalTests
         // Every way of writing is refused, in words, and nothing on disk moves: not the file, not the copy before it, and nothing is set aside.
         foreach (var refused in new[]
                  {
-                     journal.Cursor("page", 2, "second"), journal.Reserve(FactFixtures.Intent()), journal.Prepare(FactFixtures.PushIntent()), journal.Acquire("watch", "window-a", Ttl),
+                     journal.Cursor("page", 3, "third"), journal.Reserve(FactFixtures.Intent()), journal.Prepare(FactFixtures.PushIntent()), journal.Acquire("watch", "window-a", Ttl),
                      journal.Watch(FactFixtures.Link(), WatchState.Watching, PrPolicy.Observe), journal.StartAfresh("try to write over it"),
                  })
             Assert.Contains("newer LlamaTree", Refused(JournalCode.Newer, refused).Message);

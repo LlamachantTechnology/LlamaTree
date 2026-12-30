@@ -54,7 +54,12 @@ internal class JournalFiles
             {
                 // Some file systems can't replace in one step: the copy is kept by copying, then the file moved as
                 // below. (A replace that failed may already have moved the file to the copy.)
-                if (File.Exists(path)) File.Copy(path, backup, overwrite: true);
+                if (File.Exists(path))
+                {
+                    File.Copy(path, backup, overwrite: true);
+                    // A copy takes the file's marks with it: one marked read-only would keep the next copy from being made.
+                    if (OperatingSystem.IsWindows()) File.SetAttributes(backup, FileAttributes.Normal);
+                }
             }
         }
         File.Move(temp, path, overwrite: true);

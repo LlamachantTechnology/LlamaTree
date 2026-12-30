@@ -215,7 +215,13 @@ internal static class Journals
     public static ScenarioRef Scenario(Func<AppSpec, AppSpec>? change = null)
     {
         var spec = FactFixtures.Spec(FactFixtures.PinnedSpec);
-        var (reference, problem) = ScenarioRef.Of(change?.Invoke(spec) ?? spec);
+        if (change != null)
+        {
+            // An approval is of one content: what the test changed is approved as it is now, by whoever approved it.
+            spec = change(spec);
+            if (spec.Authority is { } by && by.Digest != spec.Digest) spec = spec.Approve(by.Role, by.Approval);
+        }
+        var (reference, problem) = ScenarioRef.Of(spec);
         Assert.True(reference != null, problem);
         return reference!;
     }

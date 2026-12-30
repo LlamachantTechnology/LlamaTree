@@ -74,8 +74,9 @@ public class EngineeringGitHubReferenceTests(ITestOutputHelper output)
         Ok(await run.SendAsync(new LinkPullRequest("unlink-1", ReferenceActor.Person, 2, null, Replaces: Link)));
         Assert.Null(run.Run.References.Link);
         // Every change was kept before it was told, and nothing that was refused was either.
-        Assert.Equal(log.Where(l => l.StartsWith("kept ")).Select(l => l[5..]), log.Where(l => l.StartsWith("told ")).Select(l => l[5..]));
-        Assert.Equal(4, log.Count(l => l.StartsWith("told ")));   // the plan, the link, the confirmed link, the unlinking
+        // (The plan was kept before this test began to listen.)
+        Assert.Equal(log.Where(l => l.StartsWith("kept ")).Select(l => l[5..]).Skip(1), log.Where(l => l.StartsWith("told ")).Select(l => l[5..]));
+        Assert.Equal(3, log.Count(l => l.StartsWith("told ")));   // the link, the confirmed link, the unlinking
     }
 
     // ---------------------------------------------------------------- linked children

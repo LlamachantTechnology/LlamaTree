@@ -189,7 +189,12 @@ internal sealed record LinkChild(string RequestId, string Actor, ChildRef Child)
 /// <summary>LlamaTree records where a linked child stands (a <see cref="RepairOutcome"/>). The run's own result is not changed by it.</summary>
 internal sealed record ChildOutcome(string RequestId, string Actor, string ChildRunId, string IntentId, string Outcome) : ReferenceCommand(RequestId, Actor);
 
-/// <summary>The rules of a run's references. (To be written: F2 of LT-244-P56-01.)</summary>
+/// <summary>
+/// The rules of a run's references: who may change which, against what state, and what is the same thing sent
+/// again. Each command is decided here from the run alone, inside the run's own turn, and changes only
+/// <see cref="EngineeringRun.References"/>: no task, no check, no finding and nothing a result is called by. Reading
+/// GitHub, running a driver and waiting for either happen before a command is sent, never inside one.
+/// </summary>
 internal static class EngineeringReferences
 {
     public const string RequestRequired = "request_required", NotAllowed = "not_allowed", StaleReferences = "stale_references", WrongLink = "wrong_link", NotLinked = "not_linked",
@@ -197,14 +202,186 @@ internal static class EngineeringReferences
         EvidenceChanged = "evidence_changed", ReservationTaken = "reservation_taken", UnknownChild = "unknown_child", WrongOutcome = "wrong_outcome",
         InvalidReference = "invalid_reference", TooMany = "too_many";
 
-    public static EngineeringResult Apply(EngineeringRun run, ReferenceCommand command, DateTime now) => EngineeringResult.Refused("unknown_command", "LlamaTree doesn't know that command.");
+    /// <summary>The most pieces of evidence one command carries.</summary>
+    public const int MaxBatch = 50;
+
+    private static EngineeringResult No(string code, string message) => EngineeringResult.Refused(code, message);
+
+    /// <summary>It is there already, exactly so: nothing changed, and nothing is saved or told.</summary>
+    private static EngineeringResult There() => new() { Replayed = true };
+
+    private static EngineeringResult Stopped() => No("cancelled", "This run was stopped: nothing more is taken for it.");
+
+    public static EngineeringResult Apply(EngineeringRun run, ReferenceCommand command, DateTime now)
+    {
+        if (string.IsNullOrWhiteSpace(command.RequestId) || command.RequestId.Length > 200)
+            return No(RequestRequired, "A change to what a run refers to has a request id of its own, so that the same request sent again is known for it.");
+        if (run.References is { Version: > RunReferences.CurrentVersion })
+            return No(InvalidReference, "This run's references were written by a newer LlamaTree. They are left as they are.");
+        return command switch
+        {
+            LinkPullRequest c => Link(run, c),
+            ApproveScenario c => Approve(run, c, now),
+            RecordAppEvidence c => Record(run, c, now),
+            LinkChild c => Child(run, c),
+            ChildOutcome c => Outcome(run, c),
+            _ => No("unknown_command", "LlamaTree doesn't know that command."),
+        };
+    }
 
     /// <summary>The scenarios the run is held to or warned by now: the last approved version of each name.</summary>
-    public static IReadOnlyList<ScenarioRef> Approved(EngineeringRun run) => throw new NotImplementedException();
+    public static IReadOnlyList<ScenarioRef> Approved(EngineeringRun run) =>
+        run.References == null ? [] : [.. run.References.Scenarios.GroupBy(s => s.Id, StringComparer.Ordinal).Select(g => g.Last())];
 
     /// <summary>
     /// The required scenarios, as approved now, that nothing kept shows a go at to its end for
-    /// <paramref name="purpose"/> on <paramref name="commit"/>. Missing stays missing: nothing here is ever filled in.
+    /// <paramref name="purpose"/> on <paramref name="commit"/>. A go that was cut off, one of another commit (the same
+    /// files under another commit are another commit) and one of an earlier version show nothing. Missing stays
+    /// missing: nothing here is ever filled in, and a run with no scenario approved is asked for none. That a go
+    /// reached its end says nothing of what it saw: that is in the evidence, and is not this function's to read.
     /// </summary>
-    public static IReadOnlyList<ScenarioRef> Missing(EngineeringRun run, string purpose, string commit) => throw new NotImplementedException();
+    public static IReadOnlyList<ScenarioRef> Missing(EngineeringRun run, string purpose, string commit) =>
+    [
+        .. Approved(run).Where(s => s.Required && !run.References!.Evidence.Any(e =>
+            e.Scenario == s.Id && e.ScenarioVersion == s.Version && e.Spec == s.Digest && e.Purpose == purpose && e.Commit == commit && e.Completion == AppCompletion.Complete)),
+    ];
+
+    private static RunReferences Own(EngineeringRun run) => run.References ??= new RunReferences();
+
+    // ---------------------------------------------------------------- the linked pull request
+
+    private static EngineeringResult Link(EngineeringRun run, LinkPullRequest c)
+    {
+        if (c.Link != null && !Canonical.IsDigest(c.Link) || c.Replaces != null && !Canonical.IsDigest(c.Replaces))
+            return No(InvalidReference, "A pull request is referred to by its link's fingerprint, and by nothing else.");
+        var current = run.References?.Link;
+        // The person links and unlinks. LlamaTree by itself only puts a link in place of the one that is there (the draft it made, once it is read back).
+        if (c.Actor != ReferenceActor.Person && !(c.Actor == ReferenceActor.Host && current != null && c.Link != null))
+            return No(NotAllowed, "Only the person links a run to a pull request or unlinks it. Nothing was changed.");
+        if (run.Phase == RunPhase.Cancelled) return Stopped();
+        if (c.Replaces != current) return No(WrongLink, "The run's link is not the one this was decided on. Read it again; nothing was changed.");
+        if ((run.References?.Revision ?? 0) != c.ExpectedRevision) return No(StaleReferences, "What the run refers to has changed since it was read. Read it again; nothing was changed.");
+        if (c.Link == current) return There();
+        var own = Own(run);
+        own.Link = c.Link;
+        own.Revision++;
+        return new EngineeringResult();
+    }
+
+    // ---------------------------------------------------------------- scenarios
+
+    /// <summary>Whether <paramref name="actor"/> may approve as <paramref name="role"/>: the person as the owner; a worker as a test designer, when neither its role nor any go it had writes the change.</summary>
+    private static bool Approves(EngineeringRun run, string actor, string role)
+    {
+        if (actor == ReferenceActor.Person) return role == AppAuthorityRole.Owner;
+        if (role != AppAuthorityRole.TestDesigner || !actor.StartsWith("worker:", StringComparison.Ordinal) || run.Worker(actor["worker:".Length..]) is not { } worker) return false;
+        bool Writes(string? roleId) => run.Roles.FirstOrDefault(r => r.Id == roleId) is not { Writes: false };
+        return !Writes(worker.RoleId) && !run.Attempts.Any(a => a.WorkerId == worker.Id && Writes(a.RoleId ?? worker.RoleId));
+    }
+
+    private static EngineeringResult Approve(EngineeringRun run, ApproveScenario c, DateTime now)
+    {
+        var s = c.Scenario;
+        if (!Approves(run, c.Actor, s.Role))
+            return No(NotAllowed, "A scenario is approved by the owner, or by someone who designs tests and writes none of the change: never by whoever writes it, and never by LlamaTree itself. Nothing was changed.");
+        if (run.Phase == RunPhase.Cancelled) return Stopped();
+        if (s.Problem is { } problem) return No(InvalidReference, problem);
+        var current = Approved(run).FirstOrDefault(a => a.Id == s.Id);
+        if (current != null && current.Version == s.Version && current.Digest == s.Digest) return There();
+        if ((run.References?.Revision ?? 0) != c.ExpectedRevision) return No(StaleReferences, "What the run refers to has changed since the approver read it. Read it again and approve again; nothing was changed.");
+        if (current != null && s.Version < current.Version) return No(StaleScenario, $"Version {current.Version} of {s.Id} is approved for this run. An earlier one doesn't come back.");
+        if (current != null && s.Version == current.Version) return No(ScenarioChanged, $"Version {s.Version} of {s.Id} is approved for this run with other contents. What was changed is another version.");
+        if (run.References is { Scenarios.Count: >= RunReferences.MaxScenarios }) return No(TooMany, $"A run keeps at most {RunReferences.MaxScenarios} approvals.");
+        var own = Own(run);
+        own.Scenarios.Add(new ScenarioRef { Id = s.Id, Version = s.Version, Digest = s.Digest, Required = s.Required, Role = s.Role, Approval = s.Approval, At = now });
+        own.Revision++;
+        return new EngineeringResult();
+    }
+
+    // ---------------------------------------------------------------- what was seen of the application
+
+    private static EngineeringResult Record(EngineeringRun run, RecordAppEvidence c, DateTime now)
+    {
+        if (c.Actor != ReferenceActor.Host) return No(NotAllowed, "What was seen of the running application is recorded by LlamaTree, from the driver it ran: never by the work under test, the lead or the person. Nothing was changed.");
+        if (run.Phase == RunPhase.Cancelled) return Stopped();
+        if (c.Evidence.Count is 0 or > MaxBatch) return No(InvalidReference, $"Between one and {MaxBatch} pieces of evidence are recorded at a time.");
+        if (c.Evidence.Select(e => e.Problem).FirstOrDefault(p => p != null) is { } problem) return No(InvalidReference, problem);
+        if (c.PlanRevision != run.PlanRevision) return No(StalePlan, "The plan has changed since this was seen. What was seen under another plan is not recorded for this one.");
+        if (c.Evidence.Any(e => e.RunId != run.RunId)) return No(EngineeringScheduler.WrongRun, $"That was seen for another run, and this is {run.RunId}: nothing was changed.");
+        if (run.Attempt(c.AttemptId) is not { } attempt || c.Evidence.Any(e => e.AttemptId != attempt.AttemptId || e.TaskId != attempt.TaskId))
+            return No(LateAttempt, "That is not of a go at a task in this run, or not of the go it is recorded for. Nothing was changed.");
+        var approved = Approved(run);
+        var kept = run.References?.Evidence ?? [];
+        var add = new List<AppEvidenceRef>();
+        foreach (var e in c.Evidence)
+        {
+            // A go at the candidate is of the task's go as it stands: what arrives for one that was given out again is late, and is not the new one's.
+            if (e.Purpose is CheckPurpose.Candidate or CheckPurpose.Diagnostic && (run.TaskOf(attempt.TaskId)?.CurrentAttemptId != attempt.AttemptId || !(AttemptStatus.Active(attempt.Status) || attempt.Status == AttemptStatus.Accepted)))
+                return No(LateAttempt, "That go at the task is over, or the task was given out again. What arrives for it now is not recorded.");
+            if (e.Purpose == CheckPurpose.Landing && run.Landings.LastOrDefault()?.Id != e.LandingId)
+                return No(LateAttempt, "That is not of the latest go at landing. What arrives for an earlier one is not recorded.");
+            if (e.Purpose == CheckPurpose.Baseline && e.Commit != run.BaseCommit)
+                return No(InvalidReference, "Evidence of the starting commit is of the commit this run started from, and of no other.");
+            if (approved.FirstOrDefault(a => a.Id == e.Scenario) is not { } scenario)
+                return No(UnapprovedScenario, $"No scenario called {e.Scenario} is approved for this run. Nothing was recorded.");
+            if (scenario.Version != e.ScenarioVersion || scenario.Digest != e.Spec)
+                return No(StaleScenario, $"That is of {e.Scenario} as it was, not as it is approved for this run now (version {scenario.Version}). Nothing seen of one version says anything of another.");
+            var known = kept.Concat(add).ToList();
+            if (known.Any(k => k.Fingerprint == e.Fingerprint)) continue;
+            if (known.Any(k => k.EvidenceId == e.EvidenceId))
+                return No(EvidenceChanged, $"Evidence is kept under the id {e.EvidenceId} that says something else. What is kept is never replaced.");
+            add.Add(new AppEvidenceRef
+            {
+                EvidenceId = e.EvidenceId, Fingerprint = e.Fingerprint, InvocationId = e.InvocationId, RunId = e.RunId, TaskId = e.TaskId, AttemptId = e.AttemptId, Purpose = e.Purpose, Commit = e.Commit, Tree = e.Tree,
+                Scenario = e.Scenario, ScenarioVersion = e.ScenarioVersion, Spec = e.Spec, LandingId = e.LandingId, Completion = e.Completion, At = now,
+            });
+        }
+        if (add.Count == 0) return There();
+        if (kept.Count + add.Count > RunReferences.MaxEvidence) return No(TooMany, $"A run keeps at most {RunReferences.MaxEvidence} references to evidence.");
+        Own(run).Evidence.AddRange(add);
+        return new EngineeringResult { TaskId = attempt.TaskId, AttemptId = attempt.AttemptId };
+    }
+
+    // ---------------------------------------------------------------- linked children
+
+    private static EngineeringResult Child(EngineeringRun run, LinkChild c)
+    {
+        if (c.Actor != ReferenceActor.Host) return No(NotAllowed, "A run is linked to a repair of what it published by LlamaTree, from the repair it reserved. Nothing was changed.");
+        if (run.Phase == RunPhase.Cancelled) return Stopped();
+        var child = c.Child;
+        if (child.Problem is { } problem) return No(InvalidReference, problem);
+        if (child.ParentRunId != run.RunId || child.ChildRunId == run.RunId)
+            return No(EngineeringScheduler.WrongRun, $"That repair is not of this run ({run.RunId}), or names this run as its own child. Nothing was changed.");
+        if (run.References?.Link is not { } link) return No(NotLinked, "This run is linked to no pull request, so there is nothing of its to repair.");
+        if (child.Link != link) return No(WrongLink, "That repair is of another pull request than the one this run is linked to. Nothing was changed.");
+        var children = run.References.Children;
+        if (children.Any(k => k.IntentId == child.IntentId && k.ChildRunId == child.ChildRunId && k.Request == child.Request)) return There();
+        // One reservation, one child: nothing of this one may be another's already, and the same thing asked for is asked for once.
+        if (children.FirstOrDefault(k => k.IntentId == child.IntentId || k.ChildRunId == child.ChildRunId || k.Request == child.Request || k.Reservations.Intersect(child.Reservations).Any()) is { } taken)
+            return No(ReservationTaken, $"The run {taken.ChildRunId} is linked already for that repair, that child or one of those reservations. A reservation has one child.");
+        if (children.Count >= RunReferences.MaxChildren) return No(TooMany, $"A run keeps at most {RunReferences.MaxChildren} linked repairs.");
+        children.Add(new ChildRef
+        {
+            ChildRunId = child.ChildRunId, ParentRunId = child.ParentRunId, IntentId = child.IntentId, Request = child.Request, Link = child.Link, Head = child.Head,
+            Reservations = [.. child.Reservations.Order(StringComparer.Ordinal)], Go = child.Go, Outcome = RepairOutcome.Reserved,
+        });
+        return new EngineeringResult();
+    }
+
+    private static EngineeringResult Outcome(EngineeringRun run, ChildOutcome c)
+    {
+        if (c.Actor != ReferenceActor.Host) return No(NotAllowed, "Where a repair stands is recorded by LlamaTree. Nothing was changed.");
+        if (run.References?.Children.FirstOrDefault(k => k.ChildRunId == c.ChildRunId && k.IntentId == c.IntentId) is not { } child)
+            return No(UnknownChild, "No such repair is linked to this run.");
+        if (child.Outcome == c.Outcome) return There();
+        var forwards = child.Outcome switch
+        {
+            RepairOutcome.Reserved => c.Outcome is RepairOutcome.Started or RepairOutcome.Superseded or RepairOutcome.Stopped,
+            RepairOutcome.Started => c.Outcome is RepairOutcome.Repaired or RepairOutcome.Unresolved or RepairOutcome.Superseded or RepairOutcome.Stopped,
+            _ => false,
+        };
+        if (!forwards) return No(WrongOutcome, $"The repair is {child.Outcome}: it doesn't go from there to \"{(RepairOutcome.All.Contains(c.Outcome) ? c.Outcome : "that")}\".");
+        child.Outcome = c.Outcome;
+        return new EngineeringResult();
+    }
 }

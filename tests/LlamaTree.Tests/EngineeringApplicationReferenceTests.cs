@@ -40,7 +40,7 @@ public class EngineeringApplicationReferenceTests(ITestOutputHelper output)
         Assert.Empty(EngineeringReferences.Approved(run.Run));
 
         Refused(EngineeringReferences.NotAllowed, await run.SendAsync(new ApproveScenario("approve-1", writer, 0, scenario)));
-        Refused(EngineeringReferences.NotAllowed, await run.SendAsync(new ApproveScenario("approve-1", writer, 0, Scenario(s => s with { Authority = new AppAuthority(AppAuthorityRole.TestDesigner, "approval-2") }))));
+        Refused(EngineeringReferences.NotAllowed, await run.SendAsync(new ApproveScenario("approve-1", writer, 0, Scenario(s => s.Approve(AppAuthorityRole.TestDesigner, "approval-2")))));
         Refused(EngineeringReferences.NotAllowed, await run.SendAsync(new ApproveScenario("approve-1", EngineeringScheduler.Lead, 0, scenario)));
         Refused(EngineeringReferences.NotAllowed, await run.SendAsync(new ApproveScenario("approve-1", ReferenceActor.Host, 0, scenario)));
         Refused(EngineeringReferences.NotAllowed, await run.SendAsync(new ApproveScenario("approve-1", "worker:nobody", 0, scenario)));
@@ -59,7 +59,7 @@ public class EngineeringApplicationReferenceTests(ITestOutputHelper output)
         var kept = Assert.Single(EngineeringReferences.Approved(run.Run));
         Assert.Equal((scenario.Id, scenario.Version, scenario.Digest, 1), (kept.Id, kept.Version, kept.Digest, run.Run.References!.Revision));
         Assert.NotNull(kept.At);
-        Ok(await run.SendAsync(new ApproveScenario("approve-2", "worker:designer", 1, Scenario(s => s with { Id = "booking.adjacent", Authority = new AppAuthority(AppAuthorityRole.TestDesigner, "approval-2") }))));
+        Ok(await run.SendAsync(new ApproveScenario("approve-2", "worker:designer", 1, Scenario(s => (s with { Id = "booking.adjacent" }).Approve(AppAuthorityRole.TestDesigner, "approval-2")))));
         Assert.Equal(["booking.adjacent", "booking.overlap"], EngineeringReferences.Approved(run.Run).Select(s => s.Id).Order());
     }
 
@@ -68,7 +68,7 @@ public class EngineeringApplicationReferenceTests(ITestOutputHelper output)
     {
         await using var run = await RunAsync();
         var first = Scenario();
-        var second = Scenario(s => s with { Version = 2, Required = false, Authority = new AppAuthority(AppAuthorityRole.Owner, "approval-3") });
+        var second = Scenario(s => (s with { Version = 2, Required = false }).Approve(AppAuthorityRole.Owner, "approval-3"));
         Assert.NotEqual(first.Digest, second.Digest);   // required made optional is another scenario
 
         // An editor that read the references before the last change decided on something that is no longer there.
@@ -168,7 +168,7 @@ public class EngineeringApplicationReferenceTests(ITestOutputHelper output)
         Assert.Single(EngineeringReferences.Missing(run.Run, CheckPurpose.Baseline, Commit));
 
         // Made optional, it is asked for no longer; what was seen of the version before stays what it was.
-        Ok(await run.SendAsync(new ApproveScenario("approve-2", ReferenceActor.Person, 1, Scenario(s => s with { Version = 2, Required = false, Authority = new AppAuthority(AppAuthorityRole.Owner, "approval-3") }))));
+        Ok(await run.SendAsync(new ApproveScenario("approve-2", ReferenceActor.Person, 1, Scenario(s => (s with { Version = 2, Required = false }).Approve(AppAuthorityRole.Owner, "approval-3")))));
         Assert.Empty(EngineeringReferences.Missing(run.Run, CheckPurpose.Candidate, Commit));
         Assert.Equal(2, run.Run.References!.Evidence.Count);
     }

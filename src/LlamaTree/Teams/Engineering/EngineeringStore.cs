@@ -48,6 +48,8 @@ internal sealed partial class EngineeringStore(string dataFolder)
         var path = PathOf(run.RunId);
         if (Newer(path) is { } theirs)
             throw new InvalidOperationException($"This run was saved by a newer LlamaTree (format {theirs}; this one writes {EngineeringRun.CurrentSchema}), so it's left as it is.");
+        if (Beyond(path) is { } beyond)
+            throw new InvalidOperationException($"This run was saved by a newer LlamaTree ({beyond}), so it's left as it is.");
         MakeFolder(Path.GetDirectoryName(path)!);
         // The first time a run kept in an earlier format is written in this one, the file as that LlamaTree left it is
         // put beside it (run.v2.json), once and never written again: going back to that LlamaTree means putting it back.
@@ -83,6 +85,11 @@ internal sealed partial class EngineeringStore(string dataFolder)
                 if (Newer(path) is { } theirs)
                 {
                     problems.Add($"The engineering run {id} was saved by a newer LlamaTree (format {theirs}), so it isn't shown here. It's kept as it is.");
+                    continue;
+                }
+                if (Beyond(path) is { } beyond)
+                {
+                    problems.Add($"The engineering run {id} was saved by a newer LlamaTree ({beyond}), so it isn't shown here. It's kept as it is.");
                     continue;
                 }
                 var run = JsonFile.Read<EngineeringRun>(path, EngineeringRun.Json);
@@ -185,6 +192,35 @@ internal sealed partial class EngineeringStore(string dataFolder)
 
     /// <summary>The format of the run kept at <paramref name="path"/>, when it's newer than this LlamaTree writes; else null (also when there's no file, or it can't be parsed).</summary>
     private static int? Newer(string path) => Format(path) is { } n && n > EngineeringRun.CurrentSchema ? n : null;
+
+    /// <summary>
+    /// What in the run kept at <paramref name="path"/> is of a version this LlamaTree doesn't have, though the file's
+    /// format is one it reads: its references (<see cref="RunReferences.CurrentVersion"/>), or the rules a result in it
+    /// was judged by (<see cref="CheckPolicy.Version"/>). Such a run is neither opened nor written over: read as this
+    /// version's, what it says would be taken for something else, and saved again, what this one doesn't know would be lost.
+    /// Null when there is nothing of the kind (also when there's no file, or it can't be parsed).
+    /// </summary>
+    private static string? Beyond(string path)
+    {
+        if (!File.Exists(path)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+            static int? Number(JsonElement of, string name) => of.ValueKind == JsonValueKind.Object && of.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) ? n : null;
+            static int Rules(JsonElement of, string list) =>
+                of.ValueKind == JsonValueKind.Object && of.TryGetProperty(list, out var items) && items.ValueKind == JsonValueKind.Array ? items.EnumerateArray().Select(i => Number(i, "policyVersion") ?? 0).DefaultIfEmpty(0).Max() : 0;
+            if (root.TryGetProperty("references", out var references) && Number(references, "version") is { } version && version > RunReferences.CurrentVersion)
+                return $"its references to a pull request and to tests of the running application are version {version}; this one reads up to {RunReferences.CurrentVersion}";
+            var rules = Math.Max(Rules(root, "evidence"), root.TryGetProperty("preflight", out var preflight) ? Rules(preflight, "checks") : 0);
+            return rules > CheckPolicy.Version ? $"a result in it was judged by the rules numbered {rules}; this one has up to {CheckPolicy.Version}" : null;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
 
     /// <summary>The format the file at <paramref name="path"/> says it is in; null when there's no file, it can't be parsed, or it doesn't say.</summary>
     private static int? Format(string path)
