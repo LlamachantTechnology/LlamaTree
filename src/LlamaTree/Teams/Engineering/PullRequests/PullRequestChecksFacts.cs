@@ -157,7 +157,17 @@ internal sealed record PrCheckDelivery(string Source, string Id, string Commit, 
 /// context), with the one that stands. Two jobs called "test" from two apps, two workflows or two events are two of
 /// these; the same job gone at twice is one, with both goes kept.
 /// </summary>
-/// <param name="Key">What it is known by: a digest of where it came from, who made it, its workflow, what started the workflow and its name (a commit status: of its context alone, as GitHub keeps one latest status per context).</param>
+/// <param name="Key">
+/// What it is known by: a digest of where it came from, who made it (the app's number), GitHub's number for its
+/// workflow, what started the workflow and its name (a commit status: of its context alone, as GitHub keeps one
+/// latest status per context). The name a workflow shows is not in it. Where the app's number or the workflow was
+/// not read, the key is of another form (<paramref name="Tie"/>) and never equal to the whole one: a reproduction
+/// or anything else kept by key does not carry over between forms. A repair is keyed on the delivery
+/// (<see cref="FeedbackRef"/>, GitHub's own id for the check run or status), which does not depend on any of this.
+/// </param>
+/// <param name="WorkflowId">GitHub's number for the workflow; null when it is of none or that was not read.</param>
+/// <param name="Tie">A <see cref="PrCheckTie"/>.</param>
+/// <param name="CarriedOver">Whether its pass is one of an earlier go at its run, kept because the later go ended in success and does not list it. Rests on an assumption about GitHub that was not checked.</param>
 /// <param name="Source">A <see cref="PrCheckSource"/>.</param>
 /// <param name="Producer">Who made it, as the snapshot names a producer.</param>
 /// <param name="AppId">GitHub's number for the app that made the delivery that stands; null when it wasn't read.</param>
@@ -209,6 +219,8 @@ internal sealed record PrChecksRules(bool SkippedSatisfiesHost = false, bool Neu
 /// <param name="Head">The head that is asked about, in full, when whoever asks knows one (the candidate's parent, the link as validated); null to take the snapshot's.</param>
 /// <param name="Base">The same for the base.</param>
 /// <param name="Now">The time, from whoever asks. Only held against <see cref="PrChecksRules.MaxAge"/>.</param>
+/// <param name="Link">The link the reading was made for. A snapshot keeps it as a digest only, so it is needed to tell that what was read beside the snapshot is of the same pull request; without it nothing read beside is gone by.</param>
+/// <param name="RunOrder">Where each workflow run comes among the runs of its workflow, where whoever asks read that. Without it, which of two runs is the later is not known, and ids are never taken for it.</param>
 internal sealed record PrChecksAsk(PrSnapshot? Snapshot, PrObservation? Observation, string Freshness, string? Head = null, string? Base = null, DateTimeOffset? Now = null, PrChecksRules? Rules = null,
     PrLink? Link = null, IReadOnlyList<PrRunOrder>? RunOrder = null)
 {
@@ -231,7 +243,7 @@ internal sealed record PrChecksAsk(PrSnapshot? Snapshot, PrObservation? Observat
 /// <param name="Head">The snapshot's head; null without one.</param>
 /// <param name="Base">The snapshot's base.</param>
 /// <param name="Snapshot">The snapshot's fingerprint.</param>
-/// <param name="Binding">A digest of the link, the head, the base, the snapshot's fingerprint, what GitHub requires as it was read, the project's list and the rules: what this decision is of.</param>
+/// <param name="Binding">A digest of the link, the head, the base, the snapshot's fingerprint, what GitHub requires as it was read, the project's list, the rules, and everything read beside the snapshot (which pull request, which app made each check, which status is the latest, what is queued, each run's workflow, the order of the runs): what this decision is of.</param>
 /// <param name="Host">What GitHub's own requirements come to (a <see cref="PrSideState"/>).</param>
 /// <param name="Project">What the project's own list comes to (a <see cref="PrSideState"/>).</param>
 /// <param name="Required">Everything required, in one order.</param>
