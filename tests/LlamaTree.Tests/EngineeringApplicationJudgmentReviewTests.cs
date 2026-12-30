@@ -54,8 +54,9 @@ public class EngineeringApplicationJudgmentReviewTests
         Assert.Equal((false, AppRepairCode.NeedsPerson, false), (often.Repair.Eligible, often.Repair.Code, often.Repair.Retry));
         Assert.NotEqual(NextAction.Repair, Decide(Judge(Feature, Candidate(), four.Select(go => Fallen(Feature, Candidate(), go)))).Next);
 
-        // Something that does differ, seen in a go that didn't go to its end: shown, and not yet a failure of the application.
-        AppEvidence[] cut = [Seen(Feature, Candidate(), "go-1", (Status, "201")) with { Completion = AppCompletion.Incomplete }, Seen(Feature, Candidate(), "go-2", (Status, "201")) with { Completion = AppCompletion.Interrupted }];
+        // Something that does differ, seen in a go that was stopped: shown, and not yet a failure of the application.
+        // (In a go that was cut short by its own word it is read, and counts: see the eighth review's tests.)
+        AppEvidence[] cut = [Seen(Feature, Candidate(), "go-1", (Status, "201")) with { Completion = AppCompletion.Interrupted }, Seen(Feature, Candidate(), "go-2", (Status, "201")) with { Completion = AppCompletion.Interrupted }];
         var unfinished = Only(Judge(Feature, Candidate(), cut));
         Assert.NotEqual(AppFact.Failed, unfinished.State);
         Assert.All(unfinished.Attempts, a => Assert.Equal(AppCompare.Unconfirmed, a.Assertions.Single(c => c.Name == Status).Result));

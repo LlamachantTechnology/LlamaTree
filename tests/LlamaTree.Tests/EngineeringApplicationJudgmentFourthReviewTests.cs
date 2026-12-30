@@ -353,11 +353,14 @@ public class EngineeringApplicationJudgmentFourthReviewTests
             Assert.True(result.State == AppFact.Inconclusive, $"{what}: {result.State} {result.Explanation}");
             Assert.Contains(AppReason.Contradictory, Codes(result));
             Assert.Equal((false, AppRepairCode.Contradictory, false), Repair(result));
+            // What a go read and found wrong before it was cut short is read: beside a pass it is a thing that held in one go and failed in another,
+            // and by itself the failure it is, seen once and run again.
+            var read = what == "cut short by its own word";
             // What it said failed is still shown, as something that counts for nothing by itself.
-            Assert.Contains(result.Findings, f => f.Name == Count && f.Kind == AppFindingKind.Unconfirmed);
+            if (!read) Assert.Contains(result.Findings, f => f.Name == Count && f.Kind == AppFindingKind.Unconfirmed);
             // By itself it is no failure, and the go is run again.
             var alone = Only(Asked(Feature, t, bad));
-            Assert.True(alone.State == AppFact.Inconclusive && !alone.Repair.Eligible && alone.Repair.Retry, $"{what}, alone: {alone.State} {alone.Repair.Code}");
+            Assert.True(alone.State == (read ? AppFact.Failed : AppFact.Inconclusive) && !alone.Repair.Eligible && alone.Repair.Retry, $"{what}, alone: {alone.State} {alone.Repair.Code}");
         }
         // What can't be read at all said nothing anyone knows: its go is unclean, and a later whole go settles it. (Whether it said a failure is not known here.)
         Assert.Equal(AppFact.Passed, Only(Asked(Feature, t, [AppObservation.Read("{", "go-1", Scenario), Delivered(pass)])).State);

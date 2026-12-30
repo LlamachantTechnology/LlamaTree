@@ -467,4 +467,78 @@ public class EngineeringApplicationJudgmentEighthReviewTests
         Assert.DoesNotContain("everything held in it", why);
         Assert.Equal(AppNext.AskPerson, r.Next);
     }
+
+    // ---- from the review of the HTTP driver: a reply that lacks what the scenario keeps of it ----
+
+    [Fact]
+    public void A_reply_that_came_whole_and_lacks_what_the_scenario_keeps_of_it_is_a_failure_and_a_step_that_got_no_reply_is_not()
+    {
+        var capturing = Pinned(o => { o["intent"] = AppIntent.Feature; o["steps"]![0]!["capture"] = new JsonObject { ["id"] = "id" }; });
+        const string kept = "contained/capture.id";
+        var t = Candidate().Go(capturing, "go-1", 1).Go(capturing, "go-2", 2);
+        // The step was answered (its status is there) and the driver says what it was to keep was not in the reply: no id, an id that is null, a body that is no JSON.
+        foreach (var absent in new[] { true, false })
+        {
+            AppEvidence Lacks(string go) => Seen(capturing, t, go, (kept, "null")).With(kept, a => a with { Outcome = AssertionOutcome.Failed, Absent = absent });
+            var once = Only(Asked(capturing, t with { Goes = [.. t.Goes!.Take(1)] }, D(Lacks("go-1"))));
+            Assert.True((AppFact.Failed, AppRepairCode.Repeat, AppNext.RunResult) == (once.State, once.Repair.Code, once.Next), $"absent {absent}: {once.State} {once.Repair.Code} {once.Explanation}");
+            Assert.Equal(AppCompare.Failed, Assert.Single(once.Attempts).Assertions.Single(c => c.Name == kept).Result);
+            var twice = Only(Asked(capturing, t, D(Lacks("go-1"), Lacks("go-2"))));
+            Assert.Equal((AppFact.Failed, true, AppNext.Repair), (twice.State, twice.Repair.Eligible, twice.Next));
+            Assert.Contains(twice.Findings, f => f.Name == kept && f.Kind == AppFindingKind.New && f.Seen == 2);
+            Assert.Contains(kept, twice.Repair.Assertions);
+        }
+        // Something that is no text and no number is the failure it was.
+        AppEvidence Odd(string go) => Seen(capturing, t, go, (kept, "{\"v\":\"b-2\"}")).With(kept, a => a with { Outcome = AssertionOutcome.Failed });
+        Assert.True(Only(Asked(capturing, t, D(Odd("go-1"), Odd("go-2")))).Repair.Eligible);
+
+        // "Not observed" is for a step that got no whole reply or was not sent, and is said by the delivery: by the driver's own word for the thing,
+        AppEvidence Unseen(string go) => Seen(capturing, t, go, (kept, "null")).With(kept, a => a with { Outcome = AssertionOutcome.NotObserved });
+        // by a step with no status (no reply came),
+        AppEvidence Silent(string go) => Seen(capturing, t, go, (kept, "null"), (Status, "null")).With(kept, a => a with { Outcome = AssertionOutcome.Failed }).With(Status, a => a with { Outcome = AssertionOutcome.Failed });
+        // or by a status the driver says it did not see.
+        AppEvidence Unanswered(string go) => Seen(capturing, t, go, (kept, "null")).With(kept, a => a with { Outcome = AssertionOutcome.Failed }).With(Status, a => a with { Outcome = AssertionOutcome.NotObserved, Actual = "null" });
+        foreach (var (what, made) in new (string, Func<string, AppEvidence>)[] { ("the driver's word", Unseen), ("no status", Silent), ("a status not seen", Unanswered) })
+        {
+            var r = Only(Asked(capturing, t, D(made("go-1"), made("go-2"))));
+            Assert.True(r.State == AppFact.Inconclusive && !r.Repair.Eligible, $"{what}: {r.State} {r.Repair.Code}");
+            Assert.DoesNotContain(r.Findings, f => f.Name == kept);
+            Assert.All(r.Attempts, a => Assert.Equal(AppCompare.NotObserved, a.Assertions.Single(c => c.Name == kept).Result));
+        }
+    }
+
+    // ---- from the review of the HTTP driver: what was read and is wrong, in a go that then did not go to its end ----
+
+    [Fact]
+    public void What_a_go_read_and_found_wrong_before_it_was_cut_short_is_a_failure_to_be_seen_again_and_what_it_found_right_is_no_pass()
+    {
+        var t = Candidate().Go(Feature, "go-1", 1).Go(Feature, "go-2", 2);
+        AppEvidence Cut(string go, string completion = AppCompletion.Incomplete) => Seen(Feature, t, go, (Status, "201")) with { Completion = completion };
+        // A status that was read and is wrong, in a go whose reply then did not come whole: the failure it is, seen once.
+        var once = Only(Asked(Feature, t with { Goes = [.. t.Goes!.Take(1)] }, D(Cut("go-1"))));
+        Assert.True((AppFact.Failed, (false, AppRepairCode.Repeat, true), AppNext.RunResult) == (once.State, Repair(once), once.Next), $"{once.State} {once.Repair.Code} {once.Explanation}");
+        Assert.Equal(AppCompare.Failed, Assert.Single(once.Attempts).Assertions.Single(c => c.Name == Status).Result);
+        Assert.False(once.Attempts[0].Whole);
+        // A second go that shows the same, cut short or whole: a finding, and a repair.
+        foreach (var second in new[] { Cut("go-2"), Seen(Feature, t, "go-2", (Status, "201")) })
+        {
+            var twice = Only(Asked(Feature, t, D(Cut("go-1"), second)));
+            Assert.Equal((AppFact.Failed, true, AppNext.Repair), (twice.State, twice.Repair.Eligible, twice.Next));
+            Assert.Contains(twice.Findings, f => f.Name == Status && f.Kind == AppFindingKind.New && f.Seen == 2);
+        }
+        // What such a go found right is no pass: it did not go to its end.
+        var held = Only(Asked(Feature, t with { Goes = [.. t.Goes!.Take(1)] }, D(Seen(Feature, t, "go-1") with { Completion = AppCompletion.Incomplete })));
+        Assert.NotEqual(AppFact.Passed, held.State);
+        Assert.Equal(AppNext.RunResult, held.Next);
+        // Beside a whole go that held, it is two things that don't agree.
+        Assert.Equal(Disagree, Repair(Only(Asked(Feature, t, D(Cut("go-1"), Seen(Feature, t, "go-2"))))));
+        // A go that was stopped, and one in which the host itself saw the application not run as it should, are as they were: what they saw differ is shown, and is no failure.
+        var stopped = Only(Asked(Feature, t with { Goes = [.. t.Goes!.Take(1)] }, D(Cut("go-1", AppCompletion.Interrupted))));
+        Assert.NotEqual(AppFact.Failed, stopped.State);
+        Assert.Equal(AppCompare.Unconfirmed, Assert.Single(stopped.Attempts).Assertions.Single(c => c.Name == Status).Result);
+        var down = Candidate().Troubled(Feature, "go-1", AppHostTrouble.Ended, 1);
+        var fell = Only(Asked(Feature, down, D(Seen(Feature, down, "go-1", (Status, "201")) with { Completion = AppCompletion.Incomplete })));
+        Assert.NotEqual(AppFact.Failed, fell.State);
+        Assert.Equal(AppCompare.Unconfirmed, Assert.Single(fell.Attempts).Assertions.Single(c => c.Name == Status).Result);
+    }
 }
