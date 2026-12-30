@@ -185,7 +185,18 @@ internal sealed record AppPinned(AppSpec Spec, AppProfile Profile, AppDriverVers
     public IReadOnlyList<string> Actions => [.. Spec.Steps.Select(s => s.Action).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
 }
 
-/// <summary>The trusted profiles of this installation. A shape only: nothing is read or resolved yet.</summary>
+/// <summary>
+/// The trusted profiles of this installation: what may be built and started for a scenario, which drivers there
+/// are in which versions, and which seeds. Kept by the host in LlamaTree's data folder, outside the repository
+/// and every worktree (<see cref="Load"/> refuses any other place), read strictly, and the only thing a scenario's
+/// profile, driver and fixture names are ever resolved against. The repository under test supplies none of it:
+/// a candidate can't choose what judges it or what is started in its name.
+/// </summary>
+/// <remarks>
+/// One file, <see cref="CatalogFile"/>, with the files it refers to beside it, each hashed again when it is loaded.
+/// A profile's command is an executable and a list of arguments. A command line in one text ("command", or a
+/// text where the list belongs) is refused and never taken apart, and so is a shell as the executable.
+/// </remarks>
 internal sealed record AppTrusted(IReadOnlyList<AppProfile> Profiles, IReadOnlyList<AppDriverVersion> Drivers, IReadOnlyList<AppFixture> Fixtures)
 {
     public const int Schema = 1;
@@ -193,23 +204,225 @@ internal sealed record AppTrusted(IReadOnlyList<AppProfile> Profiles, IReadOnlyL
 
     internal static JsonArray Files(IEnumerable<AppFileRef> files) => new([.. files.OrderBy(f => f.Name, StringComparer.Ordinal).Select(f => (JsonNode)new JsonObject { ["name"] = f.Name, ["digest"] = f.Digest })]);
 
-    public JsonObject ToJson() => new() { ["schema"] = Schema };
+    public JsonObject ToJson() => new()
+    {
+        ["schema"] = Schema,
+        ["profiles"] = new JsonArray([.. Profiles.Select(p => (JsonNode)p.ToJson())]),
+        ["drivers"] = new JsonArray([.. Drivers.Select(d => (JsonNode)d.ToJson())]),
+        ["fixtures"] = new JsonArray([.. Fixtures.Select(f => (JsonNode)f.ToJson())]),
+    };
 
-    public AppRefusal? Problem => null;
+    private static bool Names(IEnumerable<string> names) => names.All(FactRules.Name) && FactRules.Twice(names, n => n) == null;
 
-    public static AppOutcome<AppTrusted> Read(string? json) => AppOutcome<AppTrusted>.No("not_there_yet", "Approved scenarios are not there yet.");
+    private static bool FileName(string name) => name.Length is > 0 and <= 200 && name == Path.GetFileName(name) && name is not ("." or "..") && !name.Equals(CatalogFile, StringComparison.OrdinalIgnoreCase)
+        && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
 
-    public static AppOutcome<AppTrusted> Load(string folder, IEnumerable<string> checkouts) => AppOutcome<AppTrusted>.No("not_there_yet", "Approved scenarios are not there yet.");
+    private static bool Kept(IReadOnlyList<AppFileRef> files) => files.All(f => FileName(f.Name) && Canonical.IsDigest(f.Digest)) && FactRules.Twice(files, f => f.Name.ToLowerInvariant()) == null;
 
-    public AppOutcome<AppPinned> Pin(AppSpec spec) => AppOutcome<AppPinned>.No("not_there_yet", "Approved scenarios are not there yet.");
+    /// <summary>What keeps this from being whole, as a refusal; null when it is.</summary>
+    public AppRefusal? Problem
+    {
+        get
+        {
+            static AppRefusal No(string why) => new(FactProblem.Invalid, why);
+            foreach (var d in Drivers)
+            {
+                if (!FactRules.Name(d.Id) || d.Version <= 0) return No("A driver is named by a name, with a version of 1 or more.");
+                if (AppActions.Of(d.Id) is not { } known) return new AppRefusal(AppRefused.UnknownDriver, $"\"{d.Id}\" is not a driver LlamaTree has ({string.Join(", ", AppActions.Drivers.Select(a => a.Driver))}).");
+                if (d.Kind != known.Kind) return new AppRefusal(AppRefused.KindMismatch, $"The {d.Id} driver drives a {known.Kind}, and is listed as driving a {d.Kind}.");
+                if (!Canonical.IsDigest(d.Build)) return No($"The {d.Id} driver's build is named by its digest.");
+                if (!Names(d.Resources) || d.Cleanup.Any(c => !AppCleanupDuty.All.Contains(c))) return No($"The {d.Id} driver's resources are names, each once, and what it puts away is said in the words there are for that ({string.Join(", ", AppCleanupDuty.All)}).");
+            }
+            foreach (var f in Fixtures)
+                if (!FactRules.Name(f.Id) || f.Version <= 0 || !Kept(f.Files)) return No("A fixture is named by a name, with a version of 1 or more, and its files each by a plain file name, once, and the digest of its contents.");
+            foreach (var p in Profiles)
+            {
+                if (!FactRules.Name(p.Id) || p.Version <= 0) return No("A profile is named by a name, with a version of 1 or more.");
+                if (!AppKind.All.Contains(p.Kind)) return No($"\"{p.Kind}\" is not something a profile starts ({string.Join(", ", AppKind.All)}).");
+                if (p.Drivers.Count == 0 || !Names(p.Drivers)) return No($"The profile {p.Id} says which drivers it may be driven by, each once.");
+                foreach (var driver in p.Drivers)
+                {
+                    if (AppActions.Of(driver) is not { } known) return new AppRefusal(AppRefused.UnknownDriver, $"The profile {p.Id} names \"{driver}\", which is not a driver LlamaTree has.");
+                    if (known.Kind != p.Kind) return new AppRefusal(AppRefused.KindMismatch, $"The profile {p.Id} starts a {p.Kind}, and the {driver} driver drives a {known.Kind}: one never stands in for the other.");
+                }
+                if (p.Fixtures.Count == 0 || !Names(p.Fixtures) || !Names(p.Resources)) return No($"The profile {p.Id} names its fixtures (at least one) and its resources by names, each once.");
+                if (p.Cleanup.Any(c => !AppCleanupDuty.All.Contains(c)) || FactRules.Twice(p.Cleanup, c => c) != null) return No($"What the profile {p.Id} puts away is said in the words there are for that ({string.Join(", ", AppCleanupDuty.All)}), each once.");
+                if (!Kept(p.Files)) return No($"The files of the profile {p.Id} are each named by a plain file name, once, and the digest of its contents.");
+                if ((p.Build?.Problem($"What builds the profile {p.Id}") ?? p.Launch.Problem($"What starts the profile {p.Id}")) is { } command) return command;
+            }
+            if (FactRules.Twice(Profiles, p => p.Id + "/" + p.Version) is { } profile) return No($"The profile {profile} is there twice: one version is one content.");
+            if (FactRules.Twice(Drivers, d => d.Id + "/" + d.Version) is { } twice) return No($"The driver {twice} is there twice: one version is one content.");
+            if (FactRules.Twice(Fixtures, f => f.Id + "/" + f.Version) is { } fixture) return No($"The fixture {fixture} is there twice: one version is one content.");
+            return null;
+        }
+    }
 
-    public AppOutcome<AppCommand> Launch(AppSpec spec, IReadOnlyDictionary<string, string> values) => AppOutcome<AppCommand>.No("not_there_yet", "Approved scenarios are not there yet.");
+    /// <summary>The trusted profiles written as <paramref name="json"/>, or the code they are refused under and why.</summary>
+    public static AppOutcome<AppTrusted> Read(string? json)
+    {
+        var read = FactObject.Read(json, "The trusted profiles", Schema, o =>
+        {
+            var profiles = o.List("profiles", p =>
+            {
+                var (id, version, kind, drivers) = (p.Text("id"), p.Int("version", int.MinValue), p.Text("kind"), p.Texts("drivers"));
+                var build = p.Json("build") == "null" ? null : Command(p, "build");
+                var launch = Command(p, "launch");
+                var profile = new AppProfile(id, version, kind, drivers, build, launch, p.Texts("fixtures"), p.Texts("resources"), p.Texts("cleanup"), Refs(p));
+                Known(p, $"The profile {id}");
+                return profile;
+            });
+            var drivers = o.List("drivers", d =>
+            {
+                var driver = new AppDriverVersion(d.Text("id"), d.Int("version", int.MinValue), d.Text("kind"), d.Text("build"), d.Texts("resources"), d.Texts("cleanup"));
+                Known(d, $"The driver {driver.Id}");
+                return driver;
+            });
+            var fixtures = o.List("fixtures", f =>
+            {
+                var fixture = new AppFixture(f.Text("id"), f.Int("version", int.MinValue), Refs(f));
+                Known(f, $"The fixture {fixture.Id}");
+                return fixture;
+            });
+            Known(o, "The trusted profiles");
+            var trusted = new AppTrusted(profiles, drivers, fixtures);
+            return trusted.Problem is { } problem ? throw new FactRefused(problem.Code, problem.Why) : trusted;
+        });
+        return read.Value != null ? new AppOutcome<AppTrusted>(read.Value) : AppOutcome<AppTrusted>.No(read.Problem ?? FactProblem.Invalid, read.Why ?? "The trusted profiles can't be read.");
+    }
 
-    public AppOutcome<AppCommand> Build(AppSpec spec, IReadOnlyDictionary<string, string> values) => AppOutcome<AppCommand>.No("not_there_yet", "Approved scenarios are not there yet.");
+    private static IReadOnlyList<AppFileRef> Refs(FactObject o) => o.List("files", f => new AppFileRef(f.Text("name"), f.Text("digest")));
+
+    /// <summary>Refuses whatever of <paramref name="o"/> nothing took: as what it would have been where its name says (a command line, a script, a query), and otherwise as no part of the record.</summary>
+    private static void Known(FactObject o, string where)
+    {
+        foreach (var p in o.Rest())
+        {
+            var refusal = AppActions.Untaken(where, p.Name, FactProblem.Unknown);
+            throw new FactRefused(refusal.Code, refusal.Why);
+        }
+    }
+
+    private static AppCommand Command(FactObject profile, string name)
+    {
+        const string line = "is a command line in one text. Nothing here takes a line apart or gives one to a shell: what is started is an executable and a list of arguments, each one text.";
+        if (profile.Json(name).StartsWith('"')) throw new FactRefused(AppRefused.Shell, $"The profile's \"{name}\" {line}");
+        var c = profile.Object(name);
+        var executable = c.Text("executable", AppCommand.MaxText);
+        var written = c.Json("arguments");
+        if (written.StartsWith('"')) throw new FactRefused(AppRefused.Shell, $"The \"arguments\" of the profile's \"{name}\" {line}");
+        using var arguments = JsonDocument.Parse(written);
+        if (arguments.RootElement.ValueKind != JsonValueKind.Array || arguments.RootElement.EnumerateArray().Any(a => a.ValueKind != JsonValueKind.String))
+            throw c.Invalid("arguments", "is not a list of texts.");
+        Known(c, $"The profile's \"{name}\"");
+        return new AppCommand(executable, [.. arguments.RootElement.EnumerateArray().Select(a => a.GetString()!)]);
+    }
+
+    /// <summary>
+    /// The trusted profiles kept in <paramref name="folder"/>, which has to be outside every folder in
+    /// <paramref name="checkouts"/> (the repository and each worktree) as they really are, with every file they
+    /// refer to hashed again; or the code they are refused under and why.
+    /// </summary>
+    public static AppOutcome<AppTrusted> Load(string folder, IEnumerable<string> checkouts)
+    {
+        if (AppPlaces.Misplaced(folder, checkouts, "The trusted profiles") is { } misplaced) return AppOutcome<AppTrusted>.No(AppRefused.Misplaced, misplaced);
+        string json;
+        try { json = File.ReadAllText(Path.Combine(folder, CatalogFile)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return AppOutcome<AppTrusted>.No(AppRefused.Unreadable, $"The trusted profiles can't be read: {ex.Message}"); }
+        var read = Read(json);
+        if (read.Value is not { } trusted) return read;
+        foreach (var file in trusted.Profiles.SelectMany(p => p.Files).Concat(trusted.Fixtures.SelectMany(f => f.Files)))
+            if (OriginPaths.HashOf(Path.Combine(folder, file.Name)) is not { } now || "sha256:" + now != file.Digest)
+                return AppOutcome<AppTrusted>.No(AppRefused.ChangedSinceKept, $"{file.Name}, kept with the trusted profiles, is not there or is no longer what its digest says. Nothing is started or seeded from a file that changed after it was approved.");
+        return read;
+    }
+
+    private static T? Version<T>(IEnumerable<T> all, Func<T, string> id, Func<T, int> version, string name, int? wanted) where T : class =>
+        all.Where(x => id(x) == name && (wanted == null || version(x) == wanted)).OrderBy(version).LastOrDefault();
+
+    /// <summary>
+    /// <paramref name="spec"/> with everything it runs with said by version: held to its driver's actions, its
+    /// profile, driver and fixture found here (in the versions it says, or the newest where it says none), the
+    /// profile started by that driver from that fixture, and the resources they need named. Or the code it is
+    /// refused under and why. A scenario already pinned comes back as it is when all of that still holds.
+    /// </summary>
+    public AppOutcome<AppPinned> Pin(AppSpec spec)
+    {
+        static AppOutcome<AppPinned> No(string code, string why) => AppOutcome<AppPinned>.No(code, why);
+        if (AppActions.Problem(spec) is { } untyped) return AppOutcome<AppPinned>.No(untyped);
+        var kind = AppActions.Of(spec.Driver)!.Kind;
+        if (Version(Profiles, p => p.Id, p => p.Version, spec.Profile, spec.ProfileVersion) is not { } profile)
+            return Profiles.Any(p => p.Id == spec.Profile) ? No(AppRefused.UnknownVersion, $"The profile {spec.Profile} is not approved in version {spec.ProfileVersion}.")
+                : No(AppRefused.UnknownProfile, $"No profile called {spec.Profile} is approved on this installation. A scenario names a profile the owner approved; it never says a program itself.");
+        if (Version(Drivers, d => d.Id, d => d.Version, spec.Driver, spec.DriverVersion) is not { } driver)
+            return No(Drivers.Any(d => d.Id == spec.Driver) ? AppRefused.UnknownVersion : AppRefused.UnknownDriver, $"The {spec.Driver} driver is not installed{(spec.DriverVersion is { } v ? $" in version {v}" : "")}.");
+        if (profile.Kind != kind) return No(AppRefused.KindMismatch, $"The profile {profile.Id} starts a {profile.Kind}, and the {spec.Driver} driver drives a {kind}: one never stands in for the other.");
+        if (!profile.Drivers.Contains(spec.Driver)) return No(AppRefused.DriverNotOffered, $"The profile {profile.Id} is not approved to be driven by the {spec.Driver} driver ({string.Join(", ", profile.Drivers)}).");
+        if (Version(Fixtures, f => f.Id, f => f.Version, spec.Fixture, spec.FixtureVersion) is not { } fixture)
+            return Fixtures.Any(f => f.Id == spec.Fixture) ? No(AppRefused.UnknownVersion, $"The fixture {spec.Fixture} is not kept in version {spec.FixtureVersion}.")
+                : No(AppRefused.UnknownFixture, $"No fixture called {spec.Fixture} is kept on this installation.");
+        if (!profile.Fixtures.Contains(spec.Fixture)) return No(AppRefused.FixtureNotOffered, $"The profile {profile.Id} can't be started from the fixture {spec.Fixture} ({string.Join(", ", profile.Fixtures)}).");
+        var needed = profile.Resources.Concat(driver.Resources).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+        if (spec.Resources.Count > 0 && needed.Except(spec.Resources).FirstOrDefault() is { } missing)
+            return No(AppRefused.ResourceMissing, $"The scenario names the resources it needs to itself and leaves out {missing}, which its profile or its driver needs.");
+        var pinned = spec with
+        {
+            Kind = kind, ProfileVersion = profile.Version, DriverVersion = driver.Version, FixtureVersion = fixture.Version,
+            Resources = [.. spec.Resources.Concat(needed).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)],
+        };
+        // Filling the versions in changes the content, so an approval of what was there before is of something else: it is left out, never carried over.
+        if (pinned.Authority is { } by && by.Digest != pinned.Digest) pinned = pinned with { Authority = null };
+        if (pinned.Problem is { } problem) return No(FactProblem.Invalid, problem);
+        var environment = Canonical.Digest(AppPinned.EnvironmentRecord, new JsonObject
+        {
+            ["profile"] = new JsonObject { ["id"] = profile.Id, ["version"] = profile.Version, ["digest"] = profile.Digest },
+            ["driver"] = new JsonObject { ["id"] = driver.Id, ["version"] = driver.Version, ["digest"] = driver.Digest },
+            ["fixture"] = new JsonObject { ["id"] = fixture.Id, ["version"] = fixture.Version, ["digest"] = fixture.Digest },
+        });
+        return new AppOutcome<AppPinned>(new AppPinned(pinned, profile, driver, fixture, environment, AppPinned.IdentityOf(pinned.Digest, environment)));
+    }
+
+    /// <summary>
+    /// What starts the application for <paramref name="spec"/>, which has to say its versions: the approved
+    /// profile's executable and its arguments as a list, with what the host gives filled in
+    /// (<paramref name="values"/>, by <see cref="AppPlaceholder"/>). Nothing of it comes from the scenario but the
+    /// profile's name and the fixture's.
+    /// </summary>
+    public AppOutcome<AppCommand> Launch(AppSpec spec, IReadOnlyDictionary<string, string> values) => Resolved(spec, values, p => p.Launch);
+
+    /// <summary>What builds the application for <paramref name="spec"/>, as <see cref="Launch"/>; a value of null when the profile builds nothing.</summary>
+    public AppOutcome<AppCommand> Build(AppSpec spec, IReadOnlyDictionary<string, string> values) => Resolved(spec, values, p => p.Build);
+
+    private AppOutcome<AppCommand> Resolved(AppSpec spec, IReadOnlyDictionary<string, string> values, Func<AppProfile, AppCommand?> which)
+    {
+        if (spec.ProfileVersion == null || spec.DriverVersion == null || spec.FixtureVersion == null)
+            return AppOutcome<AppCommand>.No(AppRefused.NotPinned, "The scenario doesn't say which versions of its profile, driver and fixture it runs with, so nothing says what would be started.");
+        var pinned = Pin(spec);
+        if (pinned.Value is not { } p) return AppOutcome<AppCommand>.No(pinned.Code!, pinned.Why!);
+        if (which(p.Profile) is not { } command) return new AppOutcome<AppCommand>(null);
+        var given = new Dictionary<string, string>(values, StringComparer.Ordinal);
+        given.TryAdd(AppPlaceholder.Fixture, spec.Fixture);
+        return command.With(given);
+    }
 }
 
-/// <summary>Where what is approved may be kept. A shape only.</summary>
+/// <summary>Where what is approved may be kept: never where the work is done.</summary>
 internal static class AppPlaces
 {
-    public static string? Misplaced(string folder, IEnumerable<string> checkouts, string what) => null;
+    /// <summary>
+    /// Why <paramref name="folder"/> is no place to keep <paramref name="what"/>, given the folders the work is
+    /// done in (the repository and each worktree): null when it is outside all of them and none of them is inside
+    /// it. Every folder is compared as it really is: one reached through a link, or named with a device prefix,
+    /// is the folder it leads to (<see cref="OriginPaths.Real(string, bool?)"/>, with links followed on every system).
+    /// </summary>
+    public static string? Misplaced(string folder, IEnumerable<string> checkouts, string what)
+    {
+        static string Really(string path) => OriginPaths.Real(Path.GetFullPath(path), links: true);
+        var kept = Really(folder);
+        foreach (var c in checkouts.Where(c => !string.IsNullOrWhiteSpace(c)))
+        {
+            if (OriginPaths.Inside(kept, Really(c))) return $"{what} would be kept in {folder}, which is inside {c}, a folder the work is done in. They are kept where the work can't change them as part of itself.";
+            if (OriginPaths.Inside(Really(c), kept)) return $"{c}, a folder the work is done in, is inside {folder}, where {what.ToLowerInvariant()} would be kept.";
+        }
+        return null;
+    }
 }

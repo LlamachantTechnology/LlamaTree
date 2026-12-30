@@ -118,7 +118,7 @@ public class EngineeringApplicationSpecProfileTests
             (c => Profile(c)["fixtures"] = new JsonArray(), FactProblem.Invalid),
             (c => Profile(c)["files"] = new JsonArray(new JsonObject { ["name"] = "../seed.json", ["digest"] = "sha256:" + new string('0', 64) }), FactProblem.Invalid),
             (c => Profile(c)["files"] = new JsonArray(new JsonObject { ["name"] = "seed.json", ["digest"] = "0000" }), FactProblem.Invalid),
-            (c => c["profiles"]!.AsArray().Add(Profile(Catalog())), FactProblem.Invalid),   // one version is one content
+            (c => c["profiles"]!.AsArray().Add(Profile(c).DeepClone()), FactProblem.Invalid),   // one version is one content
             (c => c["drivers"]![0]!["build"] = "v1", FactProblem.Invalid),
             (c => c["drivers"]![0]!["id"] = "selenium", AppRefused.UnknownDriver),
             (c => c["drivers"]![0]!["kind"] = "browser", AppRefused.KindMismatch),
@@ -207,7 +207,7 @@ public class EngineeringApplicationSpecProfileTests
         Assert.Equal(AppRefused.UnknownAction, Refused(Trusted().Pin(FactFixtures.Spec() with { Driver = "browser" })));   // held to its driver's actions first
         // More than it needs may be named, and the newest version is taken where none is said.
         Assert.Equal(["booking-store", "clock", "loopback-port"], Pinned(n => n["resources"] = new JsonArray("loopback-port", "clock", "booking-store")).Spec.Resources);
-        Assert.Equal(2, Pinned(catalog: c => { var p = Profile(Catalog()); p["version"] = 2; c["profiles"]!.AsArray().Add(p); }).Spec.ProfileVersion);
+        Assert.Equal(2, Pinned(catalog: c => { var p = Profile(c).DeepClone(); p["version"] = 2; c["profiles"]!.AsArray().Add(p); }).Spec.ProfileVersion);
     }
 
     [Fact]
