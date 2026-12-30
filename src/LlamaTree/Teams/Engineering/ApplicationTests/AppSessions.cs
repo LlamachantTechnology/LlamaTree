@@ -35,7 +35,7 @@ internal sealed record AppSessionRecovered(string SessionId, string? InvocationI
 /// (<see cref="AppSessionRecord"/>), not in the journal, whose record of a go has no place for it.</para>
 /// </remarks>
 /// <param name="folder">Where sessions are made: the host's own, outside the repository and every worktree, and removed session by session.</param>
-internal sealed class AppSessions(string folder, EngineeringJournal? journal = null)
+internal sealed class AppSessions(string folder, string hostFolder, EngineeringJournal? journal = null)
 {
     /// <summary>The sessions this LlamaTree has now, by id: a new start's look at what was left behind never takes one of these for left behind.</summary>
     internal static readonly ConcurrentDictionary<string, byte> Live = new(StringComparer.Ordinal);
@@ -43,7 +43,7 @@ internal sealed class AppSessions(string folder, EngineeringJournal? journal = n
     /// <summary>When this LlamaTree was started (ticks, UTC): with its process's number, which LlamaTree a session is.</summary>
     internal static readonly long HostStarted = Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks;
 
-    public AppSessionStore Store { get; } = new(folder);
+    public AppSessionStore Store { get; } = new(folder, hostFolder);
     public EngineeringJournal? Journal => journal;
 
     /// <summary>Told when a session finds something it needs in use and begins to wait for it, with the resource's name as it is compared.</summary>
@@ -63,6 +63,21 @@ internal sealed class AppSessions(string folder, EngineeringJournal? journal = n
 
     /// <summary>For a test: whether a port that was asked for by number is looked at before anything is started. Without it the application finds the port taken itself.</summary>
     internal bool PortCheck { get; init; } = true;
+
+    /// <summary>For a test: who listens on a port, changed on its way in.</summary>
+    internal Func<int, AppListenerSeen, AppListenerSeen>? Listeners { get; init; }
+
+    /// <summary>For a test: told when a session has created a process for a role and has not yet kept it.</summary>
+    internal Action<AppSession, string, int>? Created { get; init; }
+
+    /// <summary>For a test: whether a folder may be removed; false is a folder that couldn't be.</summary>
+    internal Func<string, bool>? Removing { get; init; }
+
+    /// <summary>Builds once, for several sessions to start from.</summary>
+    public Task<AppSharedBuild> BuildOnceAsync(AppSessionRequest request, CancellationToken ct = default) => throw new NotSupportedException("Building once for several goes is not there yet.");
+
+    /// <summary>Whether <paramref name="go"/> is what a session of this host said of a go, unchanged.</summary>
+    public bool Vouches(AppGoObserved? go) => false;
 
     /// <summary>
     /// Makes a session for <paramref name="request"/> and prepares it: the commit resolved, a clean copy of its

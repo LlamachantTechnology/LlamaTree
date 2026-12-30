@@ -73,10 +73,13 @@ internal sealed record AppQuarantine(string Resource, string SessionId, string W
 /// One folder of the host's own, outside every checkout. Every file is written whole under another name and moved
 /// into place.
 /// </summary>
-internal sealed class AppSessionStore(string folder)
+internal sealed class AppSessionStore(string folder, string hostFolder)
 {
     /// <summary>The folder, by its real path: what a session's own folder is made under, and what its processes name their files by.</summary>
     public string Folder { get; } = Path.GetFullPath(OriginPaths.Real(folder));
+
+    /// <summary>Where the host keeps what it goes by itself.</summary>
+    public string Host { get; } = Path.GetFullPath(hostFolder);
 
     private string Aside => Path.Combine(Folder, "quarantine");
 

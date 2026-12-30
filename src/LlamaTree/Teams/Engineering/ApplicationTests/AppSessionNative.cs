@@ -23,7 +23,7 @@ internal static class AppListener
 }
 
 /// <summary>What was found of who listens on a port: an <see cref="AppListener"/>, the processes, and for <see cref="AppListener.Unknown"/> why.</summary>
-internal sealed record AppListenerSeen(string State, IReadOnlyList<int> Processes, string? Why = null);
+internal sealed record AppListenerSeen(string State, IReadOnlyList<int> Processes, string? Why = null, bool Loopback = true);
 
 /// <summary>
 /// What a session asks the system itself: who listens on a port, which processes are in a group, and to end one.
@@ -38,6 +38,15 @@ internal static unsafe class AppSessionNative
     private static extern uint GetExtendedTcpTable(byte[]? table, ref int size, bool order, int family, int kind, uint reserved);
 
     private const int TcpTableOwnerPidListener = 3, Inet = 2, Inet6 = 23;
+
+    /// <summary>The listeners on <paramref name="port"/> in a table of them as Windows hands it over: each with its process, and whether it listens on this computer's own address alone.</summary>
+    internal static IReadOnlyList<(int Pid, bool Loopback)> Rows(byte[] table, bool ipv6, int port) => [];
+
+    /// <summary>Whether an address as Linux writes it in /proc/net/tcp is this computer's own.</summary>
+    internal static bool LoopbackHex(string address) => false;
+
+    /// <summary>Whether a listener's name as lsof writes it is on this computer's own address.</summary>
+    internal static bool LoopbackName(string name) => false;
 
     /// <summary>
     /// Who listens on <paramref name="port"/> of this computer (any address of it), held against the processes the

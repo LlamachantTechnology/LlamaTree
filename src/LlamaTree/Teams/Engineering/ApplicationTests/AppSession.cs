@@ -68,7 +68,8 @@ internal static class AppSessionReason
 {
     // ---- refused ----
     public const string NotPinned = "notPinned", Invalid = "invalid", IsolationUnavailable = "isolationUnavailable", Quarantined = "quarantined", CommitUnknown = "commitUnknown",
-        UnapprovedDependency = "unapprovedDependency", EscapingPath = "escapingPath", OutputOutsideRoot = "outputOutsideRoot", NoTarget = "noTarget", NoPrivateChannel = "noPrivateChannel", NotReserved = "notReserved", Misplaced = "misplaced";
+        UnapprovedDependency = "unapprovedDependency", EscapingPath = "escapingPath", OutputOutsideRoot = "outputOutsideRoot", NoTarget = "noTarget", NoPrivateChannel = "noPrivateChannel", NotReserved = "notReserved", Misplaced = "misplaced", NotApproved = "notApproved", ResponseFile = "responseFile", Filter = "filter";
+    public const string PrepareTimeout = "prepareTimeout", LeaseTimeout = "leaseTimeout", NotLoopback = "notLoopback", ExecutableChanged = "executableChanged";
     // ---- unavailable ----
     public const string CopyFailed = "copyFailed", ExecutableMissing = "executableMissing", PortTaken = "portTaken", NoProcessGroup = "noProcessGroup";
     // ---- the build ----
@@ -91,7 +92,7 @@ internal static class AppSessionMode
 }
 
 /// <summary>How long each part of a session may take, each by itself, and how much of what a process prints is kept (its start and its end).</summary>
-internal sealed record AppSessionLimits(TimeSpan Build, TimeSpan Startup, TimeSpan Interaction, TimeSpan Cleanup, int KeepHead = 16_000, int KeepTail = 48_000)
+internal sealed record AppSessionLimits(TimeSpan Build, TimeSpan Startup, TimeSpan Interaction, TimeSpan Cleanup, int KeepHead = 16_000, int KeepTail = 48_000, TimeSpan? Prepare = null)
 {
     public static AppSessionLimits Default { get; } = new(TimeSpan.FromMinutes(10), TimeSpan.FromSeconds(60), TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(30));
 }
@@ -101,8 +102,7 @@ internal sealed record AppSessionLimits(TimeSpan Build, TimeSpan Startup, TimeSp
 /// <param name="Commit">The commit to build and run, by its whole id.</param>
 /// <param name="Pinned">The approved scenario with the trusted profile it resolved to (<see cref="AppScenarioStore.Use"/>): what is built and started is that profile's, and nothing the commit says.</param>
 /// <param name="InvocationId">The id of this one go: given to the application as it starts, and what it has to say back to be taken for the one started.</param>
-/// <param name="Mode">An <see cref="AppSessionMode"/>.</param>
-internal sealed record AppSessionRequest(string Repo, string Commit, AppPinned Pinned, string InvocationId, string Mode, AppSessionLimits Limits)
+internal sealed record AppSessionRequest(string Repo, string Commit, AppPinned Pinned, AppTrusted Trusted, ScenarioRef Approved, string InvocationId, AppSessionLimits Limits)
 {
     /// <summary>The journal's reservation this go is made under: the session asks the journal's leave before it starts the application, and starts nothing without it.</summary>
     public string? Reservation { get; init; }
@@ -116,6 +116,45 @@ internal sealed record AppSessionRequest(string Repo, string Commit, AppPinned P
     public IReadOnlyList<string> Checkouts { get; init; } = [];
     /// <summary>Where the application answers who it is.</summary>
     public string ReadinessPath { get; init; } = "/health";
+    /// <summary>The person's word that they asked for this, now (<see cref="AppAttendance"/>). Null: nobody is there, and the session is refused wherever nothing the system enforces keeps the application in.</summary>
+    public AppAttendance? Attended { get; init; }
+    /// <summary>What the go is for (a <see cref="CheckPurpose"/>). A go with no reservation is only ever <see cref="CheckPurpose.Diagnostic"/>, said outright.</summary>
+    public string? Purpose { get; init; }
+    /// <summary>The run, the task and the go at it this is made for, as the journal's reservation names them.</summary>
+    public string? RunId { get; init; }
+    public string? TaskId { get; init; }
+    public string? AttemptId { get; init; }
+    /// <summary>A build made once (<see cref="AppSessions.BuildOnceAsync"/>) for this session to start from in place of building its own.</summary>
+    public AppSharedBuild? Build { get; init; }
+}
+
+/// <summary>A person's word that they asked for an application to be built and started, now.</summary>
+internal sealed class AppAttendance
+{
+    private AppAttendance(string surface, DateTime at) => (Surface, At) = (surface, at);
+
+    /// <summary>Where the person said it (a control's name).</summary>
+    public string Surface { get; }
+    public DateTime At { get; }
+
+    /// <summary>
+    /// For the person's own controls only: the handler of a click, a key or a typed command of the person's. Nothing
+    /// that runs by itself (a scheduler, a watch, a worker's request, a recovery) calls this.
+    /// </summary>
+    public static AppAttendance ByPerson(string surface) => new(surface, DateTime.UtcNow);
+}
+
+/// <summary>Which build answered one go, and as which process, as the host saw it; with a check value only the host can make.</summary>
+internal sealed record AppGoObserved(string InvocationId, string SessionId, string Commit, string Build, string Process, string Check);
+
+/// <summary>A build made once, for several sessions to start from.</summary>
+internal sealed class AppSharedBuild : IAsyncDisposable
+{
+    internal AppSharedBuild() { }
+    public string Commit => "";
+    public string Digest => "";
+    public AppSessionReport Report => throw new NotSupportedException("Not there yet.");
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }
 
 /// <summary>What the application wrote in the file it was given to say it is ready (<see cref="AppPlaceholder.Ready"/>): where it listens, its process and the go's id as it was told it.</summary>
@@ -183,18 +222,29 @@ internal sealed record AppBuildManifest(string Entry, IReadOnlyList<AppBuiltFile
 /// <param name="Executable">The program it resolved to, by its whole path.</param>
 /// <param name="CommandIdentity">A digest of the program (its path and contents), the arguments and the environment it ran with.</param>
 /// <param name="Manifest">What was built to be started; its digest is <see cref="AppObserved.Build"/>.</param>
-internal sealed record AppSessionBuild(string Commit, string Tree, AppCommand? Command, string? Executable, string? CommandIdentity, int? ExitCode, long DurationMs, AppBuildManifest? Manifest);
+internal sealed record AppSessionBuild(string Commit, string Tree, AppCommand? Command, string? Executable, string? CommandIdentity, int? ExitCode, long DurationMs, AppBuildManifest? Manifest)
+{
+    public string? Inputs { get; init; }
+    public string? ExecutableDigest { get; init; }
+    public bool Shared { get; init; }
+}
 
 /// <summary>What was actually started: the command as handed to the system, where, and the process that came of it.</summary>
 /// <param name="Artifact">The built file the launch names, by its whole resolved path, with <paramref name="ArtifactDigest"/> its contents as they were when it was started.</param>
 /// <param name="Group">An <see cref="AppProcessGroup"/>.</param>
-internal sealed record AppSessionLaunch(AppCommand Command, string Executable, string Folder, int ProcessId, DateTime StartedAt, string Group, string Artifact, string ArtifactDigest);
+internal sealed record AppSessionLaunch(AppCommand Command, string Executable, string Folder, int ProcessId, DateTime StartedAt, string Group, string Artifact, string ArtifactDigest)
+{
+    public string? ExecutableDigest { get; init; }
+}
 
 /// <summary>What was seen of the application being the one started.</summary>
 /// <param name="Listener">An <see cref="AppListener"/>, with <paramref name="ListenerProcesses"/> who listens there.</param>
 /// <param name="Echoed">Whether what answered said this go's id and the process's number back.</param>
 /// <param name="WorkingFolder">"copy" when the process is seen to work in the copy, "other" when somewhere else, "notObservable" where this system doesn't say.</param>
-internal sealed record AppSessionReadiness(string? Origin, int? Port, int? ReportedPid, string Listener, IReadOnlyList<int> ListenerProcesses, bool Echoed, string WorkingFolder);
+internal sealed record AppSessionReadiness(string? Origin, int? Port, int? ReportedPid, string Listener, IReadOnlyList<int> ListenerProcesses, bool Echoed, string WorkingFolder)
+{
+    public bool Loopback { get; init; } = true;
+}
 
 /// <summary>Everything a session has to say of itself, for whoever makes evidence of it. It holds no verdict on the application.</summary>
 /// <param name="Stage">An <see cref="AppSessionStage"/>: how far it got.</param>
@@ -209,6 +259,17 @@ internal sealed record AppSessionReport(string SessionId, string InvocationId, s
     AppSessionBuild? Build, AppSessionLaunch? Launch, AppSessionReadiness? Readiness, IReadOnlyList<string> Leased, IReadOnlyList<string> Quarantined,
     string Output, string Error, long OutputDropped, string BuildOutput, long BuildOutputDropped, int? ExitCode, IReadOnlyDictionary<string, long> Timings, string Root)
 {
+    /// <summary>What the go was for, the reservation it was made under and where the person asked for it.</summary>
+    public string? Purpose { get; init; }
+    public string? Reservation { get; init; }
+    public string? Attended { get; init; }
+    /// <summary>What the journal answered when it was told the go ended, where it refused.</summary>
+    public string? Journal { get; init; }
+    /// <summary>What this session could not look at, in words.</summary>
+    public IReadOnlyList<string> Unverified { get; init; } = [];
+    /// <summary>Which build answered this go and as which process; null unless the driver ran to its end against the one application.</summary>
+    public AppGoObserved? Go { get; init; }
+
     public JsonObject ToJson() => new()
     {
         ["session"] = SessionId, ["invocation"] = InvocationId, ["stage"] = Stage, ["outcome"] = Outcome, ["reason"] = Reason, ["why"] = Why, ["completion"] = Completion, ["cleanup"] = Cleanup,
@@ -307,10 +368,13 @@ internal sealed class AppSession : IAsyncDisposable
     private void Took(string what, Stopwatch watch) { lock (gate) timings[what] = watch.ElapsedMilliseconds; }
 
     private AppSessionLimits Limits => request.Limits;
+    private string Mode => request.Attended != null ? AppSessionMode.Attended : AppSessionMode.Unattended;
 
     // ---------------------------------------------------------------- prepare
 
     /// <summary>Whether a link at <paramref name="path"/> (from the copy's top) that points to <paramref name="target"/> leads out of the copy.</summary>
+    internal static bool LeadsOut(string path, string target, IReadOnlyDictionary<string, string> links) => LeadsOut(path, target);
+
     internal static bool LeadsOut(string path, string target)
     {
         if (target.Length == 0 || target[0] is '/' or '\\' || target.Length > 1 && target[1] == ':') return true;
@@ -360,8 +424,8 @@ internal sealed class AppSession : IAsyncDisposable
         {
             var (spec, profile) = (request.Pinned.Spec, request.Pinned.Profile);
             if (!spec.Pinned) { Refuse(AppSessionReason.NotPinned, "The scenario doesn't say which versions it runs with, or nobody approved it. Only an approved scenario says what may be built and started."); return; }
-            if (request.Mode is not (AppSessionMode.Attended or AppSessionMode.Unattended)) { Refuse(AppSessionReason.Invalid, $"\"{request.Mode}\" is not a way a session is run ({AppSessionMode.Attended}, {AppSessionMode.Unattended})."); return; }
-            if (request.Mode == AppSessionMode.Unattended && AppSessionIsolation.Unavailable is { } open) { Refuse(AppSessionReason.IsolationUnavailable, open); return; }
+            if (Mode is not (AppSessionMode.Attended or AppSessionMode.Unattended)) { Refuse(AppSessionReason.Invalid, $"\"{Mode}\" is not a way a session is run ({AppSessionMode.Attended}, {AppSessionMode.Unattended})."); return; }
+            if (Mode == AppSessionMode.Unattended && AppSessionIsolation.Unavailable is { } open) { Refuse(AppSessionReason.IsolationUnavailable, open); return; }
             if (request.InvocationId.Length is 0 or > 80 || !request.InvocationId.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-') || !char.IsAsciiLetterOrDigit(request.InvocationId[0]))
             { Refuse(AppSessionReason.Invalid, "The go's id is letters, digits and . _ - (at most 80): it is given to the application as an argument and names the file it answers in."); return; }
             if (request.Port is < 0 or > 65535 || !request.ReadinessPath.StartsWith('/') || request.ReadinessPath.StartsWith("//", StringComparison.Ordinal) || request.ReadinessPath.Any(c => c <= ' ' || c == '\\')
@@ -413,7 +477,7 @@ internal sealed class AppSession : IAsyncDisposable
 
             // The session's own folder, by its real path, with the copy and everything the application writes inside it.
             var root = host.Store.RootOf(SessionId);
-            folders = new AppSessionFolders(root, Path.Combine(root, "copy"), Path.Combine(root, "store"), Path.Combine(root, "home"), Path.Combine(root, "tmp"), Path.Combine(root, "driver"));
+            folders = new AppSessionFolders(root, Path.Combine(root, "copy"), Path.Combine(root, "store"), Path.Combine(root, "home"), Path.Combine(root, "tmp"), Path.Combine(root, "driver"), Path.Combine(root, "packages"));
             ready = Path.Combine(folders.Store, $"ready-{request.InvocationId}.json");
             var values = new Dictionary<string, string>(StringComparer.Ordinal)
             {

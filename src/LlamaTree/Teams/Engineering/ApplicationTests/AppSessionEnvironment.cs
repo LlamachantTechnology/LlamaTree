@@ -22,7 +22,7 @@ internal static class AppSessionRole
 /// <param name="Home">What the builder and the application are told is the person's home and application data. Empty to begin with.</param>
 /// <param name="Temp">Their temporary folder.</param>
 /// <param name="Driver">The driver's own home (a browser's profile is made here): never the person's, never the application's.</param>
-internal sealed record AppSessionFolders(string Root, string Copy, string Store, string Home, string Temp, string Driver);
+internal sealed record AppSessionFolders(string Root, string Copy, string Store, string Home, string Temp, string Driver, string Packages);
 
 /// <summary>
 /// The environment a session's processes are started with: built up from nothing. A variable is there because it is
