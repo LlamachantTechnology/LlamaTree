@@ -662,6 +662,8 @@ internal sealed record AppSessionReport(string SessionId, string InvocationId, s
     public string? Journal { get; init; }
     /// <summary>What this session could not look at, in words: said, so that nobody takes it for looked at.</summary>
     public IReadOnlyList<string> Unverified { get; init; } = [];
+    /// <summary>What a builder, a runtime or a package tool reads by itself that stood in the folders above the sessions' folder as the session began, each by its path and what it held.</summary>
+    public IReadOnlyList<AppBuiltFile> ReadAbove { get; init; } = [];
     /// <summary>Which build answered this go and as which process, in a form the host vouches for; null unless the driver ran to its end, within its time, against the one application and it was that application before and after. Read after the session was stopped, it says how the session was put away (<see cref="AppGoObserved.Cleanup"/>). Whoever judges goes is given it through <see cref="AppSessions.Vouched"/> and by no other way.</summary>
     public AppGoObserved? Go { get; init; }
     /// <summary>For a go whose application was started and that did not end whole: what the host says of it, in the same vouched form, with no build and no process. Null for a whole go, for one that started nothing, and before the session was stopped.</summary>
@@ -949,6 +951,9 @@ internal sealed partial class AppSession : IAsyncDisposable
     /// the same names are the commit's own and are not looked at. A folder that can't be listed is asked for each
     /// name by itself, which misses a name that only begins as one of them (.yarnrc.yml).</para>
     /// </remarks>
+    /// <summary>Everything a builder reads by itself that stands in a folder above <paramref name="copy"/>, from the copy upwards.</summary>
+    internal static IReadOnlyList<string> FoundAbove(string copy, string? top = null) => [];
+
     internal static string? ReadAbove(string copy, string? top = null, string? home = null)
     {
         static bool Same(string a, string b) => string.Equals(Path.TrimEndingDirectorySeparator(a), Path.TrimEndingDirectorySeparator(b), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
@@ -2110,4 +2115,11 @@ internal sealed partial class AppSession : IAsyncDisposable
     {
         await StopAsync();
     }
+}
+
+/// <summary>What the host says of how a go's session was put away, beside the words of <see cref="AppCleanup"/>.</summary>
+internal static class AppGoCleanup
+{
+    /// <summary>The session is not put away yet: the go was read while its application was still running.</summary>
+    public const string NotYet = "notYet";
 }

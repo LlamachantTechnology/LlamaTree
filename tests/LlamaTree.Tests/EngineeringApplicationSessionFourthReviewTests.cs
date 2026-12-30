@@ -156,7 +156,8 @@ public partial class EngineeringApplicationSessionTests
         Assert.Contains("sessions.key", report.Why);
         await session.StopAsync();
 
-        // The same folder with no key in it yet: nothing is made in a folder others can use.
+        // The same kind of folder with no key in it yet (one made by hand, or by an earlier LlamaTree, before any key): there is no key anyone could have read, so it
+        // is kept for this account alone from now on, and the key is made in it. One rule with the journal's own folders.
         var empty = Path.Combine(temp.Path, "wide and empty");
         Directory.CreateDirectory(empty);
         {
@@ -165,10 +166,12 @@ public partial class EngineeringApplicationSessionTests
             acl.AddAccessRule(new FileSystemAccessRule(everyone, FileSystemRights.Modify, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
             info.SetAccessControl(acl);
         }
-        var emptyWas = Access(empty);
-        Assert.ThrowsAny<IOException>(() => new AppSessions(Path.Combine(temp.Path, "empty sessions"), empty, null, GitOptions()).Store.Key());
-        Assert.Equal(emptyWas, Access(empty));
-        Assert.Empty(Directory.EnumerateFileSystemEntries(empty));
+        File.WriteAllText(Path.Combine(empty, "something else.txt"), "not a key");
+        var keyless = new AppSessions(Path.Combine(temp.Path, "empty sessions"), empty, null, GitOptions());
+        Assert.Equal(32, keyless.Store.Key().Length);
+        Assert.True(Others(empty) == null, "The folder: " + Others(empty));
+        Assert.True(Others(Path.Combine(empty, "sessions.key")) == null, "The key: " + Others(Path.Combine(empty, "sessions.key")));
+        Assert.True(keyless.Vouched(keyless.Vouch(AGo("go-real", 5))) != null);
 
         // Any right at all for anyone else, with no right to read among them: to write it, to remove it, to say who may use it, to take it over.
         foreach (var right in new[] { FileSystemRights.WriteData, FileSystemRights.Delete, FileSystemRights.ChangePermissions, FileSystemRights.TakeOwnership, FileSystemRights.WriteAttributes })
@@ -247,6 +250,10 @@ public partial class EngineeringApplicationSessionTests
             ("-p:OutDir=\"@\"(Elsewhere)", AppSessionReason.Expansion),
             // And what stays allowed.
             ("-p:Label= fine", "allowed"),
+            ("-p:OutDir='" + Path.Combine(copy, "sub", "out") + "'", "allowed"),
+            // A single quote in a name is a character of the name: a folder called so, inside the session's folder, is that folder. Around a whole value it is taken away.
+            ("-p:OutDir=" + Path.Combine(copy, "a person's own", "out"), "allowed"),
+            ("-p:OutDir='" + elsewhere + "'", AppSessionReason.OutputOutsideRoot),
             ("-p:Mail=someone@example.test", "allowed"),
             ("-p:OutDir= " + Path.Combine(copy, "sub", "out"), "allowed"),
         };
@@ -257,83 +264,140 @@ public partial class EngineeringApplicationSessionTests
     // ---------------------------------------------------------------- files a builder reads by itself, above the copy
 
     [Fact]
-    public void A_file_a_builder_reads_by_itself_is_found_in_every_folder_above_the_copy()
+    public void What_a_builder_reads_by_itself_is_found_in_every_folder_above_the_copy()
     {
         var top = Path.Combine(temp.Path, "above");
-        var home = Path.Combine(top, "a person");
-        var copy = Path.Combine(home, "sessions", "s-1", "copy");
+        var copy = Path.Combine(top, "a person", "sessions", "s-1", "copy");
         Directory.CreateDirectory(copy);
-        Assert.Null(AppSession.ReadAbove(copy, top, home));
-        var folders = new[] { Path.Combine(home, "sessions", "s-1"), Path.Combine(home, "sessions"), home, top };
+        Assert.Empty(AppSession.FoundAbove(copy, top));
+        var folders = new[] { Path.Combine(top, "a person", "sessions", "s-1"), Path.Combine(top, "a person", "sessions"), Path.Combine(top, "a person"), top };
         var names = new[]
         {
             "Directory.Build.props", "Directory.Build.targets", "Directory.Build.rsp", "Directory.Packages.props", "global.json", "nuget.config", "NuGet.Config", "NUGET.CONFIG",
-            "directory.build.props", ".editorconfig", "package.json", "pnpm-workspace.yaml", "Cargo.toml", "go.work", "pyproject.toml",
+            "directory.build.props", ".editorconfig", "package.json", "pnpm-workspace.yaml", "Cargo.toml", "go.work", "pyproject.toml", ".npmrc", ".yarnrc", ".yarnrc.yml",
         };
         var wrong = new List<string>();
         foreach (var folder in folders)
+        {
             foreach (var name in names)
             {
                 var file = Path.Combine(folder, name);
                 File.WriteAllText(file, "");
-                if (!string.Equals(AppSession.ReadAbove(copy, top, home), file, StringComparison.OrdinalIgnoreCase)) wrong.Add($"{file}: {AppSession.ReadAbove(copy, top, home) ?? "nothing found"}");
+                var found = AppSession.FoundAbove(copy, top);
+                if (found.Count != 1 || !string.Equals(found[0], file, StringComparison.OrdinalIgnoreCase)) wrong.Add($"{file}: {(found.Count == 0 ? "nothing found" : string.Join(", ", found))}");
                 File.Delete(file);
             }
-        // A person's own settings for their tools, in their own folder: read by those tools wherever a build is, and not by going up from the copy. Anywhere else they are found.
-        foreach (var name in new[] { ".npmrc", ".yarnrc", ".yarnrc.yml", ".cargo" })
-        {
-            foreach (var folder in folders)
-            {
-                var path = Path.Combine(folder, name);
-                if (name == ".cargo") Directory.CreateDirectory(path); else File.WriteAllText(path, "");
-                var found = AppSession.ReadAbove(copy, top, home);
-                if (folder == home ? found != null : !string.Equals(found, path, StringComparison.OrdinalIgnoreCase)) wrong.Add($"{path}: {found ?? "nothing found"}");
-                if (name == ".cargo") Directory.Delete(path); else File.Delete(path);
-            }
+            var cargo = Path.Combine(folder, ".cargo");
+            Directory.CreateDirectory(cargo);
+            if (!AppSession.FoundAbove(copy, top).SequenceEqual([cargo], StringComparer.OrdinalIgnoreCase)) wrong.Add(cargo + ": not found");
+            Directory.Delete(cargo);
         }
+        // Several at once are all found, from the copy upwards.
+        File.WriteAllText(Path.Combine(folders[0], "global.json"), "{}");
+        File.WriteAllText(Path.Combine(folders[3], "nuget.config"), "");
+        if (!AppSession.FoundAbove(copy, top).SequenceEqual([Path.Combine(folders[0], "global.json"), Path.Combine(folders[3], "nuget.config")], StringComparer.OrdinalIgnoreCase)) wrong.Add("two at once: " + string.Join(", ", AppSession.FoundAbove(copy, top)));
+        File.Delete(Path.Combine(folders[0], "global.json"));
+        File.Delete(Path.Combine(folders[3], "nuget.config"));
         // What is in the copy is the commit's own, and what is above the top is not looked at.
         File.WriteAllText(Path.Combine(copy, "Directory.Build.props"), "");
         File.WriteAllText(Path.Combine(temp.Path, "global.json"), "");
-        if (AppSession.ReadAbove(copy, top, home) is { } other) wrong.Add("in the copy, or above the top: " + other);
+        if (AppSession.FoundAbove(copy, top).Count > 0) wrong.Add("in the copy, or above the top: " + string.Join(", ", AppSession.FoundAbove(copy, top)));
         File.Delete(Path.Combine(temp.Path, "global.json"));
         Assert.True(wrong.Count == 0, string.Join("\n", wrong));
     }
 
     [BookingSampleFact]
-    public async Task Nothing_is_built_or_started_while_a_file_a_builder_reads_by_itself_stands_above_the_copy()
+    public async Task What_a_builder_would_read_in_the_sessions_folder_is_refused_and_what_stands_above_it_is_held_as_it_was_found()
     {
-        var host = new AppSessions(Sessions, HostData, null, GitOptions()) { AboveTop = temp.Path };
-        Directory.CreateDirectory(host.Store.Folder);
-        // In the sessions' folder, which outlives every session (so one build could leave it for all that follow), and above it.
-        foreach (var (folder, name) in new[] { (host.Store.Folder, "Directory.Build.props"), (host.Store.Folder, "Directory.Build.rsp"), (temp.Path, "NuGet.Config"), (temp.Path, "global.json") })
+        var above = Path.Combine(temp.Path, "a person's own");
+        var sessions = Path.Combine(above, "sessions");
+        AppSessions At(Action<AppSession>? beforeStart = null) => new(sessions, HostData, null, GitOptions()) { AboveTop = above, BeforeStart = beforeStart };
+        var host = At();
+        Directory.CreateDirectory(sessions);
+
+        // In the sessions' folder, which outlives every session, so that one candidate's build could leave it there for every build after it: nothing is prepared,
+        // and the words say which file, and that it is in the sessions' folder and not in the project.
+        foreach (var name in new[] { "Directory.Build.props", "Directory.Build.rsp", "NuGet.Config", "global.json" })
         {
-            var planted = Path.Combine(folder, name);
+            var planted = Path.Combine(sessions, name);
             File.WriteAllText(planted, name.EndsWith(".json", StringComparison.Ordinal) ? "{}" : name.EndsWith(".rsp", StringComparison.Ordinal) ? "" : "<Project />");
             try
             {
                 var refused = await RefusedAsync(host, await RequestAsync());
                 Assert.Equal(AppSessionReason.ConfigAbove, refused.Reason);
                 Assert.Contains(planted, refused.Why);
-                Assert.True(refused.Build == null && refused.Launch == null, "Something was built or started with " + planted + " above the copy.");
+                Assert.Contains("sessions' folder", refused.Why);
+                Assert.True(refused.Build == null && refused.Launch == null, "Something was built or started with " + planted + " in the sessions' folder.");
             }
             finally { File.Delete(planted); }
         }
 
-        // One that comes to be in the session's own folder after the build (as the build itself could put it there): the application is not started.
-        string? late = null;
-        var after = new AppSessions(Sessions, HostData, null, GitOptions())
-        {
-            AboveTop = temp.Path,
-            BeforeStart = s => File.WriteAllText(late = Path.Combine(host.Store.RootOf(s.SessionId), "Directory.Build.targets"), "<Project />"),
-        };
-        var notStarted = await RefusedAsync(after, await RequestAsync());
-        Assert.Equal(AppSessionReason.ConfigAbove, notStarted.Reason);
-        Assert.Contains(late!, notStarted.Why);
-        Assert.Null(notStarted.Launch);
-
-        // With nothing there, it runs.
+        // Above the sessions' folder a file of that kind is the person's own (their global.json, their .editorconfig), where no candidate's process is given anything to
+        // write: the session runs, and what it reports says which file was there and what it held.
+        var theirs = Path.Combine(above, ".editorconfig");
+        File.WriteAllText(theirs, "root = true\n");
         var report = await RunAsync(host, await RequestAsync(), (_, _) => Task.CompletedTask);
         Assert.True(report.Outcome == AppSessionOutcome.Ok, report.Why + report.BuildOutput);
+        var held = Assert.Single(report.ReadAbove);
+        Assert.Equal((theirs, "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("root = true\n")))), (held.Path, held.Digest));
+        Assert.Contains(report.Unverified, u => u.Contains(theirs, StringComparison.Ordinal));
+        NothingLeft(host, report);
+
+        // One that changes, comes or goes while the session is under way was not what the session began with: the application is not started.
+        foreach (var how in new[] { "changed", "new", "gone" })
+        {
+            var other = Path.Combine(above, "Directory.Build.targets");
+            var changing = At(_ =>
+            {
+                if (how == "changed") File.WriteAllText(theirs, "root = false\n");
+                else if (how == "new") File.WriteAllText(other, "<Project />");
+                else File.Delete(theirs);
+            });
+            try
+            {
+                var notStarted = await RefusedAsync(changing, await RequestAsync());
+                Assert.Equal(AppSessionReason.ConfigAbove, notStarted.Reason);
+                Assert.Contains(how == "new" ? other : theirs, notStarted.Why);
+                Assert.Null(notStarted.Launch);
+            }
+            finally
+            {
+                File.WriteAllText(theirs, "root = true\n");
+                File.Delete(other);
+            }
+        }
+        File.Delete(theirs);
+
+        // And one that comes to be in the session's own folder after the build (as the build itself could put it there): the application is not started.
+        string? late = null;
+        var after = At(s => File.WriteAllText(late = Path.Combine(host.Store.RootOf(s.SessionId), "Directory.Build.targets"), "<Project />"));
+        var planted2 = await RefusedAsync(after, await RequestAsync());
+        Assert.Equal(AppSessionReason.ConfigAbove, planted2.Reason);
+        Assert.Contains(late!, planted2.Why);
+        Assert.Null(planted2.Launch);
+    }
+
+    // ---------------------------------------------------------------- a whole go, read before its session is put away
+
+    [BookingSampleFact]
+    public async Task A_whole_go_read_before_its_session_is_put_away_says_that_it_is_not_put_away_yet()
+    {
+        var host = Host();
+        var request = await RequestAsync();
+        var session = await PrepareAsync(host, request);
+        await session.BuildAsync();
+        await session.StartAsync();
+        await session.WaitReadyAsync();
+        await session.DriveAsync((_, _) => Task.CompletedTask);
+        var before = session.Collect();
+        Assert.True(before.Go != null, before.Why + before.BuildOutput);
+        // The host's own word for the go, taken while its application still runs: not that nothing was started, and not that everything was put away.
+        Assert.Equal(AppGoCleanup.NotYet, before.Go.Cleanup);
+        Assert.Equal(AppGoCleanup.NotYet, host.Vouched(before.Go)?.Cleanup);
+        Assert.DoesNotContain(AppGoCleanup.NotYet, AppCleanup.All);
+        await session.StopAsync();
+        var report = session.Collect();
+        Assert.Equal((AppCleanup.Complete, AppCleanup.Complete), (report.Go?.Cleanup, host.Vouched(report.Go)?.Cleanup));
         NothingLeft(host, report);
     }
 

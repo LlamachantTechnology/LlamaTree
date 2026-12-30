@@ -137,7 +137,7 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         return new PullRequestHeadsOptions { Isolation = new Dictionary<string, string?> { ["GIT_CONFIG_GLOBAL"] = global, ["GIT_CONFIG_NOSYSTEM"] = "1" }, SafeRoot = GitNothing };
     }
 
-    private AppSessions Host(EngineeringJournal? journal = null) => new(Sessions, HostData, journal, GitOptions());
+    private AppSessions Host(EngineeringJournal? journal = null) => new(Sessions, HostData, journal, GitOptions()) { AboveTop = temp.Path };   // nothing a session is held to here depends on what stands above the tests' own folder on this computer
 
     /// <summary>
     /// The request as a person asks for it now: their word is given for one go, of one commit and one scenario, and
