@@ -54,8 +54,14 @@ internal static class AppCleanup
 /// <param name="Ordinal">Where it came in what the driver did, from 1: the order things were done in, which is not the order they were delivered or are kept in.</param>
 /// <param name="Outcome">An <see cref="AssertionOutcome"/>.</param>
 /// <param name="Expected">What the approved scenario expects, as canonical JSON.</param>
-/// <param name="Actual">What was seen, as canonical JSON: "null" for something that wasn't there, and for one that wasn't looked at.</param>
-internal sealed record AppAssertion(string Step, string Id, int Ordinal, string Outcome, string Expected, string Actual);
+/// <param name="Actual">What was seen, as canonical JSON: "null" for something that was there and null, for one that wasn't there (<paramref name="Absent"/>), and for one that wasn't looked at (<see cref="AssertionOutcome.NotObserved"/>).</param>
+/// <param name="Absent">
+/// It was looked for and was not there: no such field, which is neither a field that is null nor not having looked.
+/// So it is said only of something looked at, with "null" as what was seen. Written as "absent": true and left out
+/// otherwise, so a record that doesn't say it is the record it was before this could be said; where it is said it is
+/// part of what the evidence says, and of its fingerprint.
+/// </param>
+internal sealed record AppAssertion(string Step, string Id, int Ordinal, string Outcome, string Expected, string Actual, bool Absent = false);
 
 /// <summary>What the host itself saw of what was run. Each is null where it wasn't seen, which is never taken for a match.</summary>
 /// <param name="Process">The identity of the process that answered (what it was started from and when), as a digest.</param>
@@ -111,6 +117,8 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         : FactRules.Twice(Assertions, a => a.Ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture)) is { } place ? $"Two things are said to have come at {place} in the order of doing."
         : Assertions.Any(a => !Canonical.IsCanonical(a.Expected) || !Canonical.IsCanonical(a.Actual)) ? $"What was expected and what was seen are each kept as JSON in the canonical form, with no number that can't be kept exactly: {Canonical.NumberRule}"
         : Assertions.Any(a => a.Outcome == AssertionOutcome.NotObserved && a.Actual != "null") ? "Something that wasn't looked at has nothing that was seen for it."
+        : Assertions.Any(a => a.Absent && a.Outcome == AssertionOutcome.NotObserved) ? "Something that wasn't looked at can't have been found not to be there."
+        : Assertions.Any(a => a.Absent && a.Actual != "null") ? "Something that was not there has nothing that was seen for it."
         : !AppCompletion.All.Contains(Completion) ? $"\"{Completion}\" is not a way a go ends."
         : !AppCleanup.All.Contains(Cleanup) ? $"\"{Cleanup}\" is not something that can be said of what was put away."
         : Artifacts.Any(a => !FactRules.Id(a.Id) || !Canonical.IsDigest(a.Digest)) || FactRules.Twice(Artifacts, a => a.Id) != null ? "Each thing kept beside it is named by an id, once, and the digest of its contents."
@@ -124,9 +132,12 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         ["scenario"] = Scenario, ["scenarioVersion"] = ScenarioVersion, ["spec"] = Spec, ["environment"] = Environment,
         ["profile"] = Profile, ["profileVersion"] = ProfileVersion, ["driver"] = Driver, ["driverVersion"] = DriverVersion,
         ["observed"] = new JsonObject { ["process"] = Observed.Process, ["build"] = Observed.Build },
-        ["assertions"] = new JsonArray([.. Assertions.OrderBy(a => a.Step, StringComparer.Ordinal).ThenBy(a => a.Id, StringComparer.Ordinal).Select(a => (JsonNode)new JsonObject
+        ["assertions"] = new JsonArray([.. Assertions.OrderBy(a => a.Step, StringComparer.Ordinal).ThenBy(a => a.Id, StringComparer.Ordinal).Select(a =>
         {
-            ["step"] = a.Step, ["id"] = a.Id, ["ordinal"] = a.Ordinal, ["outcome"] = a.Outcome, ["expected"] = FactRules.Node(a.Expected), ["actual"] = FactRules.Node(a.Actual),
+            var seen = new JsonObject { ["step"] = a.Step, ["id"] = a.Id, ["ordinal"] = a.Ordinal, ["outcome"] = a.Outcome, ["expected"] = FactRules.Node(a.Expected), ["actual"] = FactRules.Node(a.Actual) };
+            // Only where it is so: a record that doesn't say it keeps the bytes and the fingerprint it had.
+            if (a.Absent) seen["absent"] = true;
+            return (JsonNode)seen;
         })]),
         ["completion"] = Completion, ["cleanup"] = Cleanup,
         ["artifacts"] = new JsonArray([.. Artifacts.OrderBy(a => a.Id, StringComparer.Ordinal).Select(a => (JsonNode)new JsonObject { ["id"] = a.Id, ["digest"] = a.Digest })]),
@@ -146,6 +157,21 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         return o;
     }
 
+    /// <summary>
+    /// Whether one thing seen says it was not there: "absent", which may be left out and is otherwise true or false
+    /// and nothing like them (null is not a way to say no). Anything else left in it is no part of this version of
+    /// the record, and is refused as that.
+    /// </summary>
+    private static bool NotThere(FactObject seen)
+    {
+        var absent = false;
+        foreach (var p in seen.Rest())
+            if (p.Name != "absent") throw new FactRefused(FactProblem.Unknown, $"The application evidence: \"{(p.Name.Length > 80 ? p.Name[..80] + "…" : p.Name)}\", said of something that was seen, is not part of this version of the record.");
+            else if (p.Value.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False) absent = p.Value.GetBoolean();
+            else throw seen.Invalid("absent", "is neither true nor false.");
+        return absent;
+    }
+
     /// <summary>The evidence kept as <paramref name="json"/>, or why it isn't read.</summary>
     public static FactRead<AppEvidence> Read(string? json) => FactObject.Read(json, "The application evidence", Schema, o =>
     {
@@ -156,7 +182,7 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         var seen = o.Object("observed");
         var observed = new AppObserved(seen.TextOrNull("process"), seen.TextOrNull("build"));
         seen.Done();
-        var assertions = o.List("assertions", a => new AppAssertion(a.Text("step"), a.Text("id"), a.Int("ordinal", int.MinValue), a.Text("outcome"), a.Json("expected"), a.Json("actual")));
+        var assertions = o.List("assertions", a => new AppAssertion(a.Text("step"), a.Text("id"), a.Int("ordinal", int.MinValue), a.Text("outcome"), a.Json("expected"), a.Json("actual"), NotThere(a)));
         var (completion, cleanup) = (o.Text("completion"), o.Text("cleanup"));
         var artifacts = o.List("artifacts", a => new ArtifactRef(a.Text("id"), a.Text("digest")));
         var at = o.Time("observedAt");

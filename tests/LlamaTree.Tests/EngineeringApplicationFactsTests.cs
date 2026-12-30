@@ -448,6 +448,31 @@ public class EngineeringApplicationFactsTests
     }
 
     [Fact]
+    public void Evidence_made_here_says_not_there_as_evidence_that_is_read_does()
+    {
+        var e = FactFixtures.Evidence();
+        AppEvidence With(Func<AppAssertion, AppAssertion> change) => e with { Assertions = [.. e.Assertions.Select(a => a.Id == "json.code" ? change(a) : a)] };
+
+        // Nothing says it unless it is said.
+        Assert.All(e.Assertions, a => Assert.False(a.Absent));
+        Assert.False(new AppAssertion("contained", "json.code", 2, AssertionOutcome.Failed, "\"overlap\"", "null").Absent);
+
+        var absent = With(a => a with { Absent = true });
+        Assert.Null(absent.Problem);
+        Assert.NotEqual(e.Fingerprint, absent.Fingerprint);
+        var read = FactFixtures.Whole(AppEvidence.Read(absent.ToJson().ToJsonString()));
+        Assert.True(read.Assertions.Single(a => a.Id == "json.code").Absent);
+        Assert.Equal(1, read.Assertions.Count(a => a.Absent));
+        Assert.Equal(absent.Fingerprint, read.Fingerprint);
+        Assert.Equal(absent.Fingerprint, FactFixtures.Whole(AppEvidence.Read(Code(a => a["absent"] = true).ToJsonString())).Fingerprint);
+
+        // Not there with something seen, or without having looked, is a problem here before it is one when read.
+        Assert.NotNull(With(a => a with { Absent = true, Actual = "\"overlap\"" }).Problem);
+        Assert.NotNull(With(a => a with { Absent = true, Outcome = AssertionOutcome.NotObserved }).Problem);
+        Assert.Null(With(a => a with { Outcome = AssertionOutcome.NotObserved }).Problem);
+    }
+
+    [Fact]
     public void Not_there_is_said_strictly_or_the_evidence_is_refused()
     {
         var changes = new (Action<JsonObject> Change, string Problem)[]
