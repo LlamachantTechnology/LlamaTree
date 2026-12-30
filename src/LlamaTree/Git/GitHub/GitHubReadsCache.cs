@@ -49,7 +49,7 @@ internal interface IGitHubPageStore
     /// and is read by nobody any more. <paramref name="by"/> when the person is doing it here and now (they need no lease for it): what
     /// the window's controls made when the person acted, never made by the caller.
     /// </summary>
-    void Forget(string scope, JournalPerson? by);
+    void Forget(string scope, bool cursor = true);
 
     public const string Late = "late", NotOwner = "notOwner", NotSaved = "notSaved";
     /// <summary>Not kept because the person paused, stopped or forgot the watch the pages are of, a recovery holds it, the journal keeps no such watch, or the journal can't be gone by any more (damaged, a newer program's, another project's, none): whoever reads for it stops and looks at what the journal says.</summary>
@@ -82,7 +82,7 @@ internal sealed class MemoryPageStore : IGitHubPageStore
             if (kept.TryGetValue(scope, out var have)) kept[scope] = have with { Pages = [] };
     }
 
-    public void Forget(string scope, JournalPerson? by)
+    public void Forget(string scope, bool cursor = true)
     {
         lock (kept) kept.Remove(scope);
     }
@@ -319,9 +319,10 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
     /// this window holds it and the journal keeps nothing of the watch any more (the person forgot it). For a watch the person stopped
     /// and that is still kept, the journal lets only the person remove it: the window the person unlinked in did.
     /// </summary>
-    public void Forget(string scope, JournalPerson? by)
+    public void Forget(string scope, bool cursor = true)
     {
         Drop(scope);
+        JournalPerson? by = null;
         var how = by != null ? JournalWrite.ByPerson(by) : Owner?.Lease is { } lease ? new JournalWrite(Under: lease) : null;
         if (how == null) return;
         try { Journal.DropCursor(CursorName(scope), how); }

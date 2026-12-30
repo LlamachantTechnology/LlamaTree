@@ -86,11 +86,11 @@ public sealed partial class EngineeringGitHubWatchTests
         Ended(watch.Start(), PrWatchState.Paused, PrWatchReason.JournalUnavailable);
         await watch.RefreshAsync(manual: true).WaitAsync(Soon);
         Ended(watch.Resume(), PrWatchState.Paused, PrWatchReason.JournalUnavailable);
-        Assert.NotNull(watch.Pause(Person).NotKept);
+        Assert.NotNull(PauseBy(watch).NotKept);
         Assert.Empty(scene.GitHub.Seen);
 
         there = true;
-        Watching(watch.Resume(Person));
+        Watching(ResumeBy(watch));
         Assert.Equal(PrFreshness.Current, (await watch.RefreshAsync().WaitAsync(Soon)).Freshness);
         Assert.Equal(WatchState.Watching, Kept()!.State);
     }
@@ -114,7 +114,7 @@ public sealed partial class EngineeringGitHubWatchTests
         {
             if (done || !path.Contains("/statuses")) return;
             done = true;
-            var acted = unlink ? other.Unlink(Person) : other.Pause(Person);
+            var acted = unlink ? UnlinkBy(other) : PauseBy(other);
             Assert.Null(acted.NotKept);
             if (timeToRenew) clock.Pass(TimeSpan.FromSeconds(31));
             asked = scene.GitHub.Seen.Count;
@@ -146,7 +146,7 @@ public sealed partial class EngineeringGitHubWatchTests
         Assert.Equal(after, scene.GitHub.Seen.Count);
         if (!unlink)
         {
-            Watching(reader.Resume(Person));
+            Watching(ResumeBy(reader));
             Assert.Equal(PrFreshness.Current, (await reader.RefreshAsync(manual: true).WaitAsync(Soon)).Freshness);
             // Set going again, the count is written with the next write the journal takes: all of it, the reading the pause cut short too.
             Assert.Matches($"^v2 {scene.GitHub.Seen.Count} 0 - credential-[0-9a-f]{{16}}$", Journal().Read().State.Cursors.Single(c => c.Name.StartsWith("github.watch.")).Value);
@@ -167,7 +167,7 @@ public sealed partial class EngineeringGitHubWatchTests
         other.Start();
         Assert.Equal(2, Journal().Read().State.Cursors.Count);   // the pages and the count
 
-        Ended((inTheOtherWindow ? other : reader).Unlink(Person), PrWatchState.Stopped, PrWatchReason.Unlinked);
+        Ended(UnlinkBy((inTheOtherWindow ? other : reader)), PrWatchState.Stopped, PrWatchReason.Unlinked);
 
         // At once, as the person's, whoever holds the lease: nothing is left for the reading window to clear, and nothing "names nothing".
         Assert.Empty(Journal().Read().State.Cursors);
@@ -213,7 +213,7 @@ public sealed partial class EngineeringGitHubWatchTests
         {
             if (done || !path.Contains("/reviews")) return;
             done = true;
-            (pausedHere ? first : other).Pause(Person);
+            PauseBy((pausedHere ? first : other));
         };
         Ended(await first.RefreshAsync(manual: true).WaitAsync(Soon), PrWatchState.Paused, PrWatchReason.ByPerson);
         var asked = scene.GitHub.Seen.Count;
@@ -224,7 +224,7 @@ public sealed partial class EngineeringGitHubWatchTests
 
         var next = Watch(new PullRequestWatchOptions { MaxRequests = asked }, window: "window-3");
         Ended(next.Start(), PrWatchState.Paused, PrWatchReason.ByPerson);
-        Watching(next.Resume(Person));
+        Watching(ResumeBy(next));
         Assert.Equal(pausedHere ? asked : whole, next.Requests);
         if (!pausedHere) return;
         Ended(await next.RefreshAsync(manual: true).WaitAsync(Soon), PrWatchState.Stopped, PrWatchReason.BudgetExhausted);
@@ -242,11 +242,11 @@ public sealed partial class EngineeringGitHubWatchTests
         Assert.Equal((PrPolicy.Observe, PrPolicy.Observe, WatchState.Watching), (watch.Status.Policy, Kept()!.Policy, Kept()!.State));
         Assert.Equal(PrFreshness.Current, (await watch.RefreshAsync()).Freshness);
 
-        var raised = watch.SetPolicy(Person, PrPolicy.RepairLocally);
+        var raised = PolicyBy(watch, PrPolicy.RepairLocally);
         Assert.Null(raised.NotKept);
         Assert.Equal((PrPolicy.RepairLocally, PrPolicy.RepairLocally), (raised.Policy, Kept()!.Policy));
         // More than this window allows is kept, and is not had here.
-        var more = watch.SetPolicy(Person, PrPolicy.PublishRepairs);
+        var more = PolicyBy(watch, PrPolicy.PublishRepairs);
         Assert.Equal((PrPolicy.RepairLocally, PrPolicy.PublishRepairs), (more.Policy, Kept()!.Policy));
     }
 
@@ -255,7 +255,7 @@ public sealed partial class EngineeringGitHubWatchTests
     {
         var watch = Watch(new PullRequestWatchOptions { Policy = PrPolicy.PublishRepairs });
 
-        var early = watch.SetPolicy(Person, PrPolicy.PublishRepairs);
+        var early = PolicyBy(watch, PrPolicy.PublishRepairs);
 
         Assert.Equal(JournalCode.Unknown, early.NotKept);
         Watching(watch.Start());

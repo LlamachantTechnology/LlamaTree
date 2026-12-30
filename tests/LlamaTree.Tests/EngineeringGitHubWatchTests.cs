@@ -46,8 +46,21 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
 
     private DateTimeOffset Now => clock.GetUtcNow();
 
-    /// <summary>The person, acting in the window.</summary>
-    private static readonly PrPersonAct Person = PrPersonAct.ByThePerson(Journals.Me, "in a test");
+    /// <summary>
+    /// The person, acting in the window now: what the window's control does on a click. It asks the watch what the act is in the
+    /// journal's words, makes the value of exactly that (by the journal's clock), and hands both over. One act, one value.
+    /// </summary>
+    private PrPersonAct Did(PullRequestWatch watch, string what, string? policy = null)
+    {
+        var ask = watch.Asks(what, policy);
+        return PrPersonAct.ByThePerson(Journals.Acting(ask.Act, ask.Subject, clock), ask);
+    }
+
+    private PrWatchStatus PauseBy(PullRequestWatch watch) => watch.Pause(Did(watch, PrActs.Pause));
+    private PrWatchStatus ResumeBy(PullRequestWatch watch) => watch.Resume(Did(watch, PrActs.Resume));
+    private PrWatchStatus RelinkBy(PullRequestWatch watch) => watch.Start(Did(watch, PrActs.Relink));
+    private PrWatchStatus UnlinkBy(PullRequestWatch watch, bool forget = false) => watch.Unlink(Did(watch, forget ? PrActs.Forget : PrActs.Unlink));
+    private PrWatchStatus PolicyBy(PullRequestWatch watch, string policy) => watch.SetPolicy(Did(watch, PrActs.Policy, policy), policy);
 
     /// <summary>A watch as one window has it: its own client, journal and lease, over the one GitHub and the one data folder.</summary>
     /// <summary>How soon after a reading the person may ask for another, in the watches made here: at once, unless a test says otherwise (null for what a host has).</summary>
@@ -482,7 +495,7 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
         watch.Start();
         var seen = await watch.RefreshAsync();
 
-        Ended(watch.Pause(Person), PrWatchState.Paused, PrWatchReason.ByPerson);
+        Ended(PauseBy(watch), PrWatchState.Paused, PrWatchReason.ByPerson);
         Assert.Null(watch.Status.NotKept);
         Assert.Equal((WatchState.Paused, true), (Kept()!.State, Kept()!.Why!.StartsWith("byPerson:")));
         var asked = scene.GitHub.Seen.Count;
@@ -493,18 +506,18 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
         // What the person paused, only the person sets going again.
         Ended(watch.Resume(), PrWatchState.Paused, PrWatchReason.ByPerson);
         Assert.Equal(WatchState.Paused, Kept()!.State);
-        var resumed = watch.Resume(Person);
+        var resumed = ResumeBy(watch);
         Watching(resumed);
         Assert.Equal((Now, WatchState.Watching), (resumed.NextRefreshAt, Kept()!.State));
         Assert.Equal(2, (await watch.RefreshAsync()).Sequence);
 
         var temp = new EngineeringTempStore(data.Path, clock);
         Assert.NotEmpty(Directory.GetFiles(temp.Folder, "*.entry"));
-        Ended(watch.Unlink(Person), PrWatchState.Stopped, PrWatchReason.Unlinked);
+        Ended(UnlinkBy(watch), PrWatchState.Stopped, PrWatchReason.Unlinked);
         Assert.Null(watch.Status.NotKept);
         Assert.Equal(WatchState.Stopped, Kept()!.State);
         Assert.Empty(Directory.GetFiles(temp.Folder, "*.entry"));   // other people's words are not kept for a pull request that is no longer linked
-        Assert.Equal(PrWatchState.Stopped, watch.Resume(Person).State);
+        Assert.Equal(PrWatchState.Stopped, ResumeBy(watch).State);
         // Nothing of its pages or its counting is named in the journal any more.
         Assert.Empty(Journals.Open(data, clock).Read().State.Cursors);
     }
@@ -591,7 +604,7 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
     {
         var first = Watch(out var owner);
         first.Start();
-        first.Pause(Person);
+        PauseBy(first);
         first.Shutdown();
         owner!.Release();
 
@@ -601,7 +614,7 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
         await second.RefreshAsync(manual: true);
         Assert.Empty(scene.GitHub.Seen);
         Ended(second.Resume(), PrWatchState.Paused, PrWatchReason.ByPerson);
-        Watching(second.Resume(Person));
+        Watching(ResumeBy(second));
     }
 
     [Fact]
@@ -672,13 +685,13 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
         await second.RefreshAsync(manual: true);
         // Not by the host, not by linking again, not by a watch made anew with a higher policy.
         Ended(second.Resume(), PrWatchState.Paused, PrWatchReason.Held);
-        Ended(Watch(window: "window-2").Start(Person), PrWatchState.Paused, PrWatchReason.Held);
+        Ended(RelinkBy(Watch(window: "window-2")), PrWatchState.Paused, PrWatchReason.Held);
         Ended(Watch(new PullRequestWatchOptions { Policy = PrPolicy.PublishRepairs }, window: "window-2").Start(), PrWatchState.Paused, PrWatchReason.Held);
         Assert.Equal((asked, WatchState.Held, PrPolicy.Observe), (scene.GitHub.Seen.Count, Kept()!.State, Kept()!.Policy));
 
         // The person sets it going, and that is kept. The copy still has the first window's lease, which is its holder's until
         // it runs out (the lost change may have been anything but its giving back): this window waits for it, and reads then.
-        Watching(second.Resume(Person), PrWatchReason.NotOwner);
+        Watching(ResumeBy(second), PrWatchReason.NotOwner);
         Assert.Equal(WatchState.Watching, Kept()!.State);
         await second.RefreshAsync(manual: true);
         Assert.Equal(asked, scene.GitHub.Seen.Count);
@@ -708,7 +721,7 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
 
         // Set going by the person, which is kept at once. The lease the copy has is nobody's, but that is not taken from the time of day:
         // this window reads once it has itself seen it unchanged for its whole length.
-        Watching(second.Resume(Person), PrWatchReason.NotOwner);
+        Watching(ResumeBy(second), PrWatchReason.NotOwner);
         Assert.Equal(("window-1", WatchState.Watching, asked), (Journals.Open(data, clock).Read().State.Leases.Single().Holder, Kept()!.State, scene.GitHub.Seen.Count));
         clock.Pass(TimeSpan.FromMinutes(11));
         Assert.Equal(PrFreshness.Current, (await second.RefreshAsync()).Freshness);

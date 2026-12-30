@@ -22,6 +22,11 @@ internal static class PrWatchReason
     // paused
     public const string ByPerson = "byPerson", AccessLost = "accessLost", CredentialRejected = "credentialRejected", IdentityChanged = "identityChanged", LocalChanged = "localChanged",
         Journal = "journal", Held = "held";
+    /// <summary>
+    /// The journal was lost (found gone or older than it was last seen, or started afresh) and does not know how the person had left
+    /// this pull request's watch: it keeps the watch held, nothing is read for it, and only the person sets it going.
+    /// </summary>
+    public const string WatchesLost = "watchesLost";
     /// <summary>GitHub said not to ask again for longer than a watch waits (<see cref="PullRequestWatchOptions.MaxLimitWait"/>). The person sets it going again.</summary>
     public const string WaitTooLong = "waitTooLong";
     /// <summary>
@@ -64,9 +69,9 @@ internal static class PrWatchReason
     /// <summary>Paused: GitHub answered that the repository is somewhere else now (renamed or moved). The checkout's remote is pointed at where it is now, and the pull request linked again.</summary>
     public const string Renamed = "renamed";
 
-    public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, Journal, Held, WaitTooLong, JournalUnavailable, Renamed];
+    public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, Journal, Held, WatchesLost, WaitTooLong, JournalUnavailable, Renamed];
     /// <summary>The pauses only the person ends.</summary>
-    public static readonly IReadOnlyList<string> PersonOnly = [ByPerson, Held, WaitTooLong];
+    public static readonly IReadOnlyList<string> PersonOnly = [ByPerson, Held, WatchesLost, WaitTooLong];
     public static readonly IReadOnlyList<string> Stops = [Closed, Merged, Deleted, Unlinked, Revoked, BudgetExhausted, Shutdown, Off, Forgotten];
 }
 
@@ -167,24 +172,66 @@ internal sealed record PrWatchStatus(string State, string? Reason, string? Why, 
     public static readonly PrWatchStatus NotStarted = new(PrWatchState.NotStarted, null, null, PrFreshness.None, false, null, null, null, 0, null, 0, null);
 }
 
+/// <summary>What the person does to a watch: each is one act, one change in the journal, and one <see cref="PrPersonAct"/>.</summary>
+internal static class PrActs
+{
+    /// <summary><see cref="PullRequestWatch.Pause"/>.</summary>
+    public const string Pause = "pause";
+    /// <summary><see cref="PullRequestWatch.Resume(PrPersonAct)"/>.</summary>
+    public const string Resume = "resume";
+    /// <summary><see cref="PullRequestWatch.Start(PrPersonAct)"/>: the pull request is linked again.</summary>
+    public const string Relink = "relink";
+    /// <summary><see cref="PullRequestWatch.Unlink"/>: the watch is stopped and what was kept for it removed.</summary>
+    public const string Unlink = "unlink";
+    /// <summary><see cref="PullRequestWatch.Unlink"/>, and the journal keeps nothing of the watch but that it was forgotten.</summary>
+    public const string Forget = "forget";
+    /// <summary><see cref="PullRequestWatch.SetPolicy"/>.</summary>
+    public const string Policy = "policy";
+}
+
 /// <summary>
-/// That the person did something themselves, in the window: what a watch is paused, unlinked, set going again or given a
-/// policy by. It carries what the window's own controls made when the person acted (a <see cref="JournalPerson"/>), which
-/// is what the journal takes as the person's: a watch never makes one, so nothing that runs by itself, and nothing an
-/// agent or a pull request says, can pause, resume, unlink, link again or allow more.
+/// What the window's control is to make its <see cref="JournalPerson"/> of, for one act of the person's on one watch
+/// (<see cref="PullRequestWatch.Asks"/>): the journal's name for the act and how the journal writes what it is done to.
+/// </summary>
+/// <param name="What">A <see cref="PrActs"/>.</param>
+/// <param name="Act">A <see cref="JournalActs"/>: given to <see cref="JournalPerson.AtControls(string, string, string?, TimeProvider?)"/>.</param>
+/// <param name="Subject">The subject, as the journal checks it: given to the same.</param>
+/// <param name="Policy">The policy the act is written with, where it is written with one: what the journal kept when this was asked for, or what the person chose.</param>
+internal sealed record PrAsk(string What, string Act, string Subject, string? Policy);
+
+/// <summary>
+/// That the person did something themselves, in the window: what a watch is paused, unlinked, forgotten, set going again,
+/// linked again or given a policy by. It carries what the window's own controls made when the person acted (a
+/// <see cref="JournalPerson"/>), which is what the journal takes as the person's: a watch never makes one, so nothing
+/// that runs by itself, and nothing an agent or a pull request says, can do any of that.
+/// <para>
+/// One of these is one act and one change: the journal takes a <see cref="JournalPerson"/> for the act and subject it names,
+/// once, within two minutes. So the control first asks the watch what the act is in the journal's words
+/// (<see cref="PullRequestWatch.Asks"/>), makes the value of exactly that, and hands both here; a second click is a second value.
+/// </para>
 /// </summary>
 internal sealed class PrPersonAct
 {
-    private PrPersonAct(JournalPerson by, string what) => (By, What) = (by, what);
+    private PrPersonAct(JournalPerson by, PrAsk ask) => (By, Ask) = (by, ask);
 
-    /// <summary>The person's act as the window's controls made it: given to the journal with everything written for it.</summary>
+    /// <summary>The person's act as the window's controls made it: given to the journal with the one change written for it.</summary>
     public JournalPerson By { get; }
 
-    /// <summary>What the person did, in a word or two of LlamaTree's own ("paused", "linked again").</summary>
-    public string What { get; }
+    /// <summary>What it was made of.</summary>
+    public PrAsk Ask { get; }
 
-    /// <summary>Called by the window's own handler of a click or a key, with what that handler made (<see cref="JournalPerson.AtControls"/>), and by nothing else.</summary>
-    public static PrPersonAct ByThePerson(JournalPerson by, string what) => new(by ?? throw new ArgumentNullException(nameof(by)), what);
+    /// <summary>What the person did: a <see cref="PrActs"/>.</summary>
+    public string What => Ask.What;
+
+    /// <summary>Called by the window's own handler of a click or a key, with what that handler made (<see cref="JournalPerson.AtControls(string, string, string?, TimeProvider?)"/>) of <paramref name="ask"/>, and by nothing else.</summary>
+    /// <exception cref="ArgumentException"><paramref name="by"/> is not of the act and subject <paramref name="ask"/> says: the journal would refuse it.</exception>
+    public static PrPersonAct ByThePerson(JournalPerson by, PrAsk ask)
+    {
+        ArgumentNullException.ThrowIfNull(by);
+        ArgumentNullException.ThrowIfNull(ask);
+        if (by.Act != ask.Act || by.Subject != ask.Subject) throw new ArgumentException("What the controls made is of another act, or of another subject, than was asked for.", nameof(by));
+        return new(by, ask);
+    }
 }
 
 /// <summary>Says whether a link still names the pull request it was made for, as GitHub has it now.</summary>
@@ -207,7 +254,7 @@ internal sealed class LinkedPullRequest(PullRequestLinker linker, PrLocal local)
 /// </summary>
 internal sealed class PullRequestWatchOwner
 {
-    public const string LeaseName = "watch";
+    public const string LeaseName = JournalLeases.Watcher;
 
     private readonly object gate = new();
     private readonly Func<EngineeringJournal>? open;
@@ -216,10 +263,14 @@ internal sealed class PullRequestWatchOwner
 
     /// <param name="holder">This window's name for itself: one window's alone, never two that live at once.</param>
     /// <param name="secret">
-    /// What this window is known again by after a restart (<see cref="EngineeringJournal.Acquire"/>): made at random by the host, kept
-    /// with its own data, one for each holder's name. With it, the same window started again has the lease at once; without it (null)
-    /// it waits like any other window, until it has itself seen the lease unchanged for its whole length.
+    /// What the lease's name is taken with (<see cref="EngineeringJournal.Acquire"/>): the installation's own, made at random by the
+    /// host (32 to 200 characters, at least 16 of them different), kept with its data and shared by its windows, each of which has a
+    /// holder's name of its own. Once the name was taken with a secret, only whoever shows that secret takes it
+    /// (<see cref="JournalCode.NotHolder"/> otherwise: every watch under this owner is then paused for the journal). With it, the same
+    /// window started again has the lease at once; another window waits until it has itself seen the lease unchanged for its whole
+    /// length. A host gives one always; null is for a journal whose lease never had one.
     /// </param>
+    /// <param name="ttl">How long the lease lasts without a sign of life; the journal gives fifteen minutes at most.</param>
     public PullRequestWatchOwner(EngineeringJournal journal, string holder, TimeSpan? ttl = null, string? secret = null)
     {
         (this.journal, Holder, Ttl, this.secret) = (journal, holder, ttl ?? TimeSpan.FromMinutes(10), secret);

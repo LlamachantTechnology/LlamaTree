@@ -36,7 +36,7 @@ public sealed partial class EngineeringGitHubWatchTests
             {
                 if (done || !path.Contains("/reviews")) return;
                 done = true;
-                other.Pause(Person);
+                PauseBy(other);
             };
             Ended(await first.RefreshAsync(manual: true).WaitAsync(Soon), PrWatchState.Paused, PrWatchReason.ByPerson);
             scene.Before = null;
@@ -46,7 +46,7 @@ public sealed partial class EngineeringGitHubWatchTests
             if (cut == 3) break;
 
             // The person sets it going again in the other window, and this one takes that up: what it asked meanwhile is written at once.
-            other.Resume(Person);
+            ResumeBy(other);
             Watching(first.Sync());
             written = scene.GitHub.Seen.Count;
             Assert.StartsWith($"v2 {written} ", Counter());
@@ -58,7 +58,7 @@ public sealed partial class EngineeringGitHubWatchTests
         // A window that ends while the pause stands loses what the one reading that pause cut short had asked, and nothing else.
         var next = Watch(window: "window-3");
         next.Start();
-        next.Resume(Person);
+        ResumeBy(next);
         Assert.Equal(written, next.Requests);
         Assert.InRange(asked - next.Requests, 1, whole);
     }
@@ -110,9 +110,9 @@ public sealed partial class EngineeringGitHubWatchTests
         var watch = Watch();
         watch.Start();
         await watch.RefreshAsync();
-        Ended(watch.Pause(Person), PrWatchState.Paused, PrWatchReason.ByPerson);
+        Ended(PauseBy(watch), PrWatchState.Paused, PrWatchReason.ByPerson);
 
-        var off = watch.SetPolicy(Person, PrPolicy.Off);
+        var off = PolicyBy(watch, PrPolicy.Off);
 
         // The policy is kept. The stop is not the host's to make on a watch the person paused: the watch stands as the journal has it, and says so.
         Assert.Equal((PrWatchState.Paused, PrWatchReason.ByPerson, PrPolicy.Off, JournalCode.PausedByPerson), (off.State, off.Reason, off.Policy, off.NotKept));
@@ -137,10 +137,10 @@ public sealed partial class EngineeringGitHubWatchTests
         await stale.RefreshAsync();
         var other = Watch(window: "window-2");
         other.Start();
-        Ended(other.Unlink(Person), PrWatchState.Stopped, PrWatchReason.Unlinked);
+        Ended(UnlinkBy(other), PrWatchState.Stopped, PrWatchReason.Unlinked);
         var why = Kept()!.Why;
 
-        var paused = stale.Pause(Person);
+        var paused = PauseBy(stale);
 
         Ended(paused, PrWatchState.Stopped, PrWatchReason.Unlinked);
         Assert.Null(paused.NotKept);

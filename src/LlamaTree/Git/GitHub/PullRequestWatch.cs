@@ -345,7 +345,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     {
         try
         {
-            Reads.Store.Forget(Link.Fingerprint, by?.By);
+            Reads.Store.Forget(Link.Fingerprint);
             keptAs = null;
             var how = by != null ? JournalWrite.ByPerson(by.By) : Owner?.Lease is { } lease ? new JournalWrite(Under: lease) : null;
             if (Owner != null && how != null) Owner.Journal.DropCursor(CounterName, how);
@@ -529,6 +529,42 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
 
     /// <summary>The same, when the person linked the pull request again: then a watch that was stopped is set going, and one the person forgot is kept anew (with leave to observe). One held back is not: that takes <see cref="Resume(PrPersonAct)"/>.</summary>
     public PrWatchStatus Start(PrPersonAct relink) => Begin(relink ?? throw new ArgumentNullException(nameof(relink)));
+
+    /// <summary>
+    /// What the window's control makes its <see cref="JournalPerson"/> of, for one act of the person's on this watch
+    /// (<paramref name="what"/>, a <see cref="PrActs"/>): the journal's name for the act and its subject, with the policy the journal
+    /// keeps for the watch now where the act is written with one. Asked for when the person acts, and used at once: an act made for a
+    /// policy the journal no longer keeps is not written (<see cref="JournalCode.StaleRevision"/> in <see cref="PrWatchStatus.NotKept"/>).
+    /// </summary>
+    /// <param name="policy">For <see cref="PrActs.Policy"/>: the policy the person chose.</param>
+    public PrAsk Asks(string what, string? policy = null)
+    {
+        var link = Link.Fingerprint;
+        string Kept()
+        {
+            try
+            {
+                if (Owner?.Journal.Read() is { Problem: null } view) return view.State.Watch(link)?.Policy ?? First();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            return journalPolicy ?? First();
+        }
+        switch (what)
+        {
+            case PrActs.Pause:
+                var paused = Kept();
+                return new(what, JournalActs.Watch, JournalActs.WatchTo(link, WatchState.Paused, paused), paused);
+            case PrActs.Resume or PrActs.Relink:
+                var going = Kept();
+                return new(what, JournalActs.Watch, JournalActs.WatchTo(link, WatchState.Watching, going), going);
+            case PrActs.Unlink or PrActs.Forget:
+                return new(what, JournalActs.EndWatch, JournalActs.Ending(link, what == PrActs.Forget), null);
+            case PrActs.Policy when policy != null && PrPolicy.All.Contains(policy):
+                return new(what, JournalActs.WatchPolicy, JournalActs.PolicyOf(link, policy), policy);
+            default:
+                throw new ArgumentException("That is not something the person does to a watch.", nameof(what));
+        }
+    }
 
     private PrWatchStatus Begin(PrPersonAct? relink)
     {

@@ -45,7 +45,7 @@ public sealed partial class EngineeringGitHubWatchTests
 
         var temp = new EngineeringTempStore(data.Path, clock);
         Assert.NotEmpty(Directory.GetFiles(temp.Folder, "*.entry"));
-        Ended(watch.Unlink(Person), PrWatchState.Stopped, PrWatchReason.Unlinked);
+        Ended(UnlinkBy(watch), PrWatchState.Stopped, PrWatchReason.Unlinked);
         Assert.Empty(Directory.GetFiles(temp.Folder, "*.entry"));
         Assert.Equal(WatchState.Stopped, Kept()!.State);
     }
@@ -108,7 +108,7 @@ public sealed partial class EngineeringGitHubWatchTests
             Ended(watch.Resume(), PrWatchState.Paused, PrWatchReason.WaitTooLong);
             Assert.Equal(asked, scene.GitHub.Seen.Count);
             scene.Route($"{R}/pulls/7", scene.PullNow);
-            Watching(watch.Resume(Person));
+            Watching(ResumeBy(watch));
             Assert.Equal(PrFreshness.Current, (await watch.RefreshAsync(manual: true).WaitAsync(Soon)).Freshness);
         }
         else
@@ -148,7 +148,7 @@ public sealed partial class EngineeringGitHubWatchTests
         var other = Watch(window: "window-2");
         Watching(other.Start(), PrWatchReason.NotOwner);
 
-        var paused = other.Pause(Person);
+        var paused = PauseBy(other);
 
         Ended(paused, PrWatchState.Paused, PrWatchReason.ByPerson);
         Assert.Null(paused.NotKept);
@@ -161,7 +161,7 @@ public sealed partial class EngineeringGitHubWatchTests
         Ended(reader.Resume(), PrWatchState.Paused, PrWatchReason.ByPerson);
 
         // Resumed by the person in the other window, the one that reads goes on once it is told to look.
-        other.Resume(Person);
+        ResumeBy(other);
         Assert.Equal(WatchState.Watching, Kept()!.State);
         Watching(reader.Sync());
         Assert.Equal(PrFreshness.Current, (await reader.RefreshAsync()).Freshness);
@@ -178,7 +178,7 @@ public sealed partial class EngineeringGitHubWatchTests
         var other = Watch(window: "window-2");
         other.Start();
 
-        var unlinked = other.Unlink(Person);
+        var unlinked = UnlinkBy(other);
 
         Ended(unlinked, PrWatchState.Stopped, PrWatchReason.Unlinked);
         Assert.Null(unlinked.NotKept);
@@ -201,13 +201,13 @@ public sealed partial class EngineeringGitHubWatchTests
         if (File.Exists(Journal().Path + ".bak")) File.WriteAllText(Journal().Path + ".bak", "{ not a journal");
         foreach (var copy in Directory.GetFiles(Journal().Folder).Where(f => f != Journal().Path)) File.WriteAllText(copy, "{ not a journal");
 
-        var paused = watch.Pause(Person);
+        var paused = PauseBy(watch);
 
         // This window stops reading. That is all that is so, and it is said.
         Assert.Equal((PrWatchState.Paused, PrWatchReason.ByPerson), (paused.State, paused.Reason));
         Assert.NotNull(paused.NotKept);
         Assert.Contains("this window only", paused.Why);
-        var unlinked = watch.Unlink(Person);
+        var unlinked = UnlinkBy(watch);
         Assert.Equal((PrWatchState.Stopped, PrWatchReason.Unlinked), (unlinked.State, unlinked.Reason));
         Assert.NotNull(unlinked.NotKept);
         Assert.Contains("this window only", unlinked.Why);
@@ -228,12 +228,12 @@ public sealed partial class EngineeringGitHubWatchTests
         var eager = Watch(out var second, new PullRequestWatchOptions { Policy = PrPolicy.PublishRepairs }, window: "window-2");
         Watching(eager.Start());
         await eager.RefreshAsync();
-        eager.Pause(Person);
-        eager.Resume(Person);
+        PauseBy(eager);
+        ResumeBy(eager);
         Assert.Equal((PrPolicy.Observe, PrPolicy.Observe, WatchState.Watching), (eager.Status.Policy, Kept()!.Policy, Kept()!.State));
 
         // The person raises it.
-        var raised = eager.SetPolicy(Person, PrPolicy.RepairLocally);
+        var raised = PolicyBy(eager, PrPolicy.RepairLocally);
         Assert.Null(raised.NotKept);
         Assert.Equal((PrPolicy.RepairLocally, PrPolicy.RepairLocally), (raised.Policy, Kept()!.Policy));
         eager.Shutdown();
@@ -251,14 +251,14 @@ public sealed partial class EngineeringGitHubWatchTests
         var first = Watch(out var owner);
         first.Start();
         await first.RefreshAsync();
-        first.Unlink(Person);
+        UnlinkBy(first);
         owner!.Release();
 
         Ended(Watch(window: "window-2").Start(), PrWatchState.Stopped, PrWatchReason.Unlinked);
         Assert.Equal(WatchState.Stopped, Kept()!.State);
 
         var again = Watch(window: "window-3");
-        Watching(again.Start(Person));
+        Watching(RelinkBy(again));
         Assert.Equal(WatchState.Watching, Kept()!.State);
         Assert.Equal(PrFreshness.Current, (await again.RefreshAsync()).Freshness);
     }
@@ -318,10 +318,10 @@ public sealed partial class EngineeringGitHubWatchTests
             };
             var reading = watch.RefreshAsync(manual: true);
             Assert.True(reached.Wait(TimeSpan.FromSeconds(30)));
-            watch.Pause(Person);
+            PauseBy(watch);
             gate.Set();
             await reading.WaitAsync(Soon);
-            watch.Resume(Person);
+            ResumeBy(watch);
         }
 
         // Five readings given up half way. Every request that went out is in the count (a check of the link is counted as two, which is what it sends).
