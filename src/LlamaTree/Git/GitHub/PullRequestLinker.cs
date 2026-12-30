@@ -334,6 +334,8 @@ internal sealed class PullRequestLinker(GitHubClient client)
     /// and Actions runs of its head commit, and its reviews. Every request is a GET. What would change something
     /// (a comment, a pull request, a retry, a push) is never tried here and is reported as not known, whatever could be read.
     /// </summary>
+    public Task<IReadOnlyList<CapabilityFact>> ProbeAsync(PrLocal local, PrBinding binding, CancellationToken ct = default) => ProbeAsync(binding, ct);
+
     public async Task<IReadOnlyList<CapabilityFact>> ProbeAsync(PrBinding binding, CancellationToken ct = default)
     {
         var a = binding.Address;

@@ -94,10 +94,10 @@ public class EngineeringGitHubClientTests
     {
         var github = Network();
 
-        Assert.Equal(GitHubStatus.NotAllowed, (await Client(github).RepositoryAsync("github.com", owner, repo)).Status);
-        Assert.Equal(GitHubStatus.NotAllowed, (await Client(github).PullRequestAsync("github.com", owner, repo, 7)).Status);
-        Assert.Equal(GitHubStatus.NotAllowed, (await Client(github).PullRequestAsync("github.com", "up", "repo", 0)).Status);
-        Assert.Equal(GitHubStatus.NotAllowed, (await Client(github).CanReadChecksAsync("github.com", "up", "repo", "main")).Status);   // a commit by its full id only
+        Assert.Equal(GitHubStatus.NameRefused, (await Client(github).RepositoryAsync("github.com", owner, repo)).Status);
+        Assert.Equal(GitHubStatus.NameRefused, (await Client(github).PullRequestAsync("github.com", owner, repo, 7)).Status);
+        Assert.Equal(GitHubStatus.NameRefused, (await Client(github).PullRequestAsync("github.com", "up", "repo", 0)).Status);
+        Assert.Equal(GitHubStatus.NameRefused, (await Client(github).CanReadChecksAsync("github.com", "up", "repo", "main")).Status);   // a commit by its full id only
         Assert.Empty(github.Seen);
     }
 
@@ -284,8 +284,8 @@ public class EngineeringGitHubClientTests
         Assert.Equal((GitHubStatus.Ok, true), (cut.Status, cut.More));
         Assert.Equal(2, github.Seen.Count);   // the next page is not gone after here
 
-        Assert.Equal(GitHubStatus.NotAllowed, (await Client(github).OpenPullRequestsAsync("github.com", "up", "repo", "bob", "a..b")).Status);
-        Assert.Equal(GitHubStatus.NotAllowed, (await Client(github).OpenPullRequestsAsync("github.com", "up", "repo", "bob", "-x\n")).Status);
+        Assert.Equal(GitHubStatus.NameRefused, (await Client(github).OpenPullRequestsAsync("github.com", "up", "repo", "bob", "a..b")).Status);
+        Assert.Equal(GitHubStatus.NameRefused, (await Client(github).OpenPullRequestsAsync("github.com", "up", "repo", "bob", "-x\n")).Status);
         Assert.Equal(2, github.Seen.Count);
     }
 

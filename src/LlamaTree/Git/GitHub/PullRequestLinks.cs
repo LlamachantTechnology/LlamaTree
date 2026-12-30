@@ -40,7 +40,8 @@ internal static class PrReason
         NoAnswer = "noAnswer", TimedOut = "timedOut", ServerError = "serverError", RateLimit = "rateLimit",
         AzureDevOps = "azureDevOps", UnknownHost = "unknownHost", HostNotAllowed = "hostNotAllowed", NotPullRequestUrl = "notPullRequestUrl", OtherRepository = "otherRepository", NotOpen = "notOpen",
         NoRemote = "noRemote", Untrusted = "untrusted", NoBranch = "noBranch", LocalIdentity = "localIdentity", Redirected = "redirected", RepositoryChanged = "repositoryChanged",
-        PullRequestChanged = "pullRequestChanged", Truncated = "truncated", Unread = "unread", NotPending = "notPending";
+        PullRequestChanged = "pullRequestChanged", Truncated = "truncated", Unread = "unread", NotPending = "notPending",
+        NameRefused = "nameRefused", Refused = "refused", PushMapping = "pushMapping";
 }
 
 /// <summary>Where a pull request is asked for: the names as they are now. An address, never an identity: a repository renamed or moved answers to another.</summary>
@@ -62,7 +63,11 @@ internal sealed record PrLocal(string Root, string? Branch, string LocalReposito
 /// <param name="Outcome"><see cref="PrOutcome.Found"/> (a GitHub repository, in <paramref name="Host"/>), <see cref="PrOutcome.Unsupported"/> or <see cref="PrOutcome.Incomplete"/>.</param>
 /// <param name="Reason">A <see cref="PrReason"/>.</param>
 /// <param name="Host">The remote, when it is one a pull request can be linked on.</param>
-internal sealed record LocalRemote(string Outcome, string Reason, string Message, RepoHost? Host = null);
+/// <param name="Push">The repository the branch is pushed to, when that is on GitHub too: where a pull request from the branch has its head.</param>
+/// <param name="PushBranch">The name the branch is pushed under there.</param>
+/// <param name="PushReason">Why where the branch is pushed isn't known (a <see cref="PrReason"/>); null when it is.</param>
+/// <param name="PushMessage">That, in words.</param>
+internal sealed record LocalRemote(string Outcome, string Reason, string Message, RepoHost? Host = null, RepoHost? Push = null, string? PushBranch = null, string? PushReason = null, string? PushMessage = null);
 
 /// <summary>How the repository here stands to a pull request.</summary>
 internal static class PrRelation

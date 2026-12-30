@@ -146,6 +146,7 @@ internal static class GitHubSamples
         null => "",
         Exception ex => ex.ToString(),
         string s => s,
-        _ => JsonSerializer.Serialize(t, t.GetType(), new JsonSerializerOptions { IncludeFields = true }),
+        // Written as it is, so that a search finds what a person would see: nothing but quotes and control characters is escaped.
+        _ => JsonSerializer.Serialize(t, t.GetType(), new JsonSerializerOptions { IncludeFields = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }),
     }));
 }

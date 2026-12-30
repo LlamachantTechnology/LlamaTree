@@ -372,7 +372,8 @@ public sealed class EngineeringGitHubLinkTests : IDisposable
         var github = Network();
 
         var absent = await Linker(github).FromUrlAsync(Local(), "https://github.com/up/repo/pull/4000");
-        Assert.Equal((PrOutcome.Absent, PrReason.NoSuchNumber, true), (absent.Outcome, absent.Reason, absent.KnownAbsent));
+        // That number is not there. That says nothing of whether the branch has a pull request: it is not "known absent".
+        Assert.Equal((PrOutcome.Absent, PrReason.NoSuchNumber, false), (absent.Outcome, absent.Reason, absent.KnownAbsent));
         Assert.Equal(["/repos/up/repo", "/repos/up/repo/pulls/4000", "/repos/up/repo/pulls?state=all&per_page=1"], github.Paths);
 
         // The repository shows, its pull requests don't: a credential that may read the one and not the other.
@@ -397,7 +398,7 @@ public sealed class EngineeringGitHubLinkTests : IDisposable
         Assert.All(result.Capabilities.Skip(1), c => Assert.Equal(CapabilityState.Unknown, c.State));
 
         var forbidden = await Linker(new FakeGitHub().On("/repos/up/repo", HttpStatusCode.Forbidden)).DiscoverAsync(Local());
-        Assert.Equal((PrOutcome.AccessUnknown, PrReason.Forbidden, CapabilityState.Denied), (forbidden.Outcome, forbidden.Reason, forbidden.Capabilities[0].State));
+        Assert.Equal((PrOutcome.AccessUnknown, PrReason.Refused, CapabilityState.Denied), (forbidden.Outcome, forbidden.Reason, forbidden.Capabilities[0].State));
     }
 
     [Fact]
@@ -431,7 +432,7 @@ public sealed class EngineeringGitHubLinkTests : IDisposable
         {
             var not = PrResolution.Not(outcome, PrReason.Unread, "why");
             NothingToActOn(not);
-            Assert.Equal(outcome == PrOutcome.Absent, not.KnownAbsent);
+            Assert.False(not.KnownAbsent);
         }
         Assert.Throws<ArgumentException>(() => PrResolution.Not(PrOutcome.Found, PrReason.Verified, "found"));
         Assert.Throws<ArgumentException>(() => PrResolution.Not("maybe", PrReason.Unread, "?"));
@@ -712,7 +713,7 @@ public sealed class EngineeringGitHubLinkTests : IDisposable
         var binding = (await Linker(github).FromUrlAsync(Local(), "https://github.com/up/repo/pull/7")).Binding!;
         string checks = $"/repos/up/repo/commits/{HeadA}/check-runs?per_page=1", actions = $"/repos/up/repo/actions/runs?head_sha={HeadA}&per_page=1", reviews = "/repos/up/repo/pulls/7/reviews?per_page=1";
         JsonObject none = new() { ["total_count"] = 0 };
-        async Task<Dictionary<string, CapabilityFact>> Probed(FakeGitHub g) => (await Linker(g).ProbeAsync(binding)).ToDictionary(c => c.Capability);
+        async Task<Dictionary<string, CapabilityFact>> Probed(FakeGitHub g) => (await Linker(g).ProbeAsync(Local(), binding)).ToDictionary(c => c.Capability);
 
         // Everything that is read can be read: nothing that writes is known.
         var all = await Probed(Network().On(checks, none.DeepClone()).On(actions, none.DeepClone()).On(reviews, new JsonArray()));
@@ -784,7 +785,7 @@ public sealed class EngineeringGitHubLinkTests : IDisposable
             if (pasted.Binding is { } binding)
             {
                 said.Add(binding.Lines);
-                said.Add(await Linker(github).ProbeAsync(binding));
+                said.Add(await Linker(github).ProbeAsync(Local(), binding));
             }
             Assert.NotEmpty(github.Seen);
             Assert.All(github.Seen, s => Assert.Equal("Bearer " + FakeCredentials.Token, s.Authorization));

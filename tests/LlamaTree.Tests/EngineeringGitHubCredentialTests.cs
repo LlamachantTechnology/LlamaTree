@@ -128,12 +128,47 @@ public class EngineeringGitHubCredentialTests
     }
 
     [Fact]
-    public void The_real_question_never_prompts_and_is_asked_outside_any_checkout()
+    public async Task The_real_lookup_starts_git_outside_any_checkout_with_every_way_of_asking_the_person_turned_off()
     {
-        // What the shared store runs: credential fill with every way of asking the person turned off (GitConfigSafetyTests shows that no repository's settings reach it).
-        Assert.Equal(["-c", "credential.interactive=false", "credential", "fill"], PullRequestService.CredentialFillArgs);
-        Assert.Equal(("never", "0", "", ""), (PullRequestService.CredentialEnvironment["GCM_INTERACTIVE"], PullRequestService.CredentialEnvironment["GIT_TERMINAL_PROMPT"],
-            PullRequestService.CredentialEnvironment["GIT_ASKPASS"], PullRequestService.CredentialEnvironment["SSH_ASKPASS"]));
-        Assert.Same(StoredGitCredentials.Shared, StoredGitCredentials.Shared);
+        // The lookup as the app runs it, except that git is not started: what it would be started with is looked at instead,
+        // built the way GitService.RunOutsideRepositoryAsync builds it. The machine's own credential helper is never run.
+        using var checkout = new TempRepo();
+        var neutral = Directory.CreateTempSubdirectory("ct-neutral-").FullName;
+        var previous = Environment.GetEnvironmentVariable("GIT_DIR");
+        var started = new List<(System.Diagnostics.ProcessStartInfo Info, string Stdin, TimeSpan Timeout)>();
+        try
+        {
+            // Even started from inside a checkout's hook, with GIT_DIR naming that checkout.
+            Environment.SetEnvironmentVariable("GIT_DIR", Path.Combine(checkout.Root, ".git"));
+            var credentials = StoredGitCredentials.OverGit((args, stdin, environment, timeout) =>
+            {
+                started.Add((GitService.CreateStartInfo(neutral, args, true, GitService.OutsideRepositoryEnvironment(neutral, environment)), stdin, timeout));
+                return Task.FromResult(new GitResult(0, System.Text.Encoding.UTF8.GetBytes("protocol=https\nhost=github.com\nusername=someone\npassword=" + FakeCredentials.Token + "\n"), ""));
+            });
+
+            Assert.Equal(FakeCredentials.Token, await credentials.FindAsync(GitHub));
+            Assert.Equal(FakeCredentials.Token, await credentials.FindAsync(GitHub));   // kept: git is started once
+
+            var (info, input, limit) = Assert.Single(started);
+            Assert.Equal("protocol=https\nhost=github.com\n\n", input);
+            Assert.InRange(limit, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(60));
+            Assert.Equal(GitService.SafeConfig.Concat(new[] { "-c", "credential.interactive=false", "credential", "fill" }), info.ArgumentList);
+            Assert.Equal(neutral, info.WorkingDirectory);
+            Assert.False(info.WorkingDirectory.StartsWith(checkout.Root, StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(("0", "", "", "never"), (info.Environment["GIT_TERMINAL_PROMPT"], info.Environment["GIT_ASKPASS"], info.Environment["SSH_ASKPASS"], info.Environment["GCM_INTERACTIVE"]));
+            Assert.All(GitService.RepositoryVariables, name => Assert.False(info.Environment.ContainsKey(name), name));
+            Assert.Equal(Path.GetDirectoryName(neutral), info.Environment["GIT_CEILING_DIRECTORIES"]);
+            Assert.True(info.RedirectStandardInput && !info.UseShellExecute);
+
+            // A git that fails, answers nothing, or answers without a password is no credential.
+            Assert.Null(await StoredGitCredentials.OverGit((_, _, _, _) => Task.FromResult(new GitResult(128, [], "fatal: could not read Password"))).FindAsync(GitHub));
+            Assert.Null(await StoredGitCredentials.OverGit((_, _, _, _) => Task.FromResult(new GitResult(0, System.Text.Encoding.UTF8.GetBytes("username=someone\npassword=\n"), ""))).FindAsync(GitHub));
+            Assert.Null(await StoredGitCredentials.OverGit((_, _, _, _) => throw new System.ComponentModel.Win32Exception("git is not installed")).FindAsync(GitHub));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GIT_DIR", previous);
+            Directory.Delete(neutral, true);
+        }
     }
 }

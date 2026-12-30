@@ -31,8 +31,10 @@ internal static class GitHubStatus
     public const string TooLarge = "tooLarge";
     /// <summary>The answer is not what was asked for: not JSON, another status, or with something the link stands on left out.</summary>
     public const string Invalid = "invalid";
-    /// <summary>Nothing was sent: the host is not one requests go to, or a name is not one GitHub gives.</summary>
+    /// <summary>Nothing was sent: the host is not one requests go to.</summary>
     public const string NotAllowed = "notAllowed";
+    /// <summary>Nothing was sent: a name, a number or a commit is not one LlamaTree puts into an address. That says nothing of the host.</summary>
+    public const string NameRefused = "nameRefused";
 }
 
 /// <summary>What one request came to.</summary>
@@ -94,6 +96,9 @@ internal static class GitHubNames
 {
     /// <summary>A user's or organization's login: letters, digits, "-" and "_", beginning with a letter or digit, at most 39 long.</summary>
     public static bool Owner(string? text) => text is { Length: > 0 and <= 39 } && char.IsAsciiLetterOrDigit(text[0]) && text.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
+
+    /// <summary>Not there yet (review of G1).</summary>
+    public static bool Login(string? text) => Owner(text);
 
     /// <summary>A repository's name: letters, digits, ".", "-" and "_", at most 100 long, and not "." or "..".</summary>
     public static bool Repo(string? text) => text is { Length: > 0 and <= 100 } and not ("." or "..") && text.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_');

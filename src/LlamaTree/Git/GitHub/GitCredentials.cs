@@ -28,6 +28,12 @@ internal interface IGitCredentials
 /// <param name="fill">What answers credential fill's input with the password, or null; git itself when not given. Tests give their own, so that nothing of the machine's is read.</param>
 internal sealed class StoredGitCredentials(Func<string, Task<string?>>? fill = null, TimeProvider? time = null) : IGitCredentials
 {
+    /// <summary>How git is run outside any repository: its arguments, what it is given to read, its extra environment and how long it may take.</summary>
+    internal delegate Task<GitResult> GitRunner(IEnumerable<string> args, string stdin, IReadOnlyDictionary<string, string?> environment, TimeSpan timeout);
+
+    /// <summary>Not there yet (review of G1): the real lookup, with only the starting of git given by the caller.</summary>
+    internal static StoredGitCredentials OverGit(GitRunner run, TimeProvider? time = null) => throw new NotImplementedException("Not there yet.");
+
     /// <summary>The one every lookup in the app shares, so that they share its fills.</summary>
     public static StoredGitCredentials Shared { get; } = new();
 
