@@ -83,6 +83,8 @@ public class EngineeringGitHubEndToEndTests
         var sorted = PullRequestFeedback.Sort(new(snapshot, seen, PrFreshness.Current, new([], [Reviewer], ["src/"]),
             new(HeadA, BaseSha, [new("src/Bookings.cs", null, [new("RIGHT", 30, 50)])]), Address: Address, Link: Link));
         Assert.Equal((PrFeedbackState.Current, true), (sorted.State, sorted.Complete));
+        // The description was read with the pull request (the fixture has none), and nothing was made of it.
+        Assert.Equal((true, (PrQuoted?)null), (sorted.DescriptionRead, sorted.Description));
         var proposal = Assert.Single(sorted.Proposals);
         Assert.Equal((FeedbackKind.Thread, "PRRT_1"), (proposal.Feedback.Single().Kind, proposal.Feedback.Single().Id));
         Assert.Equal(["src/Bookings.cs"], proposal.PermittedFiles);

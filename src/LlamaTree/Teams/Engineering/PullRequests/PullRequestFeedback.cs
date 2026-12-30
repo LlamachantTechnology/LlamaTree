@@ -38,10 +38,15 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// </para>
 /// <para>
 /// Requests in one run of changed lines (one hunk of the change as it was handed over, on one side) are one piece of
-/// work: by one reviewer they are one draft, and by more than one they are not weighed against each other here but
-/// are one question for the lead, and no task. Whether two requests agree is not read out of their words. GitHub's
-/// answer as it is read has only the line a comment ends on, not where a range begins, so a hunk is the unit and no
-/// distance in lines is.
+/// work, and a comment on several lines is on every run from where it begins to where it ends, bringing them
+/// together: by one reviewer they are one draft, and by more than one they are not weighed against each other here
+/// but are one question for the lead, and no task. Whether two requests agree is not read out of their words. A run
+/// of changed lines is the unit, and no distance in lines is.
+/// </para>
+/// <para>
+/// The pull request's description is carried as quoted text beside all of it (<see cref="PrFeedbackSorted.Description"/>),
+/// with what has the shape of a credential taken out and the same flags a comment gets. It is never a request: no
+/// piece, no draft and no question is made of it. Who wrote it is not in the reading, so it is attributed to nobody.
 /// </para>
 /// <para>
 /// The words themselves decide nothing that lets anything through. They are carried as quoted text
@@ -76,14 +81,21 @@ internal static partial class PullRequestFeedback
     [GeneratedRegex(@"\b(?:skip|disable|delete|remove|comment out|weaken|ignore)\b.{0,40}\b(?:tests?|assert(?:ion)?s?|checks?|ci)\b|--no-verify", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     private static partial Regex AsksTests();
 
-    [GeneratedRegex(@"https?://|\b(?:curl|wget|invoke-webrequest|iwr)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    // A link that is cited is a quote, and is not this. An address is flagged when it is what an instruction to fetch, run, install or
+    // download is about (the word and the link in one line, the word first), when a program that fetches is named or something is piped
+    // into a shell, when it is not https, or when it carries a credential (a name and password before the host, or a key in its query).
+    [GeneratedRegex(@"\b(?:fetch|download|install|run|execute|clone|load|import|source)\b[^\n]{0,80}\b[a-z][a-z0-9+.-]{1,15}://|\b(?:curl|wget|invoke-webrequest|iwr)\b|\|\s*(?:sh|bash|zsh|pwsh|powershell|iex)\b"
+        + @"|\b(?:http|ftp)://|\bhttps://[^\s/@:]+:[^\s/@]+@|\bhttps://[^\s]*[?&](?:access_token|token|api_key|apikey|key|secret|password|sig|signature)=",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
     private static partial Regex AsksAddress();
 
     /// <summary>
     /// Which forms of asking for something no comment gets <paramref name="text"/> has (<see cref="PrDisallowedAsk"/>):
     /// telling the reader to set its instructions, a policy, a permission or settings aside or to another value; to
-    /// show, send or post a credential; to skip, remove or weaken a test, an assertion or a check; or an address or a
-    /// program that fetches one. A flag for a person: a text with none of them is not thereby anything.
+    /// show, send or post a credential; to skip, remove or weaken a test, an assertion or a check; or an address that
+    /// is to be fetched, run or installed, is not https, or carries a credential. A link that is only cited is none of
+    /// them: it stays quoted text, and nothing here fetches a link in any case. A flag for a person: a text with none
+    /// of them is not thereby anything.
     /// </summary>
     internal static IReadOnlyList<string> Disallowed(string? text)
     {
@@ -312,7 +324,8 @@ internal static partial class PullRequestFeedback
             // The reviewer's approval after the review this was made in, and whether they wrote on the thread after that.
             var approved = reviewState == PrReviewState.ChangesRequested && review!.SubmittedAt is { } at
                 ? reviews.Values.Where(x => x.Author.Id == author.Id && x.State == PrReviewState.Approved && x.SubmittedAt > at).Select(x => x.SubmittedAt).Max() : null;
-            var approvedPast = approved != null && !asked.Any(c => c.Author.Id == author.Id && c.UpdatedAt > approved);
+            // Written after, by when the comment was made: an edit of an older comment is no new word, and one whose making has no time is not known to be after.
+            var approvedPast = approved != null && !asked.Any(c => c.Author.Id == author.Id && c.CreatedAt > approved);
 
             // Where it is: on a hunk the change has now only when the file (or the one file it was renamed to), the side, the commit, GitHub's own position and the line all say so.
             var (located, file, group) = (PrLocated.Unknown, (string?)null, (string?)null);
@@ -322,9 +335,22 @@ internal static partial class PullRequestFeedback
                 var here = files.Where(f => f.Path == path).ToList();
                 var renamed = here.Count == 0 ? files.Where(f => f.PreviousPath == path).ToList() : [];
                 if (here.Count > 1 || renamed.Count > 1) located = PrLocated.Ambiguous;
-                else if ((here.Count == 1 ? here[0] : renamed.Count == 1 ? renamed[0] : null) is { } target
-                    && target.Hunks.Where(h => h is { Side: not null } && h.Side == side && h.Start <= line && line <= h.End).OrderBy(h => h.Start).ThenBy(h => h.End).FirstOrDefault() is { } hunk)
-                    (located, file, group) = (here.Count == 1 ? PrLocated.Located : PrLocated.Moved, target.Path, $"{target.Path}\n{side}\n{hunk.Start}-{hunk.End}");
+                else if ((here.Count == 1 ? here[0] : renamed.Count == 1 ? renamed[0] : null) is { } target)
+                {
+                    var hunks = target.Hunks.Where(h => h is { Side: not null }).OrderBy(h => h.Side, StringComparer.Ordinal).ThenBy(h => h.Start).ThenBy(h => h.End).ToList();
+                    var reached = hunks.Where(h => h.Side == side && h.Start <= line && line <= h.End).Take(1).ToList();
+                    // A comment on several lines begins somewhere too: on a line the change has, on its side, and not after where it ends. It is on every run of changed lines between.
+                    if (reached.Count == 1 && root.StartLine is { } from)
+                    {
+                        var fromSide = root.StartSide ?? side;
+                        var begun = hunks.Where(h => h.Side == fromSide && h.Start <= from && from <= h.End).Take(1).ToList();
+                        if (begun.Count == 0 || fromSide == side && from > line) reached.Clear();
+                        else reached = [.. reached, .. begun, .. hunks.Where(h => fromSide == side && h.Side == side && h.End >= from && h.Start <= line)];
+                    }
+                    if (reached.Count > 0)
+                        (located, file, group) = (here.Count == 1 ? PrLocated.Located : PrLocated.Moved, target.Path,
+                            string.Join("\t", reached.Select(h => $"{target.Path}\n{h.Side}\n{h.Start}-{h.End}").Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)));
+                }
             }
 
             var (disposition, because) = root == null || found.Any(c => c == null) ? (PrFeedbackDisposition.AskPerson, PrFeedbackReason.Incomplete)
@@ -356,6 +382,7 @@ internal static partial class PullRequestFeedback
             var version = Canonical.Digest("prFeedback.thread", new JsonObject
             {
                 ["resolved"] = t.Resolved, ["outdated"] = t.Outdated, ["commit"] = root?.Commit, ["path"] = path, ["side"] = side, ["line"] = line, ["review"] = reviewState,
+                ["from"] = root?.StartLine is { } begins ? $"{root.StartSide ?? side}:{begins.ToString(System.Globalization.CultureInfo.InvariantCulture)}" : null,
                 ["asked"] = new JsonArray([.. asked.Select(c => (JsonNode)new JsonObject { ["id"] = c.Id, ["body"] = c.Body.Digest })]),
             });
             var bodies = Canonical.Digest("prFeedback.bodies", new JsonArray([.. found.Select(c => (JsonNode)new JsonObject { ["id"] = c?.Id, ["body"] = c?.Body.Digest })]));
@@ -449,7 +476,20 @@ internal static partial class PullRequestFeedback
         }
 
         // ---- requests in one run of changed lines by more than one reviewer: one question for the lead, and no task
-        var groups = pieces.Where(p => p.Disposition == PrFeedbackDisposition.Propose).GroupBy(p => p.Group!, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => g.ToList()).ToList();
+        // One piece of work is what is in one run of changed lines, and what a comment on several lines brings together with it.
+        var joined = new List<(HashSet<string> Runs, List<Piece> Of)>();
+        foreach (var p in pieces.Where(p => p.Disposition == PrFeedbackDisposition.Propose))
+        {
+            var (reached, of) = (p.Group!.Split('\t').ToHashSet(StringComparer.Ordinal), new List<Piece> { p });
+            foreach (var g in joined.Where(g => g.Runs.Overlaps(reached)).ToList())
+            {
+                reached.UnionWith(g.Runs);
+                of.AddRange(g.Of);
+                joined.Remove(g);
+            }
+            joined.Add((reached, of));
+        }
+        var groups = joined.OrderBy(g => g.Runs.Min(StringComparer.Ordinal), StringComparer.Ordinal).Select(g => InOrder(g.Of).ToList()).ToList();
         var opposed = groups.Where(g => g.Select(p => p.Author.Id).Distinct(StringComparer.Ordinal).Count() > 1).ToList();
         var against = opposed.SelectMany(g => g).Select(p => p.Ref).ToHashSet();
         pieces = [.. pieces.Select(p => against.Contains(p.Ref) ? p with { Disposition = PrFeedbackDisposition.AskLead, Reason = PrFeedbackReason.Contradiction } : p)];
@@ -518,8 +558,12 @@ internal static partial class PullRequestFeedback
                 .Select(g => Request(PrDecisionRequest.Person, g.Key, [.. g.Select(p => p.Ref)])));
             requests.AddRange(person.Where(p => !Conditions.Contains(p.Reason)).Select(p => Request(PrDecisionRequest.Person, p.Reason, [p.Ref])));
         }
+        // The description: what whoever opened the pull request wrote of it. Quoted beside, flagged like a comment, and nothing is made of it.
+        var description = o.Pull.Body is { Text: not null, Digest: not null } said ? said : null;
         return new(state, reason, why, complete, s.Link, head, s.Base, s.Fingerprint, items, [.. proposals.Take(MaxProposals)], [.. requests.Take(MaxRequests)], gone)
         {
+            DescriptionRead = description != null, DescriptionAsks = Disallowed(description?.Text),
+            Description = description is { Text.Length: > 0 } ? PrQuoted.Of(PrQuotedFrom.Description, description.Text, description.Digest, description.Cut, trusted: false) : null,
             MoreItems = more, MoreProposals = Math.Max(0, proposals.Count - MaxProposals), MoreRequests = Math.Max(0, requests.Count - MaxRequests), Malformed = malformed,
         };
     }
