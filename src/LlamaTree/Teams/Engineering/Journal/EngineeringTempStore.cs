@@ -28,7 +28,7 @@ internal sealed record TempEntry(string Id, string Purpose, string Digest, long 
 /// also counts the time that passed, so a clock set back keeps nothing longer for it, and for anyone else a time of
 /// day before the thing was made is a clock that was moved, and the thing is withheld and deleted.
 /// </remarks>
-internal sealed class EngineeringTempStore(string dataFolder, TimeProvider? time = null, JournalFiles? files = null)
+internal sealed class EngineeringTempStore(string dataFolder, TimeProvider? time = null, JournalFiles? files = null, string? repository = null)
 {
     public const string FolderName = "engineering-temp";
     /// <summary>The most one thing holds (1 MiB), and the most things at once.</summary>
@@ -44,6 +44,7 @@ internal sealed class EngineeringTempStore(string dataFolder, TimeProvider? time
     private readonly Dictionary<string, (long At, TimeSpan For)> _mine = new(StringComparer.Ordinal);
 
     public string Folder => Path.Combine(dataFolder, FolderName);
+    private string? Repository => repository;
 
     private DateTime Now => _time.GetUtcNow().UtcDateTime;
 

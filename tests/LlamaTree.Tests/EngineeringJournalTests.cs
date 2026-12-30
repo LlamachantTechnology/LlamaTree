@@ -202,12 +202,12 @@ public class EngineeringJournalTests
         Assert.Equal(3, Ok(Open(temp, files: new OtherProcessFiles()).Cursor("page", 3, "third")).Revision);
     }
 
-    [Fact]
+    // A real second process, on Windows, where one can be had with nothing installed. Elsewhere the lock is the
+    // advisory one .NET takes, which the test above tries between two stores that share nothing else; there this is
+    // reported as not run.
+    [WindowsFact]
     public void A_second_process_that_has_the_journal_keeps_this_one_out_until_it_ends()
     {
-        // A real second process, on Windows, where one can be had with nothing installed. Elsewhere the lock is the
-        // advisory one .NET takes, which the test above tries between two stores that share nothing else.
-        if (!OperatingSystem.IsWindows()) return;
         using var temp = new TempFolder();
         var journal = Open(temp, wait: TimeSpan.FromMilliseconds(300));
         Ok(journal.Cursor("page", 1, "first"));
@@ -544,11 +544,11 @@ public class EngineeringJournalTests
         Assert.Equal((1L, 1), (journal.Read().State.Revision, journal.Read().State.Repairs.Count));
     }
 
-    [Fact]
+    // A file the system itself refuses to replace. Where marking a file read-only doesn't keep it from being replaced
+    // (anywhere but Windows), the test above stands for this, and this one is reported as not run.
+    [WindowsFact]
     public void A_journal_whose_file_cannot_be_written_is_left_as_it_was()
     {
-        // A file the system itself refuses to replace. Where marking a file read-only doesn't keep it from being replaced, the test above stands for this.
-        if (!OperatingSystem.IsWindows()) return;
         using var temp = new TempFolder();
         var journal = Open(temp);
         Ok(journal.Cursor("page", 1, "first"));

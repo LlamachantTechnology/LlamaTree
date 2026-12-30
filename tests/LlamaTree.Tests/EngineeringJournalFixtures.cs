@@ -226,10 +226,18 @@ internal static class Journals
         return reference!;
     }
 
-    /// <summary>Evidence of the booking scenario for the go under way in <paramref name="run"/>, by reference.</summary>
-    public static AppEvidenceRef Evidence(EngineeringRun run, Func<AppEvidence, AppEvidence>? change = null, string key = "a")
+    /// <summary>The go under way at <paramref name="key"/> as it stands once LlamaTree has frozen its work: at the commit the fixtures' evidence is of.</summary>
+    public static EngineeringAttempt Freeze(EngineeringRun run, string key = "a")
     {
         var go = Go(run, key);
+        (go.FrozenCommit, go.FrozenTree) = (FactFixtures.Evidence().Commit, FactFixtures.Evidence().Tree);
+        return go;
+    }
+
+    /// <summary>Evidence of the booking scenario for the go under way in <paramref name="run"/> (frozen at the commit it is of), by reference.</summary>
+    public static AppEvidenceRef Evidence(EngineeringRun run, Func<AppEvidence, AppEvidence>? change = null, string key = "a")
+    {
+        var go = Freeze(run, key);
         var evidence = FactFixtures.Evidence() with { RunId = run.RunId, TaskId = go.TaskId, AttemptId = go.AttemptId, Spec = Scenario().Digest };
         var (reference, problem) = AppEvidenceRef.Of(change?.Invoke(evidence) ?? evidence);
         Assert.True(reference != null, problem);

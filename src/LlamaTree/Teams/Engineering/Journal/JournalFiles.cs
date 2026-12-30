@@ -67,6 +67,9 @@ internal class JournalFiles
 
     public virtual void Delete(string path) => File.Delete(path);
 
+    /// <summary>Whether <paramref name="folder"/> lies under this account's own folder, which the system already keeps from others.</summary>
+    protected virtual bool UnderProfile(string folder) => true;
+
     /// <summary>The folder, made if it isn't there: on macOS and Linux for this account only.</summary>
     public virtual void MakeFolder(string folder)
     {

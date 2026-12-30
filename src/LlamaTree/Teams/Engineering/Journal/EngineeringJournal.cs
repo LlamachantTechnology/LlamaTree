@@ -484,7 +484,7 @@ internal sealed class EngineeringJournal
     /// very ref at the very commit; unknown when the host doesn't say, which can still be confirmed later and is
     /// never a reason to send. An action never sent can only be superseded or denied.
     /// </summary>
-    public JournalAnswer Settle(string operationId, string status, RemoteReceipt? receipt = null, JournalWrite? how = null)
+    public JournalAnswer Settle(string operationId, string status, RemoteReceipt? receipt = null, JournalWrite? how = null, string? token = null, string? hostAnswer = null)
     {
         if (!DispatchStatus.All.Contains(status)) return Refuse(JournalCode.Invalid, "That is not somewhere an action stands.");
         if (receipt != null && Secret(receipt.Name, receipt.Value)) return SensitiveAnswer;
@@ -563,6 +563,12 @@ internal sealed class EngineeringJournal
             return next.Problem is { } problem ? No(JournalCode.Invalid, problem, reservation) : To(With(s, next), reservation);
         });
     }
+
+    private static readonly JournalAnswer NotYet = Refuse(JournalCode.Invalid, "Not written yet.");
+    public JournalAnswer BeginRepair(string intentId, JournalLease under) => NotYet;
+    public JournalAnswer RepairChildSeen(string intentId, JournalLease under) => NotYet;
+    public JournalAnswer Reconcile(IEnumerable<ChildRef> linked, JournalWrite? how = null) => NotYet;
+    public JournalAnswer Acknowledge(JournalWrite how) => NotYet;
 
     // ---------------------------------------------------------------- forgetting, and starting afresh
 

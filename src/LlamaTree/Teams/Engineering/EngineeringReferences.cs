@@ -32,6 +32,8 @@ internal sealed class ScenarioRef
     public string Approval { get; set; } = "";
     /// <summary>When the run took it. Set by the run, never by whoever sends it: no part of what makes two requests the same.</summary>
     public DateTime? At { get; set; }
+    /// <summary>Who approved it, as the run knew them ("person", or "worker:" and an id). Set by the run.</summary>
+    public string? By { get; set; }
 
     /// <summary>The reference to <paramref name="spec"/>, which must be whole, pinned and approved; else why not, in words.</summary>
     public static (ScenarioRef? Ref, string? Problem) Of(AppSpec spec) =>
@@ -200,7 +202,10 @@ internal static class EngineeringReferences
     public const string RequestRequired = "request_required", NotAllowed = "not_allowed", StaleReferences = "stale_references", WrongLink = "wrong_link", NotLinked = "not_linked",
         StaleScenario = "stale_scenario", ScenarioChanged = "scenario_changed", UnapprovedScenario = "unapproved_scenario", LateAttempt = "late_attempt", StalePlan = "stale_plan",
         EvidenceChanged = "evidence_changed", ReservationTaken = "reservation_taken", UnknownChild = "unknown_child", WrongOutcome = "wrong_outcome",
-        InvalidReference = "invalid_reference", TooMany = "too_many";
+        InvalidReference = "invalid_reference", TooMany = "too_many", RepairsOutstanding = "repairs_outstanding";
+
+    public static IReadOnlyList<ScenarioRef> Missing(EngineeringRun run, string purpose, string commit, string attemptId) => Missing(run, purpose, commit);
+    public static bool Voided(EngineeringRun run, ScenarioRef scenario) => false;
 
     /// <summary>The most pieces of evidence one command carries.</summary>
     public const int MaxBatch = 50;

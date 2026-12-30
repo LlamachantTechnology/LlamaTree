@@ -43,6 +43,14 @@ internal static class JournalCode
     public const string Full = "full";
     /// <summary>What was given has the shape of a credential. None is ever kept here.</summary>
     public const string Sensitive = "sensitive";
+    /// <summary>It was kept under that id, or for that very request, and was settled and forgotten: what it ended as is still known, and it is never issued again.</summary>
+    public const string Forgotten = "forgotten";
+    /// <summary>The journal was brought back from the copy before it, and what it lost has not been looked for yet (<see cref="EngineeringJournal.Reconcile"/>).</summary>
+    public const string Recovering = "recovering";
+    /// <summary>Only whoever was told to send an action may say the host refused it: the token <see cref="EngineeringJournal.Dispatching"/> gave is not this one.</summary>
+    public const string NotDispatcher = "not_dispatcher";
+    /// <summary>This is the person's to say, and it wasn't the person who asked.</summary>
+    public const string PersonOnly = "person_only";
 }
 
 /// <summary>What the journal answered: done, or refused with a <see cref="JournalCode"/> and why in words.</summary>
@@ -50,7 +58,8 @@ internal static class JournalCode
 /// <param name="Replayed">Whether this is what is kept already (the same request sent again, the same record reserved again): nothing was changed for it.</param>
 /// <param name="Subject">The id of what the answer is about: for something kept already, the id it is kept under.</param>
 /// <param name="Lease">For a lease that was taken or renewed: what to act under from now.</param>
-internal sealed record JournalAnswer(bool Ok, string? Code, string? Message, long Revision, bool Replayed = false, string? Subject = null, JournalLease? Lease = null);
+/// <param name="Token">For the one leave to send an action (<see cref="EngineeringJournal.Dispatching"/>): what its dispatcher shows to say the host refused it. Given once, and never kept as it is.</param>
+internal sealed record JournalAnswer(bool Ok, string? Code, string? Message, long Revision, bool Replayed = false, string? Subject = null, JournalLease? Lease = null, string? Token = null);
 
 /// <summary>A lease as its holder keeps it: the name, who holds it, and the number it was given out under, which no other holding of any lease ever has.</summary>
 internal sealed record JournalLease(string Name, string Holder, long Epoch);
@@ -72,7 +81,12 @@ internal static class WatchState
     public const string Watching = "watching", Paused = "paused";
     /// <summary>Reading stopped (unlinked, closed, access lost): <see cref="WatchEntry.Why"/> says which. Kept, so that when it stopped is known.</summary>
     public const string Stopped = "stopped";
-    public static readonly IReadOnlyList<string> All = [Watching, Paused, Stopped];
+    /// <summary>
+    /// Held back because the journal was brought back from the copy before it, which may not know that the person had
+    /// paused it, stopped it or allowed it less. Only the person sets it going again.
+    /// </summary>
+    public const string Held = "held";
+    public static readonly IReadOnlyList<string> All = [Watching, Paused, Stopped, Held];
 }
 
 /// <summary>A pull request the person linked, and whether it is read.</summary>
@@ -161,6 +175,20 @@ internal sealed record AppInvocation(string Reservation, string InvocationId, st
     }
 }
 
+/// <summary>What is left of something that was settled and forgotten, or that a run was found to hold after the journal lost it: enough never to issue it again.</summary>
+/// <param name="Kind"><see cref="ActionIntent.Record"/>, <see cref="RepairIntent.Record"/> or <see cref="AppInvocation.Record"/>.</param>
+/// <param name="Id">The operation, the intent or the reservation.</param>
+/// <param name="Digest">The action's payload, the repair's request or the go's need.</param>
+/// <param name="State">What it ended as (for one found on a run: where the run says it stands).</param>
+/// <param name="Other">The repair's child run, or the go's own id: no more to be used again than the id.</param>
+internal sealed record Tombstone(string Kind, string Id, string Digest, string State, string? Other);
+
+/// <summary>Who was told to start a repair's child, the one time that is said for a holding of a lease, and whether the child has been seen to be there since.</summary>
+internal sealed record RepairStart(string IntentId, string Lease, string Holder, long Epoch, bool ChildSeen);
+
+/// <summary>That an action was sent: a digest of the token its dispatcher was given, and what the host answered when the dispatcher said it failed or was denied.</summary>
+internal sealed record DispatchNote(string OperationId, string Token, string? Answer);
+
 /// <summary>An answer already given, kept so that the same request sent again gets it and changes nothing. What was asked is kept as a digest only.</summary>
 /// <param name="Body">A digest of what was asked.</param>
 /// <param name="Subject">What the answer was about.</param>
@@ -182,6 +210,20 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
 
     /// <summary>The most of each thing a journal holds. A change that would go over is refused (<see cref="JournalCode.Full"/>); receipts alone are dropped oldest first.</summary>
     public const int MaxLeases = 50, MaxWatches = 200, MaxCursors = 2000, MaxRepairs = 1000, MaxActions = 1000, MaxInvocations = 2000, MaxReceipts = 1000;
+
+    /// <summary>The most that is remembered of what was forgotten. Reached, nothing more is forgotten (<see cref="JournalCode.Full"/>): none of it is ever dropped to make room.</summary>
+    public const int MaxForgotten = 5000;
+
+    /// <summary>What was settled and forgotten, each by its id and digest: never issued again.</summary>
+    public IReadOnlyList<Tombstone> Forgotten { get; init; } = [];
+    /// <summary>Repairs runs were found to hold that the journal, brought back from its copy, no longer had: reserved again only under the very ids the run has.</summary>
+    public IReadOnlyList<Tombstone> Seen { get; init; } = [];
+    public IReadOnlyList<RepairStart> Starts { get; init; } = [];
+    public IReadOnlyList<DispatchNote> Sent { get; init; } = [];
+    /// <summary>The journal was brought back from its copy (or started afresh), and nobody has yet said which repairs the runs hold: until then none is reserved.</summary>
+    public bool Unreconciled { get; init; }
+
+    public RepairStart? Start(string intentId) => Starts.FirstOrDefault(s => s.IntentId == intentId);
 
     /// <summary>The longest name of a lease or a cursor, and the longest value of a cursor.</summary>
     public const int MaxName = 200, MaxValue = 1000;
