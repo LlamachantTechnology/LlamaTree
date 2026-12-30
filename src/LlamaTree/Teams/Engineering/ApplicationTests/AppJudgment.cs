@@ -62,7 +62,7 @@ internal static class AppReason
     public const string Trouble = "applicationTrouble";
     /// <summary>Something the commit the run started from showed is no longer seen on the result, in go after go that went to its end.</summary>
     public const string NoLongerSeen = "noLongerSeen";
-    /// <summary>Go after go was started at it and none went whole: more of the same settles nothing.</summary>
+    /// <summary>Go after go was started at it, or it was run again time after time, and there is still no answer: more of the same settles nothing. (The name is from when only goes that didn't go whole were counted.)</summary>
     public const string NeverWhole = "neverWhole";
     /// <summary>In go after go the application ended while its driver was running, and none went whole: the driver can end the application itself, so the host's word for it shows nothing of the change.</summary>
     public const string EndedUnderDriver = "endedUnderDriver";
@@ -127,7 +127,7 @@ internal static class AppReason
         NotTheHosts => "A result is not of a go as the host started it.",
         Trouble => "The host saw the application not run as it should in a go.",
         NoLongerSeen => "Something the commit the run started from showed is no longer seen on the result.",
-        NeverWhole => "Go after go was started and none went whole.",
+        NeverWhole => "Go after go was started and there is still no answer.",
         EndedUnderDriver => "The application ended each time while its driver was running.",
         UnresponsiveUnderDriver => "The application stopped answering each time while its driver was running.",
         NotShownBefore => "Go after go at the commit the run started from never looked at what fails on the result.",
@@ -219,7 +219,7 @@ internal static class AppRepairCode
     public const string Baseline = "baseline";
     /// <summary>The scenario only warns.</summary>
     public const string Optional = "optional";
-    /// <summary>Go after go was started and none went whole: a person has to look at the machine or the scenario, and nothing is run again by itself.</summary>
+    /// <summary>Go after go was started at what is waited for, or it was run again time after time, and there is still no answer: a person has to look at the machine, the driver or the scenario, and nothing is run again by itself.</summary>
     public const string NeedsPerson = "needsPerson";
 }
 
@@ -238,9 +238,11 @@ internal static class AppHostTrouble
     /// <summary>The application ended with no driver running.</summary>
     public const string Ended = "ended";
     /// <summary>
-    /// The application ended while its driver was running. A driver is given the application's process and can end
-    /// it, so this is never by itself a finding against the result, however often it is seen: it is none of
-    /// <see cref="All"/>. (The name is this file's until the session host has its own word for it.)
+    /// The application ended while its driver was running, or was found ended when the driver was done. A driver
+    /// can bring that about: it sends the application whatever it likes, and a desktop driver is also given the
+    /// application's process (the others are given its address only). So this is never by itself a finding against
+    /// the result, however often it is seen: it is none of <see cref="All"/>. The session host says it by this
+    /// word (<see cref="AppSession"/> maps how a session ended to it).
     /// </summary>
     public const string EndedUnderDriver = "endedUnderDriver";
     /// <summary>It was started and never became ready.</summary>
@@ -418,28 +420,51 @@ internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = n
 
     /// <summary>
     /// What <paramref name="delivered"/>, which is no evidence, calls failed: where it is JSON all the same, with a
-    /// list of things seen, the names of those whose outcome it gives as failed. Nothing else of it is read, and
-    /// nothing of it is believed: where it can't be made out there is nothing.
+    /// list of things seen, the names of those whose outcome it gives as failed; and where it is not JSON as a whole
+    /// (cut short, with something after its end, two values in one text), wherever the text calls an outcome failed,
+    /// in whatever capitals, with the step and id beside it where they can be made out
+    /// (<see cref="SomethingFailed"/> where they can't). Nothing else of it is read, and nothing of it is believed:
+    /// it is never a failure, and only keeps a pass from being all that is known. Where it calls nothing failed
+    /// there is nothing: a delivery that hides that it failed (in another spelling, or in no text at all) says nothing here.
     /// </summary>
     private static IReadOnlyList<string>? Failing(string? delivered)
     {
-        if (delivered == null || delivered.Length > FactObject.MaxBytes) return null;
+        if (delivered == null) return null;
+        // No more of it is looked through than a record may be long: what is longer is listened to as far as that.
+        if (delivered.Length > FactObject.MaxBytes) delivered = delivered[..FactObject.MaxBytes];
+        var failed = new SortedSet<string>(StringComparer.Ordinal);
         try
         {
-            if (JsonNode.Parse(delivered) is not JsonObject root || root["assertions"] is not JsonArray seen) return null;
-            var failed = new SortedSet<string>(StringComparer.Ordinal);
-            foreach (var item in seen.Take(MostSaid * 10))
-                if (item is JsonObject one && one["outcome"] is JsonValue outcome && outcome.TryGetValue<string>(out var word) && word == AssertionOutcome.Failed
-                    && one["step"] is JsonValue s && s.TryGetValue<string>(out var step) && one["id"] is JsonValue i && i.TryGetValue<string>(out var id)
-                    && step.Length + id.Length < LongestSaid && failed.Count < MostSaid)
-                    failed.Add(step + "/" + id);
-            return failed.Count == 0 ? null : [.. failed];
+            if (JsonNode.Parse(delivered) is JsonObject root && root["assertions"] is JsonArray seen)
+                foreach (var item in seen.Take(MostSaid * 10))
+                    if (item is JsonObject one && one["outcome"] is JsonValue outcome && outcome.TryGetValue<string>(out var word) && string.Equals(word, AssertionOutcome.Failed, StringComparison.OrdinalIgnoreCase)
+                        && failed.Count < MostSaid)
+                        failed.Add(one["step"] is JsonValue s && s.TryGetValue<string>(out var step) && one["id"] is JsonValue i && i.TryGetValue<string>(out var id) && step.Length + id.Length < LongestSaid
+                            ? step + "/" + id : SomethingFailed);
         }
         catch (Exception e) when (e is System.Text.Json.JsonException or ArgumentException or InvalidOperationException or FormatException)
         {
-            return null;
+            // Not JSON as a whole (cut short, something after its end, two values): it is looked through as the text it is, below.
         }
+        if (failed.Count == 0)
+            // As a text: wherever it calls an outcome failed, in whatever capitals, with the step and the id that stand in the same braces where they can be made out.
+            for (var said = SaysFailed.Match(delivered); said.Success && failed.Count < MostSaid; said = said.NextMatch())
+            {
+                var from = delivered.LastIndexOf('{', said.Index);
+                var to = delivered.IndexOf('}', said.Index);
+                var around = delivered[(from < 0 ? 0 : from)..(to < 0 ? delivered.Length : to)];
+                var (step, id) = (NamesStep.Match(around), NamesId.Match(around));
+                failed.Add(step.Success && id.Success ? step.Groups[1].Value + "/" + id.Groups[1].Value : SomethingFailed);
+            }
+        return failed.Count == 0 ? null : [.. failed];
     }
+
+    /// <summary>In <see cref="Said"/>: something is called failed, and which thing can't be made out.</summary>
+    public const string SomethingFailed = "(something)";
+
+    private const System.Text.RegularExpressions.RegexOptions Linear = System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.NonBacktracking;
+    private static readonly System.Text.RegularExpressions.Regex SaysFailed = new("\"outcome\"\\s*:\\s*\"failed\"", Linear | System.Text.RegularExpressions.RegexOptions.IgnoreCase),
+        NamesStep = new("\"step\"\\s*:\\s*\"([^\"\\\\]{1,190})\"", Linear), NamesId = new("\"id\"\\s*:\\s*\"([^\"\\\\]{1,190})\"", Linear);
 }
 
 /// <summary>Everything a judgment is made from. Nothing else is looked at: no clock, no file, no process.</summary>
@@ -454,13 +479,35 @@ internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = n
 internal sealed record AppJudgeRequest(bool Configured, IReadOnlyList<AppAsked> Scenarios, AppTarget Target, IReadOnlyList<AppObservation> Observations,
     AppTarget? Starting = null, IReadOnlyList<AppObservation>? Baseline = null, IReadOnlyList<AppRequirement>? Availability = null, IReadOnlyList<AppHeld>? Approved = null)
 {
-    /// <summary>Goes a person set aside (shape only).</summary>
+    /// <summary>
+    /// The goes the person the run is for set aside (<see cref="AppGoSetAside"/>). A set. Whoever asks passes only
+    /// what that person decided, as the run recorded it: never anything a worker, a driver or an application said.
+    /// </summary>
     public IReadOnlyList<AppGoSetAside> SetAside { get; init; } = [];
-    /// <summary>How often what was asked about was already run again or waited for (shape only).</summary>
+
+    /// <summary>
+    /// How often whoever asks has already acted on an answer to run this again or to wait for it, for what is asked
+    /// about now (the same result, the same go at the task): its own count, which nothing here can make, since a
+    /// judgment remembers nothing. It begins at 0 for a new result. At <see cref="AppJudge.MostRounds"/> no answer
+    /// says to run anything again, whatever the goes show: this is what bounds the waiting where what was started
+    /// never becomes a go the host lists at what is asked about, which a judgment cannot see.
+    /// </summary>
     public int Rounds { get; init; }
 }
 
-/// <summary>A person's word that one go is left out of a judgment (shape only).</summary>
+/// <summary>
+/// The word of the person the run is for that one go is left out of a judgment: nothing the host says of it and
+/// nothing delivered for it counts, for or against, at either commit, and it is no go when goes are counted. It is
+/// for a go that can't be gone by and can't be run away (a delivery that names a failure and is no evidence stands
+/// against every pass after it, for good). It is that person's alone: one whose <paramref name="Role"/> is not
+/// <see cref="AppAuthorityRole.Owner"/>, or that names no decision, sets nothing aside, and that it was tried is
+/// said. The role is the caller's word, as every role here is: whoever asks makes one only from an owner's decision
+/// the run recorded. A go set aside is shown as that (<see cref="AppReason.SetAside"/>), with the decision.
+/// </summary>
+/// <param name="InvocationId">The go, as the host names it.</param>
+/// <param name="Role">An <see cref="AppAuthorityRole"/>: who set it aside.</param>
+/// <param name="DecisionId">The recorded decision it was set aside by.</param>
+/// <param name="Why">Why, in that person's words: shown, bounded, and never acted on.</param>
 internal sealed record AppGoSetAside(string InvocationId, string Role, string DecisionId, string Why);
 
 /// <summary>One thing the scenario expects, and what comparing came to in one go.</summary>
