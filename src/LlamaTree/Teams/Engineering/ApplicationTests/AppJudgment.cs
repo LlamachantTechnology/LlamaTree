@@ -234,13 +234,20 @@ internal static class AppHostTrouble
     public const string EndedUnderDriver = "endedUnderDriver";
     /// <summary>It was started and never became ready.</summary>
     public const string NotReady = "notReady";
-    /// <summary>The driver's time ran out with the application no longer answering.</summary>
+    /// <summary>
+    /// The driver's time ran out with the application no longer answering. That is seen only while a driver runs,
+    /// and a driver can make an application stop answering: like an end under the driver it is never by itself a
+    /// finding against the result, and is none of <see cref="All"/>.
+    /// </summary>
     public const string Unresponsive = "unresponsive";
     /// <summary>The go didn't go whole in some other way the host saw. It is said, and is never by itself a finding against the result.</summary>
     public const string Other = "other";
 
-    /// <summary>The ways of not running that are a finding against the result when seen go after go; <see cref="Other"/> is none of them.</summary>
-    public static readonly IReadOnlyList<string> All = [Ended, NotReady, Unresponsive];
+    /// <summary>The ways of not running that are a finding against the result when seen go after go: those the host sees with no driver running. <see cref="Other"/> is none of them, and neither is anything in <see cref="UnderDriver"/>.</summary>
+    public static readonly IReadOnlyList<string> All = [Ended, NotReady];
+
+    /// <summary>What the host sees only while a driver runs, and a driver can bring about itself: beside a go that held it is two things that don't agree, and by itself it is nothing against the result.</summary>
+    public static readonly IReadOnlyList<string> UnderDriver = [EndedUnderDriver, Unresponsive];
 }
 
 /// <summary>
@@ -375,7 +382,11 @@ internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = n
     /// <summary>Evidence as the go <paramref name="invocation"/> delivered it: which go that was is the caller's to say, always, and never read from the delivery.</summary>
     public static AppObservation Of(AppEvidence evidence, string invocation, string? scenario = null) => new(evidence, null, null, scenario, invocation);
 
-    /// <summary>For a delivery that can't be read as evidence: the things its driver calls failed, as far as that can be made out of it.</summary>
+    /// <summary>
+    /// For a delivery that can't be read as evidence: the things ("step/assertion") its driver calls failed, as far
+    /// as that can be made out of it (<see cref="Read"/>). Never evidence, and never a failure: it only keeps a
+    /// later pass from being taken as all that is known of a go that said otherwise.
+    /// </summary>
     public IReadOnlyList<string>? Said { get; init; }
 
     /// <summary>
@@ -388,7 +399,35 @@ internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = n
     {
         var read = AppEvidence.Read(delivered);
         return read.Value is { } evidence ? Of(evidence, invocation, scenario)
-            : new AppObservation(null, read.Problem ?? FactProblem.Invalid, read.Why ?? "The application evidence can't be read.", scenario, invocation);
+            : new AppObservation(null, read.Problem ?? FactProblem.Invalid, read.Why ?? "The application evidence can't be read.", scenario, invocation) { Said = Failing(delivered) };
+    }
+
+    /// <summary>How many things a delivery that can't be read is listened to for, and how long a name of one may be.</summary>
+    private const int MostSaid = 200, LongestSaid = 400;
+
+    /// <summary>
+    /// What <paramref name="delivered"/>, which is no evidence, calls failed: where it is JSON all the same, with a
+    /// list of things seen, the names of those whose outcome it gives as failed. Nothing else of it is read, and
+    /// nothing of it is believed: where it can't be made out there is nothing.
+    /// </summary>
+    private static IReadOnlyList<string>? Failing(string? delivered)
+    {
+        if (delivered == null || delivered.Length > FactObject.MaxBytes) return null;
+        try
+        {
+            if (JsonNode.Parse(delivered) is not JsonObject root || root["assertions"] is not JsonArray seen) return null;
+            var failed = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var item in seen.Take(MostSaid * 10))
+                if (item is JsonObject one && one["outcome"] is JsonValue outcome && outcome.TryGetValue<string>(out var word) && word == AssertionOutcome.Failed
+                    && one["step"] is JsonValue s && s.TryGetValue<string>(out var step) && one["id"] is JsonValue i && i.TryGetValue<string>(out var id)
+                    && step.Length + id.Length < LongestSaid && failed.Count < MostSaid)
+                    failed.Add(step + "/" + id);
+            return failed.Count == 0 ? null : [.. failed];
+        }
+        catch (Exception e) when (e is System.Text.Json.JsonException or ArgumentException or InvalidOperationException or FormatException)
+        {
+            return null;
+        }
     }
 }
 
