@@ -58,7 +58,8 @@ internal sealed record AppSessionRecovered(string SessionId, string? InvocationI
 /// </summary>
 /// <remarks>
 /// <para>What the journal is asked, and nothing else of it: <see cref="EngineeringJournal.BeginInvocation"/> once,
-/// before a reserved go's application is started (only its yes starts anything);
+/// before a reserved go's application is started, under the lease its caller said (<see cref="AppSessionRequest.Under"/>;
+/// only its yes starts anything, and the host holds no lease of its own);
 /// <see cref="EngineeringJournal.EndInvocation"/> as interrupted when a begun go's session ends before its driver
 /// did, and at a new start for a go found noted as started; <see cref="EngineeringJournal.Read"/> to find that, and
 /// to hold a reservation against the go or the build made once that names it, before anything is copied out: a

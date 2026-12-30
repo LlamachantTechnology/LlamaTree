@@ -1601,7 +1601,7 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         var journal = new EngineeringJournal(Path.Combine(temp.Path, "data"), "sessions-test");
         var request = await CandidateAsync("reservation-1");
         Assert.True(journal.ReserveInvocation(Reserved(request, "reservation-1")).Ok);
-        Assert.True(journal.BeginInvocation("reservation-1").Ok);
+        Assert.True(journal.BeginInvocation("reservation-1", request.Under).Ok);
         var host = Host(journal);
         var gone = new DateTime(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;   // a LlamaTree long gone: this process's number now, started at another moment
         AppSessionRecord Exact(string id, string? root = null, string? reservation = "reservation-1", string? invocation = null) =>

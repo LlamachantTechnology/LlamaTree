@@ -132,7 +132,11 @@ internal sealed record AppSessionRequest(string Repo, string Commit, AppPinned P
     /// <summary>
     /// How the journal is asked leave to start the go: under the lease its caller holds
     /// (<see cref="JournalWrite.Under"/>) and, where the go is started for a pull request that is watched, naming
-    /// that watch (<see cref="JournalWrite.Watch"/>). Null only for a go with no <see cref="Reservation"/>.
+    /// that watch (<see cref="JournalWrite.Watch"/>). Null only for a go with no <see cref="Reservation"/>: a
+    /// reserved go with no lease said is refused before anything is copied. The lease is the caller's, whoever
+    /// holds the run's: the session acquires none, renews none and releases none, and gives this to the journal
+    /// as it was given, once, when it asks leave. A lease that is no longer the caller's by then is refused there
+    /// (<see cref="JournalCode.LeaseLost"/>) and nothing is started. Ending a go as interrupted is not asked under it.
     /// </summary>
     public JournalWrite? Under { get; init; }
     /// <summary>The packages already on this computer, offered to the builder to read from (<see cref="AppSessionEnvironment.For"/>). It writes its own in the session's folder.</summary>
@@ -829,7 +833,8 @@ internal sealed partial class AppSession : IAsyncDisposable
     /// Why the journal's reservation is not leave for this go; null when it is, or when the go is one a person
     /// asked for to look at something, which needs none and says so. The reservation has to have been made for
     /// this very go: its id, its run, task and go at the task, what it is for, the commit, and the scenario by id,
-    /// version and digest. Anything else names somebody else's leave.
+    /// version and digest. Anything else names somebody else's leave. And the caller has to say the lease it asks
+    /// under (<see cref="AppSessionRequest.Under"/>): the journal gives leave to start to nobody else.
     /// </summary>
     private string? Leave()
     {
@@ -839,6 +844,10 @@ internal sealed partial class AppSession : IAsyncDisposable
         if (host.Journal == null) return "The go names a reservation and there is no journal to ask leave of, so it isn't started.";
         if (request.RunId == null || request.TaskId == null || request.AttemptId == null || request.Purpose == null)
             return $"The go names the reservation {reservation} and doesn't say which run, task and go at it, or what it is for, so the reservation can't be held against it.";
+        // The journal gives leave to start only to the holder of a lease, asking under it. The session takes none of its own: whoever asks for the go holds the run's, and
+        // says it. Whether it is still theirs is the journal's to answer, when it is asked; with none said, nothing is copied or built for a go that could not be started.
+        if (request.Under?.Under == null)
+            return $"The go names the reservation {reservation} and no lease to ask the journal's leave under. A reserved go is started only by whoever holds the lease it is asked for under ({JournalCode.Unfenced}); the session takes none of its own.";
         JournalView view;
         try { view = host.Journal.Read(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException) { return $"The journal couldn't be read to see what the reservation {reservation} was made for: {ex.Message}"; }
@@ -1272,7 +1281,7 @@ internal sealed partial class AppSession : IAsyncDisposable
                 if (request.Reservation is { } reservation)
                 {
                     JournalAnswer leave;
-                    try { leave = host.Journal!.BeginInvocation(reservation); }
+                    try { leave = host.Journal!.BeginInvocation(reservation, request.Under); }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException)
                     { End(AppSessionOutcome.Refused, AppSessionReason.NotReserved, $"The journal couldn't be asked leave to start this go: {ex.Message} Nothing is started without it."); return this; }
                     if (!leave.Ok || leave.Replayed) { End(AppSessionOutcome.Refused, AppSessionReason.NotReserved, $"The journal gave no leave to start this go ({leave.Code ?? "already started"}): {leave.Message ?? "it is noted as started already."} A go is started once."); return this; }
