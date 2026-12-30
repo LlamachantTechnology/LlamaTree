@@ -317,7 +317,7 @@ internal static partial class PullRequestCombinations
         if (await EmptyTreeAsync(options, repo, ct) is not { } empty || await MergeTreeAsync(options, repo, empty, combination.Target, combination.Candidate, null, ct) is var again && (again.Exit != 1 || again.Tree != auto))
             return Not("The conflict is not what git makes of the target and the candidate now, so nothing is taken as settling it.", HumanReview.Unexplained);
 
-        var diff = await Git(options, repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", auto, tree, "--"], ct, max: 4 << 20);
+        var diff = await Git(options, repo, ["diff-tree", "-r", "--no-commit-id", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--no-renames", "--name-only", "-z", auto, tree, "--"], ct, max: 4 << 20);
         if (!diff.Ok || diff.Truncated) return Not("Git couldn't list what the proposed resolution changes.", HumanReview.Unexplained);
         var changed = diff.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
         var beside = changed.Where(p => !plan.TaskScope.Contains(p, StringComparer.Ordinal)).Order(StringComparer.Ordinal).ToList();
@@ -360,7 +360,7 @@ internal static partial class PullRequestCombinations
             commit = made.Text.Trim();
         }
         // Against both parents at once: what was chosen where the two differed.
-        var shown = await Git(options, repo, ["diff-tree", "--cc", "--no-commit-id", "-p", "--no-ext-diff", "--no-textconv", commit], ct, max: 1 << 20);
+        var shown = await Git(options, repo, ["diff-tree", "--cc", "--no-commit-id", "-p", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", commit], ct, max: 1 << 20);
         if (!shown.Ok || shown.Truncated || shown.Text.Trim().Length == 0)
             return Not("The proposed resolution can't be shown as a diff against both sides" + (shown.Truncated ? ": it is too much to show." : "."), HumanReview.Unexplained);
         if (id != combination.Id && (await PullRequestHeads.PinAsync(options, repo, combination.RunId, PullRequestRefs.CandidateName(id), combination.Candidate, ct)).Pin == null)
@@ -491,7 +491,7 @@ internal static partial class PullRequestCombinations
     }
 
     private static async Task<string?> DiffAsync(PullRequestHeadsOptions options, string repo, string from, string to, CancellationToken ct) =>
-        await Git(options, repo, ["diff", "--no-ext-diff", "--no-textconv", GitService.PlainSubmoduleDiff, from, to, "--"], ct, max: 4 << 20) is { Ok: true, Truncated: false } diff ? diff.Text : null;
+        await Git(options, repo, ["diff-tree", "-r", "-p", "--no-commit-id", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", GitService.PlainSubmoduleDiff, from, to, "--"], ct, max: 4 << 20) is { Ok: true, Truncated: false } diff ? diff.Text : null;
 
     // ---------------------------------------------------------------- a folder to look at it in
 
@@ -691,7 +691,6 @@ internal static partial class PullRequestCombinations
     internal static async Task<string?> StandInsAsync(PullRequestHeadsOptions options, string repo, CancellationToken ct = default)
     {
         const string Why = "so the run's checks, which write a commit out in their own way, could run on other files than the commit holds. Nothing is checked or offered for a pull request here until that is taken away.";
-        if (!ct.IsCancellationRequested) return null;
         var replaced = await Git(options, repo, ["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/"], ct);
         var common = await Git(options, repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"], ct);
         if (!replaced.Ok || !common.Ok) return "Git couldn't say whether this repository has objects that stand in for others, " + Why;

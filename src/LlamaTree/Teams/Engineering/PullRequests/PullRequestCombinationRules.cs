@@ -194,7 +194,7 @@ internal static partial class PullRequestCombinations
         {
             // Both names of a rename count: it changes the place it left as well. With what each was and is (a
             // file, a link, another repository's commit), which the names alone don't say.
-            var diff = await Git(options, repo, ["diff-tree", "-r", "--no-commit-id", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", commit.Parents[0], commit.Commit, "--"], ct, max: 4 << 20);
+            var diff = await Git(options, repo, ["diff-tree", "-r", "--no-commit-id", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "-z", commit.Parents[0], commit.Commit, "--"], ct, max: 4 << 20);
             if (!diff.Ok || diff.Truncated) return "Git couldn't list what the result changed" + (diff.Truncated ? ": it's too much to check." : ": " + diff.Error.Trim());
             var parts = diff.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length % 2 != 0) return "Git's list of what the result changed couldn't be read, so it isn't taken.";
@@ -205,6 +205,7 @@ internal static partial class PullRequestCombinations
                 if (was == "160000" || @is == "160000") modules.Add(parts[i + 1]);
                 else if (@is == "120000") links.Add(parts[i + 1]);
                 // May be run where it might not before, or the other way about: also a new file that may be run.
+                else if (was != @is && (was == "100755" || @is == "100755") && @is != "000000") modes.Add(parts[i + 1]);
             }
         }
         static string Some(IReadOnlyList<string> paths) => $"{string.Join(", ", paths.Take(10))}{(paths.Count > 10 ? "…" : "")}";
@@ -288,7 +289,7 @@ internal static partial class PullRequestCombinations
         var both = new List<HashSet<string>>();
         foreach (var side in new[] { ours, theirs })
         {
-            var diff = await Git(options, repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", common, side, "--"], ct, max: 8 << 20);
+            var diff = await Git(options, repo, ["diff-tree", "-r", "--no-commit-id", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--no-renames", "--name-only", "-z", common, side, "--"], ct, max: 8 << 20);
             if (!diff.Ok || diff.Truncated) return ("Git couldn't list what each side changed, so nothing is merged.", [], false);
             both.Add(diff.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal));
         }
@@ -352,9 +353,6 @@ internal static partial class PullRequestCombinations
         }
         if (await TextAsync(before) is not { } beforeText || await TextAsync(ours) is not { } oursText || await TextAsync(theirs) is not { } theirsText) return null;
         var proposal = Lines(text);
-        static Dictionary<string, int> Counted(string of) => Lines(of).Where(MarkerForm).GroupBy(l => l, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
-        var had = new[] { Counted(oursText), Counted(theirsText), Counted(beforeText) };
-        if (!ct.IsCancellationRequested) return Counted(text).Any(m => m.Value > had.Max(h => h.GetValueOrDefault(m.Key)));
         if (!proposal.Any(MarkerForm)) return false;
         var size = Math.Max(7, 1 + new[] { beforeText, oursText, theirsText }.SelectMany(Lines).Select(MarkerRun).DefaultIfEmpty(0).Max());
         if (size > 1000) return null;

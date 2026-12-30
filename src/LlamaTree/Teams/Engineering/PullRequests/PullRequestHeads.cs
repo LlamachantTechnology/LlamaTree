@@ -61,7 +61,7 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     private static readonly IReadOnlyList<(string Key, string Value)> Safe =
     [
         ("core.fsmonitor", "false"), ("core.alternateRefsCommand", ""), ("core.sparseCheckout", "false"),
-        ("merge.default", "text"), ("merge.renormalize", "false"), ("log.showSignature", "false"),
+        ("merge.default", "text"), ("merge.renormalize", "false"), ("merge.conflictStyle", "merge"), ("diff.ignoreSubmodules", "none"), ("log.showSignature", "false"),
         ("gc.auto", "0"), ("maintenance.auto", "false"), ("fetch.writeCommitGraph", "false"), ("fetch.bundleURI", ""), ("transfer.bundleURI", "false"),
         ("fetch.recurseSubmodules", "false"), ("submodule.recurse", "false"), ("protocol.ext.allow", "never"),
     ];
@@ -130,7 +130,7 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         // Whatever keeps the variables from being made (a root that is no path, a folder that can't be made): git
         // is not started, and that is a failure like any other of git's. Only being cancelled is let through.
         try { env = SafeEnvironment(options, environment, network, settings); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException) { return new GitResult(1, [], "Git wasn't started: what it is to be started with couldn't be made ready. " + ex.Message); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return new GitResult(1, [], "Git wasn't started: what it is to be started with couldn't be made ready. " + ex.Message); }
         return await GitService.RunAsync(repo, args, stdin, ct, max, env, timeout ?? TimeSpan.FromMinutes(2));
     }
 
@@ -154,13 +154,15 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         // What an operation asks for itself (who commits; an index and a folder of its own) comes before the safety
         // variables too, and can change none of them. Of the variables that point git somewhere, it keeps only the
         // two that are an operation's own index and the folder it writes a copy into.
-        foreach (var name in GitService.RepositoryVariables) env[name] = null;
+        foreach (var (name, value) in environment ?? new Dictionary<string, string?>()) env[name] = value;
+        foreach (var name in GitService.RepositoryVariables)
+            if (!(Own.Contains(name) && environment?.ContainsKey(name) == true)) env[name] = null;
         // Nothing is traced into a file the person's settings name ("trace2.*Target"), or one a variable names.
+        foreach (var name in Traces) env[name] = "0";
         foreach (var (name, value) in PullRequestService.CredentialEnvironment) env[name] = value;
         (env["GIT_ATTR_NOSYSTEM"], env["GIT_NO_REPLACE_OBJECTS"], env["GIT_GRAFT_FILE"]) = ("1", "1", empty);
         (env["GIT_REPLACE_REF_BASE"], env["GIT_SHALLOW_FILE"], env["GIT_EXTERNAL_DIFF"]) = (null, null, null);
         env["GIT_NO_LAZY_FETCH"] = network ? null : "1";
-        foreach (var (name, value) in environment ?? new Dictionary<string, string?>()) env[name] = value;
         static string Slashes(string path) => path.Replace('\\', '/');
         return GitService.WithOverrides(env, [("core.hooksPath", Slashes(hooks)), ("core.attributesFile", Slashes(empty)), .. Safe, .. settings ?? []])!;
     }
@@ -259,7 +261,7 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         if (addresses.Fetch is not [var fetch] || !Is(fetch, binding))
             return (null, $"The remote the pull request's commits came through ({remote}) is not {into}, by the address this checkout has for it now. Nothing is prepared to be sent through it.");
         // The addresses themselves are not said: one may carry a password.
-        if (addresses.Push.Count < 0)
+        if (addresses.Push.Count == 0 || addresses.Push.Any(a => !Is(a, binding)))
             return (null, $"A push through the remote {remote} would not go to {into}, or not only there: this checkout's settings (a push address of the remote's own, or a rewriting of addresses for pushes) send it somewhere else. Nothing is prepared to be sent.");
         return ($"https://{binding.Address.Host}/{binding.Address.Owner}/{binding.Address.Repo}.git", null);
     }

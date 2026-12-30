@@ -300,7 +300,7 @@ internal static partial class CandidateBuilder
             }
         }
 
-        var tree = await GitService.RunAsync(repo, ["rev-parse", "--verify", "-q", commit + "^{tree}"]);
+        var tree = await GitService.RunAsync(repo, ["rev-parse", "--verify", "-q", commit + "^{tree}"], environment: environment);
         return tree.Ok && IsSha(tree.Text.Trim()) ? new Candidate(CombineStatus.Clean, commit, tree.Text.Trim(), used, [])
             : Not(CombineStatus.Failed, "Git couldn't read the combined commit: " + tree.Error.Trim(), used);
     }

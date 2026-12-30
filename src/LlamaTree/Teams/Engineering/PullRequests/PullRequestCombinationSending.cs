@@ -136,7 +136,7 @@ internal sealed class MaySend
         }
 
         return new(new Revalidation(RevalidationStage.Publication, RevalidationState.Current, true, "The pull request is where it was pinned, and the candidate is the one that was combined with its target: a change to its head and nothing else, within what it may change."),
-            new MaySend(publish, source.HeadRef, pins.Head.Commit, pins.Source.Remote, pushTo, binding, pins.RunId, TimeProvider.System), remarks);
+            new MaySend(publish, source.HeadRef, pins.Head.Commit, pins.Source.Remote, pushTo, binding, pins.RunId, options.Time), remarks);
     }
 }
 

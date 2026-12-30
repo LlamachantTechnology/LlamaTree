@@ -61,17 +61,11 @@ internal static class PullRequestProtected
 
     private const StringComparison Any = StringComparison.OrdinalIgnoreCase;
 
-    // For the tests of the third review to fail for what they are about: the list as it was. Gone with the fixes.
-    private static readonly bool AsItWas = true;
-
     /// <summary>Whether <paramref name="path"/> is what runs in CI, says who owns what, or tells git how to treat files.</summary>
     public static bool Ci(string path)
     {
         var parts = path.Split('/');
         var name = parts[^1];
-        string[] top = [".github/", ".gitlab/", ".circleci/", ".buildkite/", ".teamcity/", ".woodpecker/", ".azure-pipelines/", ".gitea/", ".forgejo/", ".gitlab-ci.yml", "bitbucket-pipelines.yml", ".travis.yml", "appveyor.yml", ".appveyor.yml", ".drone.yml", ".woodpecker.yml"];
-        string[] anywhere = [".gitattributes", ".gitignore", ".gitmodules", ".lfsconfig", "Jenkinsfile", "CODEOWNERS"];
-        if (AsItWas) return CandidateBuilder.Within(path, top, Any) || anywhere.Contains(name, StringComparer.OrdinalIgnoreCase) || name.StartsWith("azure-pipelines", Any) && (name.EndsWith(".yml", Any) || name.EndsWith(".yaml", Any));
         return parts[..^1].Any(folder => CiFolders.Contains(folder, StringComparer.OrdinalIgnoreCase))
             || CiNames.Contains(name, StringComparer.OrdinalIgnoreCase)
             || CiBeginnings.Any(b => name.StartsWith(b, Any))
@@ -81,7 +75,7 @@ internal static class PullRequestProtected
     /// <summary>Whether <paramref name="path"/> is one a build or its dependencies are read from. Never true of a file that is <see cref="Ci"/>'s.</summary>
     public static bool Build(string path)
     {
-        if (AsItWas || Ci(path)) return false;
+        if (Ci(path)) return false;
         var parts = path.Split('/');
         var name = parts[^1];
         return BuildNames.Contains(name, StringComparer.OrdinalIgnoreCase)
