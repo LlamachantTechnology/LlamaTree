@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text.Json;
 using BookingSample;
 
@@ -8,11 +9,16 @@ using BookingSample;
 //   --seed NAME               puts the seed's booking in a store that has none yet (one-booking-0900-1200-utc)
 //   --now TIME                the time it is, which never moves (2030-01-01T00:00:00Z when not given)
 //   --port NUMBER             the port to listen on (0, the system's choice, when not given)
-//   --port-file FILE          where to write, once listening, the address, the port, this process's id and --instance
+//   --port-file FILE          where to write, once listening, the address, the port, this process's id and --instance:
+//                             a new file in the store's folder, never one that is there already
 //   --instance TEXT           said back by GET /health, so whoever started this can tell it from another that answers
 //   --stop-on-stdin-close     stop when standard input ends (how the program that started this one stops it)
 //
 // Once listening it writes one line to standard output: "booking-service listening http://127.0.0.1:PORT".
+//
+// It answers only what is asked of 127.0.0.1:PORT by that name, takes a booking only as application/json, and
+// refuses a request that says it comes from a page that isn't its own (an Origin other than http://127.0.0.1:PORT).
+// A page open in a browser on this computer, from anywhere else, can neither read the bookings nor make one.
 
 string? Value(string name)
 {
@@ -31,6 +37,8 @@ var now = SampleClock.Default;
 if (Value("--now") is { } given && !Times.TryRead(given, out now)) return Refuse("--now isn't a UTC time like 2030-01-01T00:00:00Z");
 if (!int.TryParse(Value("--port") ?? "0", out var port) || port is < 0 or > 65535) return Refuse("--port isn't a port number");
 var instance = Value("--instance") ?? "";
+var portFile = Value("--port-file");
+if (portFile != null && OwnFiles.Refusal(folder, portFile) is { } why) return Refuse("--port-file: " + why);
 
 var store = new BookingStore(Path.GetFullPath(folder), now);
 try
@@ -53,11 +61,24 @@ var app = builder.Build();
 
 static object Shown(Booking b) => new { id = b.Id, start = Times.Text(b.Start), end = Times.Text(b.End) };
 
-// Nothing here is to be kept by a browser: a page that is opened again asks again.
+// Nothing here is to be kept by a browser: a page that is opened again asks again. And nothing is answered that
+// wasn't asked of this address by its own name, or that a page from somewhere else asked.
 app.Use(async (context, next) =>
 {
     context.Response.Headers.CacheControl = "no-store";
-    await next(context);
+    var own = "127.0.0.1:" + context.Connection.LocalPort;
+    var origin = context.Request.Headers.Origin;
+    if (context.Request.Host.Value != own)
+    {
+        context.Response.StatusCode = 400;
+        await context.Response.WriteAsJsonAsync(new { code = "wrongHost", message = "This service answers only as " + own + "." });
+    }
+    else if (origin.Count > 0 && (origin.Count > 1 || origin[0] != "http://" + own))
+    {
+        context.Response.StatusCode = 403;
+        await context.Response.WriteAsJsonAsync(new { code = "wrongOrigin", message = "This service answers only its own page." });
+    }
+    else await next(context);
 });
 
 app.MapGet("/", () =>
@@ -82,6 +103,9 @@ app.MapGet("/bookings/{id}", (string id) =>
 app.MapPost("/bookings", async (HttpRequest request) =>
 {
     static IResult Invalid(string message) => Results.Json(new { code = "invalid", message }, statusCode: 400);
+
+    if (!MediaTypeHeaderValue.TryParse(request.ContentType, out var type) || !string.Equals(type.MediaType, "application/json", StringComparison.OrdinalIgnoreCase))
+        return Results.Json(new { code = "notJson", message = "A booking is asked for as application/json." }, statusCode: 415);
 
     DateTimeOffset start, end;
     try
@@ -116,13 +140,17 @@ catch (IOException ex)
 }
 
 var address = app.Urls.Single();
-if (Value("--port-file") is { } portFile)
-{
-    // Whole or not there: written beside it and moved into place.
-    var text = JsonSerializer.Serialize(new { url = address, port = new Uri(address).Port, pid = Environment.ProcessId, instance });
-    File.WriteAllText(portFile + ".new", text);
-    File.Move(portFile + ".new", portFile, overwrite: true);
-}
+if (portFile != null)
+    try
+    {
+        // Whole or not there, and never over a file that is: written beside it and moved into place.
+        OwnFiles.WriteNew(portFile, JsonSerializer.Serialize(new { url = address, port = new Uri(address).Port, pid = Environment.ProcessId, instance }));
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        await app.StopAsync();
+        return Refuse("--port-file: " + ex.Message);
+    }
 Console.Out.WriteLine("booking-service listening " + address);
 Console.Out.Flush();
 

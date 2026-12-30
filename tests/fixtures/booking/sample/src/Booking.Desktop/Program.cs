@@ -9,7 +9,8 @@ namespace BookingSample;
 //   --seed NAME        puts the seed's booking in a store that has none yet (one-booking-0900-1200-utc)
 //   --now TIME         the time it is, which never moves (2030-01-01T00:00:00Z when not given)
 //   --describe FILE    shows no window: writes a line for each control (its name, its kind and the id UI Automation
-//                      finds it by, with tabs between) to FILE, and ends
+//                      finds it by, with tabs between) to FILE, and ends. FILE is a new file in the store's folder,
+//                      never one that is there already: anything else ends the program with 2
 internal static class Program
 {
     [STAThread]
@@ -24,6 +25,8 @@ internal static class Program
         if (Value("--store") is not { } folder) return 2;
         var now = SampleClock.Default;
         if (Value("--now") is { } given && !Times.TryRead(given, out now)) return 2;
+        var describe = Value("--describe");
+        if (describe != null && OwnFiles.Refusal(folder, describe) != null) return 2;
         var store = new BookingStore(Path.GetFullPath(folder), now);
         try
         {
@@ -36,11 +39,16 @@ internal static class Program
 
         ApplicationConfiguration.Initialize();
         using var form = new BookingForm(store);
-        if (Value("--describe") is { } file)
-        {
-            File.WriteAllText(file, Describe(form));
-            return 0;
-        }
+        if (describe != null)
+            try
+            {
+                OwnFiles.WriteNew(describe, Describe(form));
+                return 0;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return 2;
+            }
         Application.Run(form);
         return 0;
     }

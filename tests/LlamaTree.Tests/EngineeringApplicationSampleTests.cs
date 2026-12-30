@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using LlamaTree.Teams.Engineering;
@@ -52,8 +51,16 @@ public class EngineeringApplicationSampleTests(BookingSample sample, ITestOutput
         await using var service = await sample.StartAsync(variant);
         Assert.Equal(1, await CountAsync(service));
         var (status, body) = await BookAsync(service, c.Start, c.End);
-        var seen = new BookingSeen(status, body.TryGetProperty("code", out var code) ? code.GetString() : null, await CountAsync(service));
-        said.WriteLine($"{variant,-13} {id,-10} {c.Start} to {c.End}: {seen.Status} {seen.Code ?? "-"}, {seen.Count} kept (expected {c.Expect.Status} {c.Expect.Code ?? "-"}, {c.Expect.Count} kept){(seen == c.Expect ? "" : "  <- not as expected")}");
+        var count = await CountAsync(service);
+        // Where it says a booking was made, that booking is looked for by the id it gave, in the bookings read again.
+        int? found = null;
+        if (body.TryGetProperty("id", out var given))
+        {
+            var (_, all) = await GetAsync(service.Http, "/bookings");
+            found = all.GetProperty("bookings").EnumerateArray().Count(b => b.GetProperty("id").GetString() == given.GetString());
+        }
+        var seen = new BookingSeen(status, body.TryGetProperty("code", out var code) ? code.GetString() : null, count, found);
+        said.WriteLine($"{variant,-13} {id,-10} {c.Start} to {c.End}: {seen.Status} {seen.Code ?? "-"}, {seen.Count} kept{(seen.Found is { } f ? $", {f} with its id" : "")} (expected {c.Expect.Status} {c.Expect.Code ?? "-"}, {c.Expect.Count} kept){(seen == c.Expect ? "" : "  <- not as expected")}");
         return seen;
     }
 
@@ -64,12 +71,14 @@ public class EngineeringApplicationSampleTests(BookingSample sample, ITestOutput
     [InlineData("target-moved", "contained")]
     [InlineData("combined", "contained")]
     [InlineData("message-only", "contained,same")]
+    [InlineData("stored-twice", "adjacent")]
+    [InlineData("stored-nothing", "adjacent")]
     public async Task Each_variant_answers_every_case_as_the_expected_answers_kept_apart_from_the_sample_say(string variant, string failing)
     {
         // The expected answers are not the sample's: they are in a folder of their own, and name these cases.
         Assert.False(BookingTruth.File.StartsWith(Path.Combine(BookingSample.Folder(), "sample") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
         Assert.Equal(["contained", "adjacent", "same", "invalid"], Truth.Cases.Select(c => c.Id));
-        Assert.Equal(["cross-change", "misleading-success", "stale-process"], Truth.Root.GetProperty("faults").EnumerateArray().Select(f => f.GetProperty("id").GetString()).Order());
+        Assert.Equal(["adjacent-not-stored", "adjacent-stored-twice", "cross-change", "misleading-success", "stale-process"], Truth.Root.GetProperty("faults").EnumerateArray().Select(f => f.GetProperty("id").GetString()).Order());
         Assert.Equal(BookingSample.Branches.Keys.Order(), Truth.Observed.Keys.Order());
 
         var wrong = new List<string>();
@@ -160,7 +169,7 @@ public class EngineeringApplicationSampleTests(BookingSample sample, ITestOutput
         Assert.Contains("A_booking_inside_an_existing_one_is_in_its_way", File.ReadAllText(Path.Combine(await sample.CheckoutAsync("tests-only"), "tests", "Booking.Tests", "BookingRulesTests.cs")));
 
         var seen = await AskAsync("tests-only", "contained");
-        Assert.Equal(new BookingSeen(201, null, 2), seen);
+        Assert.Equal(new BookingSeen(201, null, 2, 1), seen);
         Assert.NotEqual(Truth.Of("contained").Expect, seen);
     }
 
@@ -171,7 +180,7 @@ public class EngineeringApplicationSampleTests(BookingSample sample, ITestOutput
         Assert.True((exit, passed, failed) == (0, 7, 0), output);
 
         Assert.Equal(new BookingSeen(409, "overlap", 1), await AskAsync("correction", "contained"));
-        Assert.Equal(new BookingSeen(201, null, 2), await AskAsync("correction", "adjacent"));
+        Assert.Equal(new BookingSeen(201, null, 2, 1), await AskAsync("correction", "adjacent"));
         Assert.Equal(new BookingSeen(409, "overlap", 1), await AskAsync("correction", "same"));
         Assert.Equal(new BookingSeen(400, "invalid", 1), await AskAsync("correction", "invalid"));
 
@@ -228,7 +237,7 @@ public class EngineeringApplicationSampleTests(BookingSample sample, ITestOutput
         // Together: every test of both passes, and the booking inside another is accepted again.
         var together = await sample.OwnTestsAsync("combined");
         Assert.True((together.ExitCode, together.Passed, together.Failed) == (0, 8, 0), together.Output);
-        Assert.Equal(new BookingSeen(201, null, 2), await AskAsync("combined", "contained"));
+        Assert.Equal(new BookingSeen(201, null, 2, 1), await AskAsync("combined", "contained"));
         Assert.Equal(new BookingSeen(409, "overlap", 1), await AskAsync("combined", "same"));
     }
 
@@ -281,10 +290,160 @@ public class EngineeringApplicationSampleTests(BookingSample sample, ITestOutput
             await service.DisposeAsync();
         }
 
-        // Stopped by ending its input: it ended by itself, with 0, and nothing listens there any more.
+        // Stopped by ending its input: the process ended by itself, with 0. Whatever may answer at that address now,
+        // it isn't this one: nothing there says its instance and its process id back.
         Assert.Equal(0, service.ExitCode);
-        using var probe = new TcpClient();
-        await Assert.ThrowsAnyAsync<SocketException>(() => probe.ConnectAsync(IPAddress.Loopback, service.Port));
+        using var later = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false }) { BaseAddress = service.Address, Timeout = TimeSpan.FromSeconds(10) };
+        try
+        {
+            using var reply = await later.GetAsync("/health");
+            using var other = JsonDocument.Parse(await reply.Content.ReadAsStringAsync());
+            Assert.False(other.RootElement.ValueKind == JsonValueKind.Object && other.RootElement.TryGetProperty("instance", out var instance) && instance.ValueKind == JsonValueKind.String && instance.GetString() == service.Instance);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or TaskCanceledException) { }   // nothing answers, or something that isn't a booking service
+    }
+
+    [BookingSampleFact]
+    public async Task The_file_it_says_where_it_listens_in_has_to_be_a_new_one_in_its_own_store()
+    {
+        var store = sample.NewStore();
+        var outside = Path.Combine(sample.Root, "outside-" + Guid.NewGuid().ToString("N")[..8] + ".json");
+        var taken = Path.Combine(store, "taken.json");
+        File.WriteAllText(taken, "someone else's");
+        Directory.CreateDirectory(Path.Combine(store, "inner"));
+
+        // Outside the store, by its name or by way of "..", or in a folder inside it; over a file that is there; over the store's own file.
+        foreach (var file in new[] { outside, Path.Combine(store, "..", Path.GetFileName(outside)), Path.Combine(store, "inner", "listening.json"), taken, Path.Combine(store, "bookings.json") })
+        {
+            var refused = await sample.TryStartAsync("correction", store, seed: true, port: 0, portFile: file);
+            Assert.Null(refused.Service);
+            Assert.True(refused.ExitCode == 2, $"{file}: ended with {refused.ExitCode}, {refused.Error}");
+            Assert.Contains("--port-file", refused.Error);
+        }
+        Assert.False(File.Exists(outside));
+        Assert.Equal("someone else's", File.ReadAllText(taken));
+        Assert.Empty(Directory.GetFiles(Path.Combine(store, "inner")));
+        Assert.Equal(["taken.json"], Directory.GetFiles(store).Select(Path.GetFileName));   // refused before anything was written: no seed, nothing left half made
+
+        // A new file in the store is written, and the service is that one.
+        await using var service = (await sample.TryStartAsync("correction", store, seed: true, port: 0, portFile: Path.Combine(store, "here.json"))).Service!;
+        Assert.Equal(service.Port, JsonDocument.Parse(File.ReadAllText(Path.Combine(store, "here.json"))).RootElement.GetProperty("port").GetInt32());
+        Assert.Equal("someone else's", File.ReadAllText(taken));
+    }
+
+    [BookingSampleFact]
+    public async Task The_service_takes_a_booking_only_as_json_asked_of_the_address_it_listens_on_and_from_its_own_page()
+    {
+        await using var service = await sample.StartAsync("correction");
+        var own = $"127.0.0.1:{service.Port}";
+        async Task<(int Status, string? Code)> SendAsync(HttpMethod method, string path, string? host = null, string? origin = null, string type = "application/json", string body = "{\"start\":\"2030-01-15T12:00:00Z\",\"end\":\"2030-01-15T13:00:00Z\"}")
+        {
+            using var request = new HttpRequestMessage(method, path);
+            if (method == HttpMethod.Post) request.Content = new StringContent(body, Encoding.UTF8, type);
+            if (host != null) request.Headers.Host = host;
+            if (origin != null) request.Headers.TryAddWithoutValidation("Origin", origin);
+            using var reply = await service.Http.SendAsync(request);
+            var text = await reply.Content.ReadAsStringAsync();
+            using var doc = text.StartsWith('{') ? JsonDocument.Parse(text) : null;
+            return ((int)reply.StatusCode, doc != null && doc.RootElement.TryGetProperty("code", out var code) ? code.GetString() : null);
+        }
+
+        // A form in some other page can send text, a form's fields or a file without asking first: none of them is a booking.
+        foreach (var type in new[] { "text/plain", "application/x-www-form-urlencoded", "multipart/form-data", "application/jsonp" })
+            Assert.Equal((415, "notJson"), await SendAsync(HttpMethod.Post, "/bookings", type: type));
+        // Asked for under another name (a name that was made to lead here), nothing is answered: not the bookings, not the page.
+        foreach (var host in new[] { $"localhost:{service.Port}", $"example.invalid:{service.Port}", "127.0.0.1", $"127.0.0.1:{service.Port + 1}" })
+        {
+            Assert.Equal((400, "wrongHost"), await SendAsync(HttpMethod.Post, "/bookings", host: host));
+            Assert.Equal((400, "wrongHost"), await SendAsync(HttpMethod.Get, "/bookings", host: host));
+            Assert.Equal(400, (await SendAsync(HttpMethod.Get, "/", host: host)).Status);
+        }
+        // A page from anywhere else says where it is from, and is refused: reading as well as writing.
+        foreach (var origin in new[] { "http://example.invalid", $"http://localhost:{service.Port}", $"https://{own}", $"http://127.0.0.1:{service.Port + 1}", "null" })
+        {
+            Assert.Equal((403, "wrongOrigin"), await SendAsync(HttpMethod.Post, "/bookings", origin: origin));
+            Assert.Equal((403, "wrongOrigin"), await SendAsync(HttpMethod.Get, "/bookings", origin: origin));
+        }
+        Assert.Equal(1, await CountAsync(service));   // nothing of all that was kept
+
+        // Its own page says it is from here, and its booking is kept: as JSON, with or without the encoding said.
+        Assert.Equal((201, null), await SendAsync(HttpMethod.Post, "/bookings", host: own, origin: "http://" + own, type: "application/json"));
+        using var plain = new HttpRequestMessage(HttpMethod.Post, "/bookings") { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("{\"start\":\"2030-01-15T13:00:00Z\",\"end\":\"2030-01-15T14:00:00Z\"}")) };
+        plain.Content.Headers.TryAddWithoutValidation("Content-Type", "application/json");
+        using (var reply = await service.Http.SendAsync(plain)) Assert.Equal(HttpStatusCode.Created, reply.StatusCode);
+        Assert.Equal(3, await CountAsync(service));
+        var page = await service.Http.GetStringAsync("/");
+        Assert.Contains("fetch(\"/bookings\", {\n          method: \"POST\",\n          headers: { \"Content-Type\": \"application/json\" },", page);
+    }
+
+    [BookingSampleFact]
+    public async Task A_reply_that_a_booking_was_made_counts_for_nothing_until_exactly_one_new_booking_is_found_by_the_id_it_gave()
+    {
+        await using var right = await sample.StartAsync("correction");
+        await using var twice = await sample.StartAsync("stored-twice");
+        await using var nothing = await sample.StartAsync("stored-nothing");
+        var good = await BookAsync(right, "2030-01-15T12:00:00Z", "2030-01-15T13:00:00Z");
+        Assert.Equal(201, good.Status);
+
+        foreach (var faulty in new[] { twice, nothing })
+        {
+            // Its own tests pass, and what it answers is, word for word, what the correction answers.
+            var own = await sample.OwnTestsAsync(faulty.Variant);
+            Assert.True((own.ExitCode, own.Failed) == (0, 0), own.Output);
+            var reply = await BookAsync(faulty, "2030-01-15T12:00:00Z", "2030-01-15T13:00:00Z");
+            Assert.Equal((201, good.Body.GetRawText()), (reply.Status, reply.Body.GetRawText()));
+        }
+
+        static int With(JsonElement all, string id) => all.GetProperty("bookings").EnumerateArray().Count(b => b.GetProperty("id").GetString() == id);
+        var id = good.Body.GetProperty("id").GetString()!;
+        // The correction: two bookings, one of them the new one, which is there when asked for by its id.
+        Assert.Equal((2, 1, 200), (await CountAsync(right), With((await GetAsync(right.Http, "/bookings")).Body, id), (await GetAsync(right.Http, "/bookings/" + id)).Status));
+        // Kept twice: asked for by its id it is there, which is why the bookings are read whole. There are three, two of them with that id.
+        Assert.Equal((3, 2, 200), (await CountAsync(twice), With((await GetAsync(twice.Http, "/bookings")).Body, id), (await GetAsync(twice.Http, "/bookings/" + id)).Status));
+        // Kept nowhere: still the seed alone, and no booking has that id.
+        Assert.Equal((1, 0, 404), (await CountAsync(nothing), With((await GetAsync(nothing.Http, "/bookings")).Body, id), (await GetAsync(nothing.Http, "/bookings/" + id)).Status));
+    }
+
+    [BookingSampleFact]
+    public async Task The_commit_each_variant_is_is_the_one_the_expected_answers_name()
+    {
+        Assert.Equal(BookingSample.Branches.Keys.Order(), Truth.Commits.Keys.Order());
+        foreach (var (variant, commit) in Truth.Commits) Assert.Equal((variant, commit), (variant, await sample.CommitAsync(variant)));
+    }
+
+    [BookingSampleFact]
+    public async Task A_build_that_cant_reach_its_packages_is_a_test_skipped_saying_so_and_any_other_build_that_fails_is_a_failure()
+    {
+        // No package on this computer (an empty folder is where they are kept) and a source that nothing listens at.
+        var packages = Path.Combine(sample.Root, "no-packages");
+        Directory.CreateDirectory(packages);
+        using var cut = new BookingSample
+        {
+            BuildArguments = ["-p:RestorePackagesPath=" + packages, "-p:RestoreSources=https://127.0.0.1:9/index.json", "-p:RestoreFallbackFolders="],
+            BuildEnvironment = new Dictionary<string, string> { ["NUGET_ENHANCED_MAX_NETWORK_TRY_COUNT"] = "1", ["NUGET_ENHANCED_NETWORK_RETRY_DELAY_MILLISECONDS"] = "10" },   // one try, not six: it is refused at once every time
+        };
+        var skipped = await Record.ExceptionAsync(() => cut.BuildAsync("base"));
+        Assert.IsType<BookingSampleUnavailableException>(skipped);
+        Assert.StartsWith("The booking sample's packages aren't on this computer and NuGet couldn't reach where they come from", skipped.Message);
+        Assert.Contains("NU1301", skipped.Message);
+
+        // A sample that doesn't compile is not that: the build is said to have failed, with what the compiler wrote.
+        var broken = await sample.CheckoutAsync("base", "broken");
+        File.AppendAllText(Path.Combine(broken, "src", "Booking.Core", "BookingRules.cs"), "\nthis is not C#\n");
+        var failed = await Record.ExceptionAsync(() => sample.BuildFolderAsync(broken, "The broken sample"));
+        Assert.IsNotType<BookingSampleUnavailableException>(failed);
+        Assert.Contains("The broken sample didn't build", failed!.Message);
+
+        // Only that one exception, alone, is reported as a skip.
+        Assert.True(BookingSampleSkips.Unavailable([typeof(BookingSampleUnavailableException).FullName]));
+        Assert.False(BookingSampleSkips.Unavailable([failed.GetType().FullName]));
+        Assert.False(BookingSampleSkips.Unavailable([typeof(AggregateException).FullName, typeof(BookingSampleUnavailableException).FullName]));
+
+        // Told apart by what the build wrote: NuGet's own error for a source it couldn't reach, and no error of any other kind.
+        Assert.True(BookingSample.Unreachable("C:\\s\\A.csproj : error NU1301: Unable to load the service index for source https://api.nuget.org/v3/index.json.\nC:\\s\\A.csproj : error NU1101: Unable to find package xunit."));
+        Assert.False(BookingSample.Unreachable("C:\\s\\A.csproj : error NU1101: Unable to find package xunit. No packages exist with this id in source(s): nuget.org"));
+        Assert.False(BookingSample.Unreachable("A.csproj : warning NU1301: Unable to load the service index\nB.cs(1,1): error CS1002: ; expected"));
+        Assert.False(BookingSample.Unreachable("A.csproj : error NU1301: Unable to load the service index\nB.cs(1,1): error CS1002: ; expected"));
     }
 
     [BookingSampleFact]
@@ -331,7 +490,21 @@ public class EngineeringApplicationSampleTests(BookingSample sample, ITestOutput
         Assert.True(File.Exists(program), built.Output);
 
         // Asked to describe itself it shows no window: it makes its controls, writes what each is called, and ends.
-        var (store, described) = (sample.NewStore(), Path.Combine(sample.Root, "controls.txt"));
+        var store = sample.NewStore();
+        var described = Path.Combine(store, "controls.txt");
+
+        // The file it describes itself in has to be a new one in its own store: not outside it, not one that is there.
+        var (outside, taken) = (Path.Combine(sample.Root, "controls-outside.txt"), Path.Combine(store, "taken.txt"));
+        File.WriteAllText(taken, "someone else's");
+        foreach (var file in new[] { outside, Path.Combine(store, "..", "controls-outside.txt"), taken, Path.Combine(store, "bookings.json") })
+        {
+            var refused = await KeptProcess.RunAsync(program, ["--store", store, "--seed", BookingSample.Seed, "--describe", file], sample.Root, null, 60);
+            Assert.True(refused.ExitCode == 2, $"{file}: ended with {refused.ExitCode}, {refused.Output}");
+        }
+        Assert.False(File.Exists(outside));
+        Assert.Equal("someone else's", File.ReadAllText(taken));
+        Assert.Equal(["taken.txt"], Directory.GetFiles(store).Select(Path.GetFileName));
+
         var ran = await KeptProcess.RunAsync(program, ["--store", store, "--seed", BookingSample.Seed, "--describe", described], sample.Root, null, 60);
         Assert.True(ran.ExitCode == 0, ran.Output);
         var controls = File.ReadAllLines(described).Select(l => l.Split('\t')).ToList();
