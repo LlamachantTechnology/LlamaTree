@@ -53,7 +53,8 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
     private PrPersonAct Did(PullRequestWatch watch, string what, string? policy = null)
     {
         var ask = watch.Asks(what, policy);
-        return PrPersonAct.ByThePerson(Journals.Acting(ask.Act, ask.Subject, clock), ask);
+        // As a window's control makes it: of what the watch said, with the revision the watch said the journal is at.
+        return PrPersonAct.ByThePerson(JournalPerson.AtControls("a test", ask.Act, ask.Subject, clock, ask.Seen), ask);
     }
 
     private PrWatchStatus PauseBy(PullRequestWatch watch) => watch.Pause(Did(watch, PrActs.Pause));

@@ -230,6 +230,12 @@ internal sealed record PrWatchStatus(string State, string? Reason, string? Why, 
     /// </summary>
     public string? NotKept { get; init; }
 
+    /// <summary>
+    /// <see cref="NotKept"/> in words for the person, with what they do about it where that is known; null when it was kept. The one
+    /// place a window takes the words from (the journal's own message names calls, which are nothing to the person).
+    /// </summary>
+    public string? NotKeptWhy => null;
+
     /// <summary>How much may be done about the pull request now (a <see cref="PrPolicy"/>): the lower of what the journal keeps and what this window allows. Null before <see cref="PullRequestWatch.Start()"/>.</summary>
     public string? Policy { get; init; }
 
@@ -265,10 +271,18 @@ internal static class PrActs
 /// (<see cref="PullRequestWatch.Asks"/>): the journal's name for the act and how the journal writes what it is done to.
 /// </summary>
 /// <param name="What">A <see cref="PrActs"/>.</param>
-/// <param name="Act">A <see cref="JournalActs"/>: given to <see cref="JournalPerson.AtControls(string, string, string?, TimeProvider?)"/>.</param>
+/// <param name="Act">A <see cref="JournalActs"/>: given to <see cref="JournalPerson.AtControls"/>.</param>
 /// <param name="Subject">The subject, as the journal checks it: given to the same.</param>
 /// <param name="Policy">The policy the act is written with, where it is written with one (linking again, and a policy the person chose); null for a pause, a resume and an ending.</param>
-internal sealed record PrAsk(string What, string Act, string Subject, string? Policy);
+internal sealed record PrAsk(string What, string Act, string Subject, string? Policy)
+{
+    /// <summary>
+    /// The revision the journal was at when the watch was asked, which is what the window had read when the person acted: given to
+    /// <see cref="JournalPerson.AtControls"/> as <c>seen</c>. After the journal's time was set back, the journal takes what gives
+    /// leave only with it. Null when the journal could not be read.
+    /// </summary>
+    public long? Seen { get; init; }
+}
 
 /// <summary>
 /// That the person did something themselves, in the window: what a watch is paused, unlinked, forgotten, set going again,
@@ -294,7 +308,7 @@ internal sealed class PrPersonAct
     /// <summary>What the person did: a <see cref="PrActs"/>.</summary>
     public string What => Ask.What;
 
-    /// <summary>Called by the window's own handler of a click or a key, with what that handler made (<see cref="JournalPerson.AtControls(string, string, string?, TimeProvider?)"/>) of <paramref name="ask"/>, and by nothing else.</summary>
+    /// <summary>Called by the window's own handler of a click or a key, with what that handler made (<see cref="JournalPerson.AtControls"/>) of <paramref name="ask"/>, and by nothing else.</summary>
     /// <exception cref="ArgumentException"><paramref name="by"/> is not of the act and subject <paramref name="ask"/> says: the journal would refuse it.</exception>
     public static PrPersonAct ByThePerson(JournalPerson by, PrAsk ask)
     {

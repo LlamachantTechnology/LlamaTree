@@ -31,15 +31,22 @@ public sealed partial class EngineeringGitHubWatchTests
 
         Watching(await watch.RefreshAsync());
 
-        Assert.Equal("thread,comment,run |  | ", Said(watch.Handed));
+        Assert.Equal("thread,reviewComment,conversationComment,run,pullRequest |  | ", Said(watch.Handed));
+        Assert.Empty(watch.Handed!.NoPlace);
         Assert.Empty(watch.Handed!.LeftOut);
         Assert.Null(watch.Handed.Why);
         Assert.True(Given(WatchSubjectKind.Thread)!.Has("PRRT_1"));
-        Assert.Equal((true, true, true, 3), (Given(WatchSubjectKind.Comment)!.Has("301"), Given(WatchSubjectKind.Comment)!.Has("302"), Given(WatchSubjectKind.Comment)!.Has("401"), Given(WatchSubjectKind.Comment)!.Marks.Count));
+        // The two kinds of comment have ids of two kinds on the host, and a set each: neither's id is in the other's.
+        var (review, conversation) = (Given(WatchSubjectKind.ReviewComment)!, Given(WatchSubjectKind.ConversationComment)!);
+        Assert.Equal((true, true, false, 2), (review.Has("301"), review.Has("302"), review.Has("401"), review.Marks.Count));
+        Assert.Equal((true, false, 1), (conversation.Has("401"), conversation.Has("301"), conversation.Marks.Count));
         // A review's own id is none a reply names.
-        Assert.False(Given(WatchSubjectKind.Comment)!.Has("801"));
+        Assert.False(review.Has("801") || conversation.Has("801"));
         Assert.True(Given(WatchSubjectKind.Run)!.Has("9001"));
-        Assert.Equal(3, Opening().Read().State.Subjects.Count);
+        // The pull request's own id, which a reply in its conversation is to.
+        Assert.Equal((true, 1), (Given(WatchSubjectKind.PullRequest)!.Has(Link.NodeId!), Given(WatchSubjectKind.PullRequest)!.Marks.Count));
+        Assert.Equal(5, Opening().Read().State.Subjects.Count);
+        Assert.Null(Given(WatchSubjectKind.Comment));
 
         // The window without the lease reads nothing and gives nothing.
         await waiting.RefreshAsync(manual: true).WaitAsync(Soon);
@@ -51,11 +58,11 @@ public sealed partial class EngineeringGitHubWatchTests
         var moved = await watch.RefreshAsync(manual: true).WaitAsync(Soon);
         scene.Before = null;
         Assert.Equal(1, moved.Sequence);
-        Assert.Equal((false, 3), (Given(WatchSubjectKind.Comment)!.Has("402"), Given(WatchSubjectKind.Comment)!.Marks.Count));
+        Assert.Equal((false, 1), (Given(WatchSubjectKind.ConversationComment)!.Has("402"), Given(WatchSubjectKind.ConversationComment)!.Marks.Count));
     }
 
     [Theory]
-    [InlineData("comment")]
+    [InlineData("conversationComment")]
     [InlineData("thread")]
     [InlineData("run")]
     public async Task A_kind_whose_source_was_not_read_whole_keeps_the_set_the_journal_had(string kind)
@@ -66,9 +73,8 @@ public sealed partial class EngineeringGitHubWatchTests
         // The second reading has less of that kind than the first, and did not read it whole.
         switch (kind)
         {
-            case "comment":
+            case "conversationComment":
                 scene.Fail($"{R}/issues/7/comments?per_page=100", System.Net.HttpStatusCode.InternalServerError);
-                scene.Route($"{R}/pulls/7/comments?per_page=100", () => new JsonArray(ReviewComment(301, 2001, "Check the end of the interval too.", HeadA)));
                 break;
             case "thread":
                 // GitHub counts more threads than it gave.
@@ -84,11 +90,11 @@ public sealed partial class EngineeringGitHubWatchTests
 
         Assert.Equal(2, second.Sequence);
         Assert.Equal([kind], second.Handed!.NotReplaced);
-        Assert.Equal(2, second.Handed.Kept.Count);
+        Assert.Equal(5, second.Handed.Kept.Count + second.Handed.NotReplaced.Count);
         Assert.Contains(kind, second.Handed.Why);
         // What the whole reading before had is still there: a list cut short does not take leave away.
         var given = Given(kind)!;
-        Assert.True(kind switch { "comment" => given.Has("302") && given.Has("401") && given.Marks.Count == 3, "thread" => given.Has("PRRT_1") && !given.Has("PRRT_2"), _ => given.Has("9001") });
+        Assert.True(kind switch { "conversationComment" => given.Has("401") && given.Marks.Count == 1, "thread" => given.Has("PRRT_1") && !given.Has("PRRT_2"), _ => given.Has("9001") });
     }
 
     [Fact]
@@ -101,14 +107,15 @@ public sealed partial class EngineeringGitHubWatchTests
         var read = await watch.RefreshAsync();
 
         Watching(read);
-        Assert.Equal([new PrSubjectsLeftOut(WatchSubjectKind.Comment, 102)], read.Handed!.LeftOut);
-        Assert.Contains(WatchSubjectKind.Comment, read.Handed.Kept);
-        Assert.Contains("at least 102", read.Handed.Why);
-        var given = Given(WatchSubjectKind.Comment)!;
+        Assert.Equal([new PrSubjectsLeftOut(WatchSubjectKind.ConversationComment, 100)], read.Handed!.LeftOut);
+        Assert.Contains(WatchSubjectKind.ConversationComment, read.Handed.Kept);
+        Assert.Contains("at least 100", read.Handed.Why);
+        var given = Given(WatchSubjectKind.ConversationComment)!;
         Assert.Equal(WatchSubjects.Max, given.Marks.Count);
-        // Both review comments, and the newest of the conversation (GitHub lists it the oldest first: UNVERIFIED, and the one thing "newest" stands on
-        // for comments): the oldest 102 of it have no leave until a reading has them among the newest.
-        Assert.Equal((true, true, true, true, false, false), (given.Has("301"), given.Has("302"), given.Has("5600"), given.Has("5103"), given.Has("5102"), given.Has("5001")));
+        Assert.Equal(2, Given(WatchSubjectKind.ReviewComment)!.Marks.Count);
+        // The newest of the conversation (GitHub lists it the oldest first: UNVERIFIED, and the one thing "newest" stands on for comments):
+        // the oldest 100 of it have no leave until a reading has them among the newest. The comments on reviews have a set of their own, and lose no room to these.
+        Assert.Equal((true, true, false, false), (given.Has("5600"), given.Has("5101"), given.Has("5100"), given.Has("5001")));
     }
 
     [Theory]

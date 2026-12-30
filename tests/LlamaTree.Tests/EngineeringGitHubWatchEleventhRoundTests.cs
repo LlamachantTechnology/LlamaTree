@@ -85,7 +85,7 @@ public sealed partial class EngineeringGitHubWatchTests
         var second = await watch.RefreshAsync(manual: true);
 
         Assert.Equal(2, second.Sequence);
-        Assert.Equal("thread,comment | run", $"{string.Join(",", second.Handed!.Kept)} | {string.Join(",", second.Handed.NotReplaced)}");
+        Assert.Equal("thread,reviewComment,conversationComment,pullRequest | run", $"{string.Join(",", second.Handed!.Kept)} | {string.Join(",", second.Handed.NotReplaced)}");
         Assert.True(Given(WatchSubjectKind.Run)!.Has("9001"));
         Assert.Contains("run", second.Handed.Why);
     }
@@ -195,8 +195,10 @@ public sealed partial class EngineeringGitHubWatchTests
         var asked = watch.Requests;
         var journal = Journal();
         var name = "github.watch." + Link.Fingerprint.Replace(':', '.');
-        // Whoever holds the lease can write the counter: set back to nothing here.
-        Journals.Ok(journal.Cursor(name, journal.Read().State.Cursor(name)!.Sequence + 1, "v2 0 0 - -", new JournalWrite(Under: owner!.Lease, Watch: Link.Fingerprint), count: true));
+        Assert.Equal(EngineeringJournal.CounterName(Link.Fingerprint), name);
+        // The journal lets no holder of the lease set it back (since its eighth round); the person can write any cursor: set back to nothing here.
+        Assert.Equal(JournalCode.Late, journal.Cursor(name, journal.Read().State.Cursor(name)!.Sequence + 1, "v2 0 0 - -", new JournalWrite(Under: owner!.Lease, Watch: Link.Fingerprint), count: true).Code);
+        Journals.Ok(journal.Cursor(name, journal.Read().State.Cursor(name)!.Sequence + 1, "v2 0 0 - -", Journals.AsPerson(JournalActs.Cursor, name, clock)));
 
         await watch.RefreshAsync(manual: true);
 
@@ -208,7 +210,7 @@ public sealed partial class EngineeringGitHubWatchTests
     // ---- 5: the pull request's own id ----
 
     [Fact]
-    public async Task The_pull_requests_own_id_is_among_what_a_whole_reading_has_to_give_and_is_given_once_the_journal_has_a_place_for_it()
+    public async Task The_pull_requests_own_id_is_given_to_the_journal_by_a_whole_reading_in_a_set_of_its_own()
     {
         var watch = Watch();
         watch.Start();
@@ -216,11 +218,20 @@ public sealed partial class EngineeringGitHubWatchTests
         var read = await watch.RefreshAsync();
 
         Assert.Equal(Link.NodeId, read.Observation!.Subjects!.PullRequest);
-        // The journal has no set for it yet: said, and nothing made up to put it in.
-        Assert.Equal([PrSubjectKind.PullRequest], read.Handed!.NoPlace);
-        Assert.Null(PullRequestWatch.JournalKind(PrSubjectKind.PullRequest));
-        Assert.Equal((WatchSubjectKind.Comment, WatchSubjectKind.Comment), (PullRequestWatch.JournalKind(PrSubjectKind.ReviewComment), PullRequestWatch.JournalKind(PrSubjectKind.ConversationComment)));
+        Assert.Empty(read.Handed!.NoPlace);
+        Assert.Contains(WatchSubjectKind.PullRequest, read.Handed.Kept);
+        Assert.Equal((WatchSubjectKind.PullRequest, WatchSubjectKind.ReviewComment, WatchSubjectKind.ConversationComment),
+            (PullRequestWatch.JournalKind(PrSubjectKind.PullRequest), PullRequestWatch.JournalKind(PrSubjectKind.ReviewComment), PullRequestWatch.JournalKind(PrSubjectKind.ConversationComment)));
+        Assert.True(Given(WatchSubjectKind.PullRequest)!.Has(Link.NodeId!));
         Assert.False(Given(WatchSubjectKind.Thread)!.Has(Link.NodeId!));
+        // Every kind the journal takes is one the watch gives, and the watch gives no other.
+        Assert.Equal(WatchSubjectKind.All.Order(), new[] { PrSubjectKind.Thread, PrSubjectKind.ReviewComment, PrSubjectKind.ConversationComment, PrSubjectKind.Run, PrSubjectKind.PullRequest }.Select(PullRequestWatch.JournalKind).Order());
+
+        // A reading in which the pull request itself was not read whole leaves the id as the journal had it.
+        scene.Fail($"{R}/pulls/7/commits?per_page=100", System.Net.HttpStatusCode.InternalServerError);
+        var second = await watch.RefreshAsync(manual: true);
+        if (second.Sequence == 2 && second.Observation!.Subjects!.PullRequest == null) Assert.Contains(WatchSubjectKind.PullRequest, second.Handed!.NotReplaced);
+        Assert.True(Given(WatchSubjectKind.PullRequest)!.Has(Link.NodeId!));
     }
 
     [Fact]
@@ -312,11 +323,13 @@ public sealed partial class EngineeringGitHubWatchTests
     // ---- 7: one click pauses ----
 
     [Theory]
-    [InlineData(1, null)]
-    [InlineData(2, null)]
-    [InlineData(99, JournalCode.StaleRevision)]
-    public async Task A_pause_that_finds_the_journal_moved_on_is_written_again_so_that_one_click_pauses(int moves, string? notKept)
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(99)]
+    public async Task A_pause_holds_at_one_click_however_often_the_journal_moves_on_between_its_reading_and_its_writing(int moves)
     {
+        // Since its eighth round the journal takes a pause at any revision; before, the watch read and wrote again (it still would, PauseTries times, were it told "stale_revision").
+        string? notKept = null;
         files = new MovingFiles();
         var watch = Watch();
         watch.Start();
@@ -331,8 +344,100 @@ public sealed partial class EngineeringGitHubWatchTests
 
         Ended(paused, PrWatchState.Paused, PrWatchReason.ByPerson);
         Assert.Equal(notKept, paused.NotKept);
-        Assert.Equal(Math.Min(moves, new PullRequestWatchOptions().PauseTries), files.Moved);
+        Assert.Equal(1, files.Moved);
         Assert.Equal(notKept == null ? WatchState.Paused : WatchState.Watching, Kept()!.State);
+    }
+
+    // ---- the journal's eighth round ----
+
+    [Fact]
+    public async Task A_reading_the_person_paused_before_any_count_was_kept_is_counted_all_the_same()
+    {
+        var reader = Watch();
+        reader.Start();
+        var other = Watch(window: "window-2");
+        other.Start();
+        var done = false;
+        scene.Before = path =>
+        {
+            if (done || !path.Contains("/reviews")) return;
+            done = true;
+            // The journal takes a count through a pause only where one is kept already: so one is, from before the first request.
+            Assert.Equal(0, EngineeringJournal.CountOf(Journal().Read().State.Cursor(EngineeringJournal.CounterName(Link.Fingerprint))!.Value));
+            PauseBy(other);
+        };
+
+        Ended(await reader.RefreshAsync(manual: true).WaitAsync(Soon), PrWatchState.Paused, PrWatchReason.ByPerson);
+        reader.Shutdown();
+
+        Assert.True(done);
+        Assert.Equal(scene.GitHub.Seen.Count, EngineeringJournal.CountOf(Journal().Read().State.Cursor(EngineeringJournal.CounterName(Link.Fingerprint))!.Value));
+    }
+
+    [Fact]
+    public async Task A_count_the_journal_answers_late_for_is_read_again_and_written_with_what_the_other_wrote_beside_this_windows_own()
+    {
+        files = new MovingFiles();
+        var watch = Watch(out var owner);
+        watch.Start();
+        await watch.RefreshAsync();
+        var name = EngineeringJournal.CounterName(Link.Fingerprint);
+        var before = scene.GitHub.Seen.Count;
+        var other = Journals.Open(data, clock);
+        var raised = false;
+        // Just before each change of this window's, once the reading has asked something: whoever else may write the count writes a
+        // higher one (1000 more asked elsewhere), once. The watch's own write of its count then comes with fewer, and is answered "late".
+        (files.Before, files.Left) = (() =>
+        {
+            if (raised || scene.GitHub.Seen.Count == before) return;
+            var kept = other.Read().State.Cursor(name)!;
+            if (EngineeringJournal.CountOf(kept.Value) != before) return;
+            raised = true;
+            Journals.Ok(other.Cursor(name, kept.Sequence + 1, $"v2 {before + 1000} 0 - -", new JournalWrite(Under: owner!.Lease, Watch: Link.Fingerprint), count: true));
+        }, int.MaxValue);
+
+        await watch.RefreshAsync(manual: true);
+        watch.Shutdown();
+
+        Assert.True(raised);
+        Assert.Equal(scene.GitHub.Seen.Count + 1000, EngineeringJournal.CountOf(Journal().Read().State.Cursor(name)!.Value));
+        Assert.Equal(scene.GitHub.Seen.Count + 1000, watch.Requests);
+    }
+
+    [Fact]
+    public async Task What_the_journal_refuses_the_person_for_its_time_being_ahead_is_said_in_words_and_what_the_person_then_does_carries_the_revision_seen()
+    {
+        var watch = Watch();
+        watch.Start();
+        await watch.RefreshAsync();
+        var journal = Journal();
+        // The computer's clock is far ahead for a while, and the person pauses the watch then; later the clock is right again.
+        var now = clock.Wall;
+        clock.Set(now.AddDays(400));
+        Ended(PauseBy(watch), PrWatchState.Paused, PrWatchReason.ByPerson);
+        clock.Set(now.AddHours(1));
+
+        // Setting it going gives leave, and is refused: said in words that name no call, with what the person does.
+        var refused = ResumeBy(watch);
+        Ended(refused, PrWatchState.Paused, PrWatchReason.ByPerson);
+        Assert.Equal(JournalCode.TimeAhead, refused.NotKept);
+        Assert.Contains("ahead of this computer's clock", refused.NotKeptWhy);
+        Assert.Contains("sets the journal's time back", refused.NotKeptWhy);
+        Assert.DoesNotContain("SetPersonTime", refused.NotKeptWhy);
+        // A pause is kept all the same.
+        Assert.Null(PauseBy(watch).NotKept);
+        Assert.Null((refused with { NotKept = null }).NotKeptWhy);
+        foreach (var code in new[] { JournalCode.ProjectsLost, JournalCode.StaleRevision, JournalCode.PersonActSpent, JournalCode.Full })
+            Assert.False(string.IsNullOrWhiteSpace((refused with { NotKept = code }).NotKeptWhy));
+        Assert.Contains("which of them this checkout goes on with", (refused with { NotKept = JournalCode.ProjectsLost }).NotKeptWhy);
+
+        // The person sets the journal's time back. What they do after that says which revision the window had read: the watch gives it with the rest.
+        Journals.Ok(journal.SetPersonTime(Journals.Acting(JournalActs.PersonTime, JournalActs.TimeAt(journal.Read().State.Revision), clock)));
+        var ask = watch.Asks(PrActs.Resume);
+        Assert.Equal(Journal().Read().State.Revision, ask.Seen);
+        // Without it the journal takes nothing that gives leave; with it, it does.
+        Assert.NotNull(watch.Resume(PrPersonAct.ByThePerson(Journals.Acting(ask.Act, ask.Subject, clock), ask)).NotKept);
+        Watching(ResumeBy(watch));
     }
 
     // ---- 8: pages that are gone ----
