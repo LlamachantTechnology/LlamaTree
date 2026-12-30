@@ -189,7 +189,7 @@ public class EngineeringApplicationJudgmentSeventhReviewTests
         Assert.Equal((false, AppRepairCode.NeedsPerson, false), Repair(Silent(AppJudge.Patience + 2, pass: 1)));
         // Only those after the last whole go count: as many before the pass are goes that came to nothing, and the pass after them stands,
         Assert.Equal(AppFact.Passed, Silent(AppJudge.Patience, pass: AppJudge.Patience + 1).State);
-        Assert.Equal(AppFact.Passed, Silent(AppJudge.Patience + 2, pass: 3).State);
+        Assert.Equal(AppFact.Passed, Silent(AppJudge.Patience + 2, pass: 4).State);
         // and a whole go after them that held starts the count again.
         Assert.Equal(AppFact.Passed, Silent(AppJudge.Patience, pass: 1, again: true).State);
     }
@@ -242,7 +242,7 @@ public class EngineeringApplicationJudgmentSeventhReviewTests
         var foreign = Only(Asked(Feature, t, [new AppObservation(null, FactProblem.Invalid, $"It begins with {alike} and is no evidence.", Scenario, "go-1")]));
         var all = string.Join(" ", foreign.Rejected.Select(r => r.Why).Concat(foreign.Reasons.Select(r => r.Why)));
         Assert.Contains("(as written: " + alike, all);
-        Assert.DoesNotContain(" " + alike, all);
+        Assert.DoesNotContain("with " + alike, all);
         // A mask the judgment itself put there is a mask, in the same texts: what was seen under a name that says a secret, in a delivery of two that differ.
         var p = Secretive();
         var two = Candidate().Go(p, "go-1", 1).Go(p, "go-2", 2);

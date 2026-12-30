@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using LlamaTree.Teams.Engineering.Facts;
 
 namespace LlamaTree.Teams.Engineering.ApplicationTests;
@@ -60,8 +61,13 @@ namespace LlamaTree.Teams.Engineering.ApplicationTests;
 /// passes follow. What can't be read and calls nothing failed said nothing, of the scenario and of the machine:
 /// its go came to nothing and is unclean, and when it came doesn't matter either. A pass needs one whole go that
 /// is not that one, before it or after it, and a go that delivered a pass and such a thing is not that go. The
-/// delivery is shown with the pass. (A go the host could not put away, one something else answered, and one whose
-/// delivery could be read and is not gone by, say something of the machine then: those count against what came
+/// delivery is shown with the pass. The same holds for a delivery that could be read, is not gone by and calls
+/// nothing failed (a thing the scenario doesn't expect, steps in another order, two results of one go). But go
+/// after go of these after the last go that went whole and came to something is what a driver that fails in a way
+/// it can't say would look like: at <see cref="Patience"/> of them with no whole go since, a pass is no pass
+/// (<see cref="AppReason.SaidNothingSince"/>), the go that held is shown as it was, nothing is called failed, and
+/// a person looks. (A go the host could not put away, one something else answered, and one whose driver's word
+/// and what it saw don't agree, say something of the machine then: those count against what came
 /// before them, as above.) Because a delivery that said something failed stands against a pass for good, the person the run is for can
 /// set a go aside (<see cref="AppGoSetAside"/>): then nothing of it counts, and that is said.</para>
 /// <para>"The application does not run" is said by the host alone (<see cref="AppHostGo.Trouble"/>), and only so:
@@ -175,17 +181,19 @@ internal static class AppJudge
     /// </summary>
     [ThreadStatic] private static AppSecrets.View? _view;
     [ThreadStatic] private static HashSet<string>? _masked;
+    /// <summary>The masks the judgment of one scenario has itself put into what it shows: those are masks wherever they stand in what it says, and nothing else is.</summary>
+    [ThreadStatic] private static HashSet<string>? _issued;
 
     /// <summary><see cref="One"/>, as a view of its own.</summary>
     private static AppScenarioResult Viewed(AppAsked asked, AppJudgeRequest request, IReadOnlyList<AppObservation> observations, IReadOnlyList<AppObservation> baseline)
     {
-        var (view, masked) = (_view, _masked);
+        var (view, masked, issued) = (_view, _masked, _issued);
         try
         {
-            (_view, _masked) = (new AppSecrets.View(), Masked(asked.Scenario, observations.Concat(baseline)));
+            (_view, _masked, _issued) = (new AppSecrets.View(), Masked(asked.Scenario, observations.Concat(baseline)), new HashSet<string>(StringComparer.Ordinal));
             return One(asked, request, observations, baseline);
         }
-        finally { (_view, _masked) = (view, masked); }
+        finally { (_view, _masked, _issued) = (view, masked, issued); }
     }
 
     /// <summary>
@@ -367,11 +375,33 @@ internal static class AppJudge
             if (JsonNode.Parse(json) is not { } node) return Bounded(json);
             // And a text that is masked anywhere in what is shown of the scenario is masked wherever it stands in it, whatever name it stands under there.
             var shown = MaskedToo(Stores(id, node, expected, view), view);
-            return JsonNode.DeepEquals(shown, node) ? Bounded(json) : Bounded(shown?.ToJsonString(Relaxed) ?? "null");
+            return JsonNode.DeepEquals(shown, node) ? Bounded(json) : Issued(Bounded(shown?.ToJsonString(Relaxed) ?? "null"));
         }
-        catch (JsonException) { return view.Mask(json); }
-        catch (Exception e) when (e is InvalidOperationException or ArgumentException or FormatException) { return Hidden(id) ? view.Mask(json) : Show(json); }
+        catch (JsonException) { return Issued(view.Mask(json)); }
+        catch (Exception e) when (e is InvalidOperationException or ArgumentException or FormatException) { return Hidden(id) ? Issued(view.Mask(json)) : Show(json); }
     }
+
+    /// <summary>A mask as the store writes one, where nobody wrote it: not after the words that mark a text as written.</summary>
+    private static readonly Regex AMask = new(@"(?<!\(as written: )\(not shown #[0-9]+, (?:empty|1 character|[0-9]+ characters)(?:, has blanks)?\)", RegexOptions.CultureInvariant);
+    private static readonly Regex Begun = new(@"(?<!\(as written: )\(not shown", RegexOptions.CultureInvariant);
+
+    /// <summary><paramref name="shown"/>, which the store has masked and marked, with the masks in it kept as the ones this judgment gave out.</summary>
+    private static string Issued(string shown)
+    {
+        if (_issued is { } issued)
+            foreach (Match m in AMask.Matches(shown)) issued.Add(m.Value);
+        return shown;
+    }
+
+    /// <summary>
+    /// <paramref name="said"/>, which is put together of what the judgment says, what it shows masked and what
+    /// others wrote, with everything in it that begins as a mask does and is no mask this judgment gave out marked
+    /// as written, as <see cref="AppSecrets.View.Literal(string)"/> marks it. What is marked already stays as it
+    /// is, so saying it again in another sentence marks nothing twice. (A text someone wrote that is, letter for
+    /// letter, a mask given out here is marked where it is put in: see where a delivery's own words are quoted.)
+    /// </summary>
+    private static string Written(string said) => !said.Contains("(not shown", StringComparison.Ordinal) ? said
+        : Begun.Replace(said, m => _issued is { } issued && issued.Any(mask => string.CompareOrdinal(said, m.Index, mask, 0, mask.Length) == 0) ? m.Value : "(as written: " + m.Value);
 
     /// <summary><paramref name="node"/> with every text in it that the scenario's view masks somewhere (<see cref="_masked"/>) masked here too, by the same number.</summary>
     private static JsonNode? MaskedToo(JsonNode? node, AppSecrets.View view) => node switch
@@ -508,10 +538,10 @@ internal static class AppJudge
     private static string Shown(string? text) => Show(text, 80);
 
     /// <summary>A reason in words, which may quote what came from outside: bounded, with nothing in it left to act.</summary>
-    private static AppWhy Because(string code, string why) => new(code, AppText.Shown(why, MaxWhy));
+    private static AppWhy Because(string code, string why) => new(code, AppText.Shown(Written(why), MaxWhy));
 
     private static AppRejected Reject(string? evidence, string? invocation, string code, string why, IReadOnlyList<string> moved, IReadOnlyList<AppCompared>? differs = null) =>
-        new(evidence == null ? null : Shown(evidence), invocation == null ? null : Shown(invocation), code, AppText.Shown(why, MaxWhy), moved, differs);
+        new(evidence == null ? null : Shown(evidence), invocation == null ? null : Shown(invocation), code, AppText.Shown(Written(why), MaxWhy), moved, differs);
 
     private static IEnumerable<AppRejected> Sorted(IEnumerable<AppRejected> rejected) =>
         rejected.OrderBy(r => r.EvidenceId ?? "", StringComparer.Ordinal).ThenBy(r => r.InvocationId ?? "", StringComparer.Ordinal).ThenBy(r => r.Code, StringComparer.Ordinal).ThenBy(r => r.Why, StringComparer.Ordinal);
@@ -791,14 +821,15 @@ internal static class AppJudge
         {
             if (o.Evidence is not { } e)
             {
-                rejected.Add(Reject(null, o.Invocation, AppReason.Unreadable, o.Why ?? "It can't be read.", []));
+                // Why it can't be read is said by whoever read it, and may quote it: a text someone wrote, whatever it looks like.
+                rejected.Add(Reject(null, o.Invocation, AppReason.Unreadable, o.Why is { } unread ? AppSecrets.View.Literal(unread) : "It can't be read.", []));
                 if (!string.IsNullOrEmpty(o.Invocation) && o.Said is { Count: > 0 } names) { bad.Add(o.Invocation); hearsay.Add((o.Invocation, names)); }
                 else if (!string.IsNullOrEmpty(o.Invocation)) quiet.Add(o.Invocation);
                 continue;
             }
             if (e.Problem is { } problem)
             {
-                rejected.Add(Reject(e.EvidenceId, e.InvocationId, AppReason.Unreadable, "It is not whole evidence. " + problem, []));
+                rejected.Add(Reject(e.EvidenceId, e.InvocationId, AppReason.Unreadable, "It is not whole evidence. " + AppSecrets.View.Literal(problem), []));
                 if (!string.IsNullOrEmpty(o.Invocation) && e.Assertions.Where(a => a.Outcome == AssertionOutcome.Failed).Select(Name).ToList() is { Count: > 0 } failed) { bad.Add(o.Invocation); hearsay.Add((o.Invocation, failed)); }
                 else if (!string.IsNullOrEmpty(o.Invocation)) quiet.Add(o.Invocation);
                 continue;
@@ -858,8 +889,9 @@ internal static class AppJudge
             var (tried, refused) = Try(spec, expected, e, host);
             IReadOnlyList<AppCompared> differs = [.. (tried?.Assertions ?? refused?.Differs ?? []).Where(c => c.Result is AppCompare.Failed or AppCompare.Unconfirmed).Select(c => c with { Result = AppCompare.Unconfirmed })];
             rejected.Add(Reject(e.EvidenceId, e.InvocationId, AppReason.DuplicateResult, $"The go {e.InvocationId} or the evidence {e.EvidenceId} came with more than one result, and they differ: which of them was seen isn't known, so none of them is gone by.", [], differs));
-            bad.Add(e.InvocationId);
-            if (differs.Count > 0) said.Add(e.InvocationId);
+            // Two results that call nothing failed say nothing, like what can't be read: when they came doesn't matter.
+            if (differs.Count > 0) { bad.Add(e.InvocationId); said.Add(e.InvocationId); }
+            else quiet.Add(e.InvocationId);
         }
 
         var attempts = new List<AppAttempt>();
@@ -875,8 +907,10 @@ internal static class AppJudge
             else
             {
                 rejected.Add(no!);
-                bad.Add(e.InvocationId);
-                if (no!.Differs is { Count: > 0 }) said.Add(e.InvocationId);
+                // A thing too many or steps in another order, with nothing called failed: read, not gone by, and saying nothing of the machine.
+                if (no!.Differs is { Count: > 0 }) { bad.Add(e.InvocationId); said.Add(e.InvocationId); }
+                else if (no.Code is AppReason.UnexpectedAssertion or AppReason.WrongOrder) quiet.Add(e.InvocationId);
+                else bad.Add(e.InvocationId);
             }
         }
 
@@ -996,7 +1030,7 @@ internal static class AppJudge
     private static string Head(AppSpec spec, AppTarget target, string state, bool required) =>
         $"{Shown(spec.Id)} version {Count(spec.Version)} ({IntentText(spec.Intent)}, {(required ? "required" : "optional")}) {Verb(state)} on the {Shown(target.Purpose)} {Shown(GitIds.Short(target.Commit))}.";
 
-    private static string Bound(string text, int max) => text.Length <= max ? text : text[..max] + "…";
+    private static string Bound(string text, int max) => Written(text) is var said && said.Length <= max ? said : said[..max] + "…";
 
     /// <summary>The run's references to the scenario called <paramref name="id"/>; none where the run says nothing.</summary>
     private static IReadOnlyList<AppHeld> Held(AppJudgeRequest request, string id) => [.. (request.Approved ?? []).Where(h => h.Id == id)];
@@ -1024,7 +1058,7 @@ internal static class AppJudge
         var spec = asked.Scenario.Spec;
         var required = spec.Required || held.Any(h => h.Required);
         var repair = new AppRepair(false, AppRepairCode.Infrastructure, "Nothing was judged, so there is nothing to repair: this is for whoever set the scenario up.", [], false);
-        var said = AppText.Shown(why, MaxWhy);
+        var said = AppText.Shown(Written(why), MaxWhy);
         return new AppScenarioResult(spec.Id, spec.Version, required, AppCollection.Of(spec.Id), spec.Intent, asked.Scenario.Identity, AppFact.Inconclusive, AppEvidenceQuality.None, [new AppWhy(code, said)], [], [], [], null, repair, null,
             said, $"{Head(spec, target, AppFact.Inconclusive, required)} {said} {repair.Why}");
     }
@@ -1329,6 +1363,19 @@ internal static class AppJudge
             Why(AppReason.Unsuperseded, $"In the go {Names(open)} something else answered than the host started, something it started was left, or what was delivered can't be gone by: and no later go by the host, at the result or at the commit the run started from, went to its end on what the host built and started for it, with everything put away, and came to something. What passed or failed before that is not gone by until one does.");
         }
 
+        // Go after go that says nothing after the last go that went whole and came to something: one or two are goes that came to nothing, and the pass stands
+        // with them shown. At Patience of them with no whole go since, a driver that fails in a way it can't say would look just so: no pass, and a person's.
+        var lastWhole = settling.OrderBy(a => a.Sequence).LastOrDefault();
+        var mute = side.Quiet.Concat(before?.Quiet ?? []).ToHashSet(StringComparer.Ordinal);
+        var silent = side.Goes.Concat(before?.Goes ?? []).Where(g => mute.Contains(g.InvocationId) && (lastWhole == null || g.Sequence > lastWhole.Sequence))
+            .Select(g => g.InvocationId).Distinct(StringComparer.Ordinal).ToList();
+        var saidNothing = state == AppFact.Passed && lastWhole != null && silent.Count >= Patience;
+        if (saidNothing)
+        {
+            state = AppFact.Inconclusive;
+            Why(AppReason.SaidNothingSince, $"The last go that went to its end and came to something is {Shown(lastWhole!.InvocationId)}, and everything held in it. {Goes(silent.Count)} since then ({Shown(Names(silent.Take(8)))}{(silent.Count > 8 ? ", …" : "")}) delivered nothing that can be read or gone by, and called nothing failed: a driver that fails in a way it can't say would look like this. What held is shown and is not called failed; whether it still holds is not known until a go goes whole again, and a person has to look at why the later goes say nothing.");
+        }
+
         // ---- whether a repair may be given it: only a failure the change owes, on the right build, seen twice ----
         // What is new is owed whatever the kind of work, and for a refactor new is known only where the starting commit was seen to hold it; what was there before is owed only as said above.
         var owed = owes ? [.. fresh, .. old] : fresh;
@@ -1347,6 +1394,7 @@ internal static class AppJudge
             AppFact.Stale => Repair(false, AppRepairCode.Stale, "No repair is started: what there is, is of something that has changed since. The scenario is to be run on what is asked about now.", true),
             AppFact.Cancelled => Repair(false, AppRepairCode.Cancelled, "No repair is started: the go was stopped, which says nothing of the application."),
             AppFact.Pending => Repair(false, baselineNeeded ? AppRepairCode.Baseline : AppRepairCode.Pending, baselineNeeded ? "No repair is started: the scenario is to be run on the commit the run started from first." : "No repair is started: nothing has been seen yet.", baselineNeeded),
+            _ when saidNothing => Repair(false, AppRepairCode.NeedsPerson, $"No repair is started and nothing is run again by itself: nothing failed, and after {Goes(silent.Count)} that said nothing, another shows nothing new. A person has to look at the driver or the machine."),
             _ when stoppedBefore => Repair(false, AppRepairCode.ExistingDefect, "No repair is started, and running it again changes nothing: the application didn't run before this change either, and that alone is no regression of it."),
             _ when onlyOld => Repair(false, AppRepairCode.ExistingDefect, "No repair is started, and running it again changes nothing: what fails failed before this change, and an old failure alone is no regression of it."),
             _ when Has(AppReason.Contradictory) => Repair(false, AppRepairCode.Contradictory, "No repair is started: the goes don't agree, and a person has to look at why before anyone is asked to change the code."),

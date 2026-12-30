@@ -70,6 +70,8 @@ internal static class AppReason
     public const string UnresponsiveUnderDriver = "unresponsiveUnderDriver";
     /// <summary>Go after go at the commit the run started from went to its end and none looked at what fails on the result: running it again shows nothing of whether that is new.</summary>
     public const string NotShownBefore = "notShownBefore";
+    /// <summary>Go after go since the last one that went whole and held delivered nothing that can be read or gone by, and called nothing failed: the pass is shown and is no pass until a go goes whole again, since a driver that fails in a way it can't say looks like this.</summary>
+    public const string SaidNothingSince = "saidNothingSince";
     /// <summary>What was delivered says it is of goes the host doesn't list, time after time.</summary>
     public const string NotListed = "notListed";
     /// <summary>A go was set aside by the person the run is for, or someone tried to set one aside who is not that person.</summary>
@@ -131,6 +133,7 @@ internal static class AppReason
         EndedUnderDriver => "The application ended each time while its driver was running.",
         UnresponsiveUnderDriver => "The application stopped answering each time while its driver was running.",
         NotShownBefore => "Go after go at the commit the run started from never looked at what fails on the result.",
+        SaidNothingSince => "Go after go since the last whole one delivered nothing that can be read.",
         NotListed => "What was delivered is of goes the host doesn't list.",
         SetAside => "A go was set aside by a person.",
         NotApproved => "The scenario is not approved as it would have to be.",

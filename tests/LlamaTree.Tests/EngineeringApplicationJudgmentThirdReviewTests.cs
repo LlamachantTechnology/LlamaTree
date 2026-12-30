@@ -473,8 +473,8 @@ public class EngineeringApplicationJudgmentThirdReviewTests
             var late = bad.Select(o => o.Evidence == null ? AppObservation.Read(whole[..(whole.Length / 2)], "go-2", Scenario) : AppObservation.Of(o.Evidence with { InvocationId = "go-2", EvidenceId = o.Evidence.EvidenceId + "-late", Observed = new AppObserved(Started("go-2"), Built(Result, "go-2")) }, "go-2")).ToArray();
             var before = Only(Raw([Delivered(Seen(Feature, target, "go-1")), .. late]));
             // (Where it said something failed, it stands against the pass whichever came first: a person's, and not run again.)
-            // Not what can't be read at all and calls nothing failed: that says nothing of the machine, and the pass before it stands as the pass after it does.
-            if (what == "cut short")
+            // Not what can't be read at all, or is read and not gone by, and calls nothing failed: that says nothing of the machine, and the pass before it stands as the pass after it does.
+            if (what is "cut short" or "surplus")
             {
                 Assert.True(before.State == AppFact.Passed, $"{what}, after a pass: {before.State} {before.Explanation}");
                 Assert.Equal("go-2", Assert.Single(before.Rejected).InvocationId);
