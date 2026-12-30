@@ -216,7 +216,7 @@ public class EngineeringApplicationJudgmentIntentTests
         var unseen = Only(Judge(Refactor, Candidate(), after));
         Assert.Equal((AppFact.Failed, AppFindingKind.New), (unseen.State, Assert.Single(unseen.Findings).Kind));
         Assert.Equal((false, AppRepairCode.Baseline), (unseen.Repair.Eligible, unseen.Repair.Code));
-        Assert.Contains("nothing shows it failing on the commit the run started from", unseen.Explanation);
+        Assert.Contains("what the commit the run started from shows of it is not known: it was not asked about", unseen.Explanation);
 
         // The starting commit's go ended before it got to the count: the same.
         var cut = Seen(Refactor, Starting(), "base-1").Without(Count).Without(Read) with { Completion = AppCompletion.Incomplete };

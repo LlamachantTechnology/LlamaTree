@@ -857,10 +857,10 @@ public class EngineeringApplicationJudgmentTests
 
         // A failure seen once, then twice: what failed, with what was expected and seen, and why a repair may or may not be given.
         const string failure = "At unchanged/json.count the approved scenario expects 1 and 2 was seen";
-        Assert.Equal($"{head} failed on the candidate {short12}. {failure}, in 1 go: nothing shows it failing on the commit the run started from. No repair is started yet: the failure was seen in one go. It has to be seen again, in a new go from a new fixture, before a writer is given it.",
+        Assert.Equal($"{head} failed on the candidate {short12}. {failure}, in 1 go: what the commit the run started from shows of it is not known: it was not asked about. No repair is started yet: the failure was seen in one go. It has to be seen again, in a new go from a new fixture, before a writer is given it.",
             One(Seen(Feature, Candidate(), "go-1", (Count, "2"))).Explanation);
         AppEvidence[] two = [Seen(Feature, Candidate(), "go-1", (Count, "2")), Seen(Feature, Candidate(), "go-2", (Count, "2"))];
-        Assert.Equal($"{head} failed on the candidate {short12}. {failure}, in 2 goes: nothing shows it failing on the commit the run started from. A bounded repair may be given it: unchanged/json.count failed on the build that was asked about, in two goes of their own, and the change owes it.",
+        Assert.Equal($"{head} failed on the candidate {short12}. {failure}, in 2 goes: what the commit the run started from shows of it is not known: it was not asked about. A bounded repair may be given it: unchanged/json.count failed on the build that was asked about, in two goes of their own, and the change owes it.",
             One(two).Explanation);
         Assert.Contains("The app doesn't do what the required scenario booking.overlap expects: at unchanged/json.count, expected 1 and saw 2. 1 of 1 failures not known before this change (unchanged/json.count). A bounded repair may be given it: unchanged/json.count failed on the build that was asked about, in two goes of their own, and the change owes it.",
             Decide(Judge(Feature, Candidate(), two)).Notes);

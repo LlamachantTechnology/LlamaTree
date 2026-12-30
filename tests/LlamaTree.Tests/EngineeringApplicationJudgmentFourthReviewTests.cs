@@ -19,9 +19,9 @@ public class EngineeringApplicationJudgmentFourthReviewTests
     private static readonly AppPinned Other = Pinned(o => { o["id"] = "booking.other"; o["intent"] = AppIntent.Feature; });
 
     /// <summary>Asked with exactly the goes the test lists, each at the place in the host's count the test gives it.</summary>
-    private static AppJudgment Asked(AppPinned pinned, AppTarget target, IEnumerable<AppObservation> seen, AppTarget? starting = null, IEnumerable<AppObservation>? before = null, bool fresh = false) =>
+    private static AppJudgment Asked(AppPinned pinned, AppTarget target, IEnumerable<AppObservation> seen, AppTarget? starting = null, IEnumerable<AppObservation>? before = null, bool fresh = false, int rounds = 0) =>
         Ask(new AppJudgeRequest(true, [new AppAsked(pinned, fresh)], target with { Goes = target.Goes ?? [] }, [.. seen],
-            starting == null ? null : starting with { Goes = starting.Goes ?? [] }, starting == null ? null : [.. before ?? []]));
+            starting == null ? null : starting with { Goes = starting.Goes ?? [] }, starting == null ? null : [.. before ?? []]) { Rounds = rounds });
 
     private static IEnumerable<AppObservation> D(params AppEvidence[] e) => e.Select(Delivered);
 
@@ -36,7 +36,7 @@ public class EngineeringApplicationJudgmentFourthReviewTests
     // ---- 1: a go that reached the scenario's end ----
 
     [Fact]
-    public void Nothing_is_said_not_to_run_where_a_go_reached_the_scenarios_end_or_an_earlier_go_was_left()
+    public void Nothing_is_said_not_to_run_beside_a_go_the_host_vouches_went_whole_or_while_an_earlier_go_was_left()
     {
         var before = Starting().Go(Feature, "base-1", 4);
         var held = D(Seen(Feature, before, "base-1"));
@@ -56,7 +56,12 @@ public class EngineeringApplicationJudgmentFourthReviewTests
         Not("the driver says cleanup failed", Only(Asked(Feature, plain, D(Seen(Feature, plain, "go-1") with { Cleanup = AppCleanup.Failed }), before, held)));
         var unsure = Then(Candidate().Go(Feature, "go-1", 1, v => v with { Cleanup = AppCleanup.Uncertain }));
         Not("the host is unsure of cleanup", Only(Asked(Feature, unsure, D(Seen(Feature, unsure, "go-1")), before, held)));
-        Not("one thing not looked at", Only(Asked(Feature, plain, D(Seen(Feature, plain, "go-1").With(Count, a => a with { Outcome = AssertionOutcome.NotObserved, Actual = "null" })), before, held)));
+        var partly = Only(Asked(Feature, plain, D(Seen(Feature, plain, "go-1").With(Count, a => a with { Outcome = AssertionOutcome.NotObserved, Actual = "null" })), before, held));
+        Not("one thing not looked at", partly);
+        // The host vouches that go went as a go does, and nothing was left: it saw the application run, and then saw it not run. Two things that don't agree, and no go more.
+        Assert.Equal((false, AppRepairCode.Contradictory, false), Repair(partly));
+        // The same with nothing delivered for that go at all: it is the host's word that counts, and never a delivery's.
+        Assert.Equal((false, AppRepairCode.Contradictory, false), Repair(Only(Asked(Feature, plain, [], before, held))));
         // A go that passed beside them is two things that don't agree.
         var passed = Only(Asked(Feature, plain, D(Seen(Feature, plain, "go-1")), before, held));
         Assert.Equal((false, AppRepairCode.Contradictory, false), Repair(passed));
@@ -136,24 +141,28 @@ public class EngineeringApplicationJudgmentFourthReviewTests
     // ---- 3: nothing is run for ever ----
 
     [Fact]
-    public void Go_after_go_since_the_last_that_went_whole_is_a_persons_whatever_was_waited_for()
+    public void Go_after_go_at_one_thing_with_no_answer_is_a_persons_whatever_was_waited_for_and_however_the_goes_went()
     {
         (bool, string, bool) person = (false, AppRepairCode.NeedsPerson, false);
+        // The count is of every go the host started at exactly what is waited for, the first among them: four, and the answer is a person's.
         // One whole go that failed, and then goes that show nothing: the failure is not seen again, and is not asked for again for ever.
-        foreach (var kind in new[] { "ended", "other", "nothing" })
+        foreach (var kind in new[] { "other", "nothing" })
         {
             AppScenarioResult After(int goes)
             {
-                var t = More(Candidate().Go(Feature, "go-00", 1), Feature, "go", goes, 2, kind == "nothing" ? null : v => v with { Trouble = kind == "ended" ? AppHostTrouble.Ended : AppHostTrouble.Other });
+                var t = More(Candidate().Go(Feature, "go-00", 1), Feature, "go", goes, 2, kind == "nothing" ? null : v => v with { Trouble = AppHostTrouble.Other });
                 return Only(Asked(Feature, t, D(Seen(Feature, t, "go-00", (Count, "2")))));
             }
-            Assert.Equal((false, AppRepairCode.Repeat, true), Repair(After(AppJudge.Patience - 1)));
-            var stuck = After(AppJudge.Patience);
+            Assert.Equal((false, AppRepairCode.Repeat, true), Repair(After(AppJudge.Patience - 2)));
+            var stuck = After(AppJudge.Patience - 1);
             Assert.True(Repair(stuck) == person, $"{kind}: {Repair(stuck)}");
             Assert.Contains(AppReason.NeverWhole, Codes(stuck));
             Assert.Equal([(Count, AppFindingKind.New, 1)], Found(stuck));
             Assert.Equal(person, Repair(After(40)));
         }
+        // Where the goes after it are goes in which the host saw the application not run, twice the same: the host saw it run and saw it not run, and that is a person's at once.
+        var fell = Candidate().Go(Feature, "go-00", 1).Troubled(Feature, "go-01", AppHostTrouble.Ended, 2).Troubled(Feature, "go-02", AppHostTrouble.Ended, 3);
+        Assert.Equal((false, AppRepairCode.Contradictory, false), Repair(Only(Asked(Feature, fell, D(Seen(Feature, fell, "go-00", (Count, "2")))))));
         // A pass, and then goes that deliver what can't be read, or that the host can't put away.
         foreach (var unreadable in new[] { true, false })
         {
@@ -162,8 +171,8 @@ public class EngineeringApplicationJudgmentFourthReviewTests
                 var t = More(Candidate().Go(Feature, "go-00", 1), Feature, "go", goes, 2, unreadable ? null : v => v with { Cleanup = AppCleanup.Uncertain });
                 return Only(Asked(Feature, t, [Delivered(Seen(Feature, t, "go-00")), .. unreadable ? Enumerable.Range(1, goes).Select(i => AppObservation.Read("{ not json", $"go-{i:00}", Scenario)) : []]));
             }
-            Assert.Equal((false, AppRepairCode.Infrastructure, true), Repair(After(AppJudge.Patience - 1)));
-            Assert.True(Repair(After(AppJudge.Patience)) == person, $"{unreadable}: {Repair(After(AppJudge.Patience))}");
+            Assert.Equal((false, AppRepairCode.Infrastructure, true), Repair(After(AppJudge.Patience - 2)));
+            Assert.True(Repair(After(AppJudge.Patience - 1)) == person, $"{unreadable}: {Repair(After(AppJudge.Patience - 1))}");
             Assert.NotEqual(AppFact.Passed, After(AppJudge.Patience).State);
         }
         // The starting commit ran once, before the result stopped running, and never whole again.
@@ -178,13 +187,16 @@ public class EngineeringApplicationJudgmentFourthReviewTests
             Assert.Equal((false, AppRepairCode.Baseline, false), Repair(After(1)));
             Assert.True(Repair(After(AppJudge.Patience)) == person, $"{troubled}: {Repair(After(AppJudge.Patience))}");
         }
-        // A refactor's failure waits for the starting commit, which never goes whole; or whose goes are all goes at something else; or which is not the commit the result was made from.
+        // A refactor's failure waits for the starting commit, which never goes whole; or which is not the commit the result was made from. Goes that are goes
+        // at something else are no part of the count (a run's history is not counted against what is asked about now): there only the caller's own count bounds it.
         var twice = Candidate().Go(Refactor, "go-1", 1).Go(Refactor, "go-2", 2);
         var fails = D(Seen(Refactor, twice, "go-1", (Count, "2")), Seen(Refactor, twice, "go-2", (Count, "2"))).ToList();
         Assert.Equal((false, AppRepairCode.Baseline, true), Repair(Only(Asked(Refactor, twice, fails, Starting(), []))));
         Assert.Equal((false, AppRepairCode.Baseline, true), Repair(Only(Asked(Refactor, twice, fails, More(Starting(), Refactor, "base", AppJudge.Patience - 1, 3, v => v with { Trouble = AppHostTrouble.Other }), []))));
         Assert.Equal(person, Repair(Only(Asked(Refactor, twice, fails, More(Starting(), Refactor, "base", AppJudge.Patience, 3, v => v with { Trouble = AppHostTrouble.Other }), []))));
-        Assert.Equal(person, Repair(Only(Asked(Refactor, twice, fails, More(Starting(), Refactor, "base", AppJudge.Patience, 3, v => v with { TaskId = "t4" }), []))));
+        var elsewhere = More(Starting(), Refactor, "base", AppJudge.Patience, 3, v => v with { TaskId = "t4" });
+        Assert.Equal((false, AppRepairCode.Baseline, true), Repair(Only(Asked(Refactor, twice, fails, elsewhere, []))));
+        Assert.Equal(person, Repair(Only(Asked(Refactor, twice, fails, elsewhere, [], rounds: AppJudge.MostRounds))));
         Assert.Equal((false, AppRepairCode.Baseline, true), Repair(Only(Asked(Refactor, twice, fails, Starting() with { Commit = Hex('e') }, []))));
         var unbound = Only(Asked(Refactor, twice, fails, More(Starting() with { Commit = Hex('e') }, Refactor, "base", AppJudge.Patience, 3), []));
         Assert.Equal(person, Repair(unbound));
@@ -193,7 +205,9 @@ public class EngineeringApplicationJudgmentFourthReviewTests
         var older = Candidate(Hex('d'), Hex('3'));
         AppScenarioResult Stale(int deliveries) => Only(Asked(Feature, Candidate(), D([.. Enumerable.Range(1, deliveries).Select(i => Seen(Feature, older, $"old-{i:00}"))])));
         Assert.Equal((AppFact.Stale, (false, AppRepairCode.Stale, true)), (Stale(1).State, Repair(Stale(1))));
-        Assert.Equal(person, Repair(Stale(AppJudge.Patience)));
+        // That too is of another commit, and never counts against this one: the caller's count of how often it ran this again is what ends it.
+        Assert.Equal((false, AppRepairCode.Stale, true), Repair(Stale(40)));
+        Assert.Equal(person, Repair(Only(Asked(Feature, Candidate(), D(Seen(Feature, older, "old-01")), rounds: AppJudge.MostRounds))));
     }
 
     [Fact]
@@ -372,9 +386,47 @@ public class EngineeringApplicationJudgmentFourthReviewTests
         Assert.Equal((false, AppRepairCode.Contradictory, false), Repair(Only(Asked(Feature, mixed, D(Seen(Feature, mixed, "go-1")), before, held))));
     }
 
-    [Fact(Skip = "Waits for the session host's own word for an application that ended while its driver was running: this goes through a real AppVouchedGo once that word is there.")]
+    [Fact]
     public void An_end_under_the_driver_as_the_session_host_itself_vouches_for_it_is_no_failure_of_the_change()
     {
+        // The session host's own values, under its own check value: goes that did not end whole, as it says them once their sessions are stopped.
+        var folder = Path.Combine(Path.GetTempPath(), "lt-judge-" + Guid.NewGuid().ToString("N")[..12]);
+        try
+        {
+            var host = new AppSessions(Path.Combine(folder, "sessions"), Path.Combine(folder, "host"));
+            var (t, b) = (Candidate(), Starting().Go(Feature, "base-1", 9));
+            AppHostGo Ended(string go, long sequence, string trouble)
+            {
+                var said = host.Vouch(new AppGoObserved(go, "session-" + go, t.Commit, Built(t.Commit, go), "", "")
+                {
+                    Tree = t.Tree, Profile = Feature.Spec.Profile, Identity = Feature.Identity, Cleanup = AppCleanup.Complete, Purpose = t.Purpose,
+                    RunId = t.RunId, TaskId = t.TaskId, AttemptId = t.AttemptId, Sequence = sequence, Whole = false, Trouble = trouble,
+                });
+                // Not to be had as a go that went whole, and not at all once a part of it is changed.
+                Assert.Null(host.Vouched(said));
+                Assert.Null(AppVouchedGo.Of(host, said with { Trouble = trouble == AppHostTrouble.Ended ? AppHostTrouble.EndedUnderDriver : AppHostTrouble.Ended }, whole: false));
+                var vouched = AppVouchedGo.Of(host, said, whole: false);
+                Assert.NotNull(vouched);
+                return AppHostGo.Of(vouched)!;
+            }
+            AppScenarioResult Judged(int goes, string trouble) => Only(Asked(Feature, t with { Goes = [.. Enumerable.Range(1, goes).Select(i => Ended($"go-{i}", i, trouble))] }, [], b, D(Seen(Feature, b, "base-1"))));
+
+            // The session's word for an end while the driver ran is the judge's: no failure of the change, however often, and a person's after four.
+            Assert.Equal("endedUnderDriver", AppHostTrouble.EndedUnderDriver);
+            var twice = Judged(2, AppHostTrouble.EndedUnderDriver);
+            Assert.Equal((AppFact.Inconclusive, (false, AppRepairCode.Infrastructure, true)), (twice.State, Repair(twice)));
+            Assert.Empty(twice.Findings);
+            var four = Judged(AppJudge.Patience, AppHostTrouble.EndedUnderDriver);
+            Assert.Equal((false, AppRepairCode.NeedsPerson, false), Repair(four));
+            Assert.Contains(AppReason.EndedUnderDriver, Codes(four));
+            // The same host's word for an end with no driver running is one: the application doesn't run with this change.
+            var alone = Judged(2, AppHostTrouble.Ended);
+            Assert.Equal((AppFact.Failed, true), (alone.State, alone.Repair.Eligible));
+        }
+        finally
+        {
+            try { Directory.Delete(folder, recursive: true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
     }
 
     // ---- 9: smaller things ----

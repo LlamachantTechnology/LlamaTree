@@ -117,9 +117,9 @@ public class EngineeringApplicationJudgmentThirdReviewTests
         Assert.Equal((false, AppRepairCode.Baseline, false), Repair(unasked));
         Assert.Contains("on the commit the run started from", unasked.Repair.Why);
 
-        // The starting commit ran once, before, and ended once: another go there is what settles it.
+        // The starting commit ran once, before, and ended once: it shows it both ways, and that is a person's, not one more go's.
         var mixed = Starting().Go(Feature, "base-1", 0).Troubled(Feature, "base-2", AppHostTrouble.Ended, 4);
-        Assert.Equal((false, AppRepairCode.Baseline, false), Repair(Only(Asked(Feature, down, [], mixed, [Seen(Feature, mixed, "base-1")]))));
+        Assert.Equal((false, AppRepairCode.Contradictory, false), Repair(Only(Asked(Feature, down, [], mixed, [Seen(Feature, mixed, "base-1")]))));
         // It ended once there and never ran: the same.
         var once = Starting().Troubled(Feature, "base-1", AppHostTrouble.Ended, 4);
         Assert.Equal((false, AppRepairCode.Baseline, false), Repair(Only(Asked(Feature, down, [], once, []))));
@@ -471,9 +471,10 @@ public class EngineeringApplicationJudgmentThirdReviewTests
             var late = bad.Select(o => o.Evidence == null ? AppObservation.Read(whole[..(whole.Length / 2)], "go-2", Scenario) : AppObservation.Of(o.Evidence with { InvocationId = "go-2", EvidenceId = o.Evidence.EvidenceId + "-late", Observed = new AppObserved(Started("go-2"), Built(Result, "go-2")) }, "go-2")).ToArray();
             var before = Only(Raw([Delivered(Seen(Feature, target, "go-1")), .. late]));
             Assert.True(before.State == AppFact.Inconclusive, $"{what}, after a pass: {before.State} {before.Explanation}");
-            Assert.Contains(AppReason.Unsuperseded, Codes(before));
+            // (Where it said something failed, it stands against the pass whichever came first: a person's, and not run again.)
+            Assert.Contains(what == "twice" ? AppReason.Contradictory : AppReason.Unsuperseded, Codes(before));
             Assert.Contains("go-2", before.Explanation);
-            Assert.True(before.Repair.Retry);
+            Assert.Equal(what != "twice", before.Repair.Retry);
             var settled = Only(Raw([Delivered(Seen(Feature, target, "go-1")), .. late, Delivered(Seen(Feature, target, "go-3"))]));
             Assert.True(settled.State == (what == "twice" ? AppFact.Inconclusive : AppFact.Passed), $"{what}, settled: {settled.State} {settled.Explanation}");
         }

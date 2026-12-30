@@ -31,9 +31,10 @@ public class EngineeringApplicationJudgmentSecondReviewTests
             // The later go left something, the host doesn't know what answered it, and nothing was delivered for it.
             var left = two with { Goes = [two.Goes![0], two.Goes[1].Changed(v => v with { Cleanup = cleanup, Process = null, Build = null })] };
             var silent = Only(Judge(Feature, left, [pass]));
-            // A go in which nothing was started left nothing, where nothing was delivered for it either.
-            if (cleanup == AppCleanup.NotRun) Assert.Equal(AppFact.Passed, silent.State);
-            if (cleanup == AppCleanup.NotRun) continue;
+            // ("Nothing was started" of a go the host says went whole is a go read before it was stopped: how it was put away is not known yet.)
+            // A go in which the application never came up and nothing was started left nothing, where nothing was delivered for it either.
+            var never = two with { Goes = [two.Goes![0], two.Goes[1].Changed(v => v with { Cleanup = AppCleanup.NotRun, Process = null, Build = null, Trouble = AppHostTrouble.Other })] };
+            Assert.Equal(AppFact.Passed, Only(Judge(Feature, never, [pass])).State);
             Assert.True(silent.State == AppFact.Inconclusive, $"{cleanup}, nothing delivered: {silent.State}");
             Assert.Equal([AppReason.Unsuperseded], Codes(silent));
             Assert.Contains("go-2", silent.Explanation);

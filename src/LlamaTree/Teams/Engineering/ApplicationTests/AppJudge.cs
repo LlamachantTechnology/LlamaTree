@@ -112,6 +112,9 @@ internal static class AppJudge
     /// <summary>How many goes are started at one thing with none of them going whole before it is for a person.</summary>
     public const int Patience = 4;
 
+    /// <summary>How often what is asked about is run again or waited for before it is for a person, whatever the goes show (shape only).</summary>
+    public const int MostRounds = 8;
+
     /// <summary>What <paramref name="request"/> comes to.</summary>
     public static AppJudgment Judge(AppJudgeRequest request)
     {

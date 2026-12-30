@@ -68,6 +68,12 @@ internal static class AppReason
     public const string EndedUnderDriver = "endedUnderDriver";
     /// <summary>In go after go the application stopped answering while its driver was running, and none went whole: a driver can make an application stop answering, so the host's word for it shows nothing of the change.</summary>
     public const string UnresponsiveUnderDriver = "unresponsiveUnderDriver";
+    /// <summary>Go after go at the commit the run started from went to its end and none looked at what fails on the result: running it again shows nothing of whether that is new.</summary>
+    public const string NotShownBefore = "notShownBefore";
+    /// <summary>What was delivered says it is of goes the host doesn't list, time after time.</summary>
+    public const string NotListed = "notListed";
+    /// <summary>A go was set aside by the person the run is for, or someone tried to set one aside who is not that person.</summary>
+    public const string SetAside = "setAside";
 
     // ---- the scenario and what was asked ----
     /// <summary>The scenario is not pinned and approved, or its driver can't be given it: evidence can't be of it.</summary>
@@ -124,6 +130,9 @@ internal static class AppReason
         NeverWhole => "Go after go was started and none went whole.",
         EndedUnderDriver => "The application ended each time while its driver was running.",
         UnresponsiveUnderDriver => "The application stopped answering each time while its driver was running.",
+        NotShownBefore => "Go after go at the commit the run started from never looked at what fails on the result.",
+        NotListed => "What was delivered is of goes the host doesn't list.",
+        SetAside => "A go was set aside by a person.",
         NotApproved => "The scenario is not approved as it would have to be.",
         DuplicateScenario => "Two scenarios were given under one name.",
         TargetNotSaid => "What was asked about is not said exactly.",
@@ -186,6 +195,8 @@ internal static class AppFindingKind
     public const string Corrected = "corrected";
     /// <summary>It was seen not to be as expected only in a delivery or a go that is not gone by: shown, and by itself never a failure and never anything a repair is given for.</summary>
     public const string Unconfirmed = "unconfirmed";
+    /// <summary>It fails on the result, and the starting commit showed it held in one go and failed in another: whether it came with the change is not known, and nothing a repair is given for.</summary>
+    public const string Unsettled = "unsettled";
 }
 
 /// <summary>Why a scenario's failure may or may not be given to a bounded repair.</summary>
@@ -441,7 +452,16 @@ internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = n
 /// <param name="Availability">Whether each scenario can be run on this machine, where that was looked at.</param>
 /// <param name="Approved">The scenarios the run approved, as the run recorded them. A scenario is judged only when it is exactly one of them; null where the run says nothing, and then none is.</param>
 internal sealed record AppJudgeRequest(bool Configured, IReadOnlyList<AppAsked> Scenarios, AppTarget Target, IReadOnlyList<AppObservation> Observations,
-    AppTarget? Starting = null, IReadOnlyList<AppObservation>? Baseline = null, IReadOnlyList<AppRequirement>? Availability = null, IReadOnlyList<AppHeld>? Approved = null);
+    AppTarget? Starting = null, IReadOnlyList<AppObservation>? Baseline = null, IReadOnlyList<AppRequirement>? Availability = null, IReadOnlyList<AppHeld>? Approved = null)
+{
+    /// <summary>Goes a person set aside (shape only).</summary>
+    public IReadOnlyList<AppGoSetAside> SetAside { get; init; } = [];
+    /// <summary>How often what was asked about was already run again or waited for (shape only).</summary>
+    public int Rounds { get; init; }
+}
+
+/// <summary>A person's word that one go is left out of a judgment (shape only).</summary>
+internal sealed record AppGoSetAside(string InvocationId, string Role, string DecisionId, string Why);
 
 /// <summary>One thing the scenario expects, and what comparing came to in one go.</summary>
 /// <param name="Result">An <see cref="AppCompare"/>.</param>
