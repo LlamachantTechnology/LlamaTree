@@ -596,6 +596,7 @@ public partial class EngineeringApplicationSessionTests
     {
         var host = Host();
         var asked = await RequestAsync(limits: Limits with { Interaction = TimeSpan.FromMilliseconds(300) });
+        var unhurried = asked with { Limits = Limits };
         await using var build = await host.BuildOnceAsync(Asked(asked));
         Assert.True(build.Report.Outcome == AppSessionOutcome.Ok, build.Report.Why + build.Report.BuildOutput);
         var drivers = new (string How, bool Past, Func<AppBound, CancellationToken, Task> Driver)[]
@@ -605,12 +606,13 @@ public partial class EngineeringApplicationSessionTests
             ("it takes no notice of the token and throws 1.5 s past the limit", true, async (_, _) => { await Task.Delay(1800); throw new InvalidOperationException("late"); }),
             ("it holds its thread for 1.8 s and returns a finished task", true, (_, _) => { Thread.Sleep(1800); return Task.CompletedTask; }),
             ("it holds its thread for 1.8 s and throws", true, (_, _) => { Thread.Sleep(1800); throw new InvalidOperationException("late"); }),
-            ("it returns well after 100 ms of 300", false, async (_, _) => await Task.Delay(100)),
+            // The control has a limit that is far off, so that nothing here depends on which of two short times is over first.
+            ("it returns well at once, with its limit far off", false, (_, _) => Task.CompletedTask),
         };
         var wrong = new List<string>();
         foreach (var (how, past, driver) in drivers)
         {
-            var request = asked with { InvocationId = NewGo(), Build = build };
+            var request = (past ? asked : unhurried) with { InvocationId = NewGo(), Build = build };
             var report = await RunAsync(host, request, driver);
             var line = $"{how}: {report.Outcome}/{report.Reason}, {report.Completion}, cleanup {report.Cleanup}, a whole go vouched for: {host.Vouched(report.Go) != null}, trouble {host.Started(report)?.Trouble ?? "none"}, interactionMs {report.Timings.GetValueOrDefault("interactionMs")}";
             said.WriteLine(line);

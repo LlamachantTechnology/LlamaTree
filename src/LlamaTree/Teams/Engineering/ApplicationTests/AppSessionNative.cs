@@ -408,4 +408,7 @@ internal static unsafe class AppSessionNative
         }
         catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException) { return false; }
     }
+
+    /// <summary>Removes a read-only name where Windows can't remove it as it is, and puts the file's mark back. Whether the name was removed.</summary>
+    public static bool RemoveNameAndPutMarksBack(string path) => false;
 }

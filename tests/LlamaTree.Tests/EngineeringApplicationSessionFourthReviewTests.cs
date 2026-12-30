@@ -1,0 +1,441 @@
+using System.Diagnostics;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using LlamaTree.Teams.Engineering;
+using LlamaTree.Teams.Engineering.ApplicationTests;
+
+namespace LlamaTree.Tests;
+
+/// <summary>What the fourth review of the session host found: each held to here, failing against the code as it stood.</summary>
+public partial class EngineeringApplicationSessionTests
+{
+    // ---------------------------------------------------------------- a driver that did not stop, and a stop while the application is asked
+
+    [BookingSampleFact]
+    public async Task A_driver_that_did_not_stop_is_left_and_set_aside_also_when_a_stop_comes_while_the_application_is_asked()
+    {
+        using var release = new ManualResetEventSlim();
+        var (asked, armed) = (0, false);
+        // Once the driver is out of time the application answers nothing, so the three askings take their seconds; the stop comes after the first of them.
+        var host = new AppSessions(Sessions, HostData, null, GitOptions()) { Challenged = answer => { if (!armed) return answer; Interlocked.Increment(ref asked); return "notYet"; } };
+        var request = await RequestAsync(limits: Limits with { Interaction = TimeSpan.FromMilliseconds(400) });
+        var session = await PrepareAsync(host, request);
+        await session.BuildAsync();
+        await session.StartAsync();
+        await session.WaitReadyAsync();
+        Assert.True(session.Stage == AppSessionStage.Ready, session.Collect().Why + session.Collect().BuildOutput);
+        using var stop = new CancellationTokenSource();
+        var began = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // A driver that takes no notice of its token.
+        var driving = session.DriveAsync((_, _) => { armed = true; began.TrySetResult(); release.Wait(); return Task.CompletedTask; }, stop.Token);
+        try
+        {
+            await began.Task.WaitAsync(Within(Limits.Interaction));
+            for (var waited = Stopwatch.StartNew(); Volatile.Read(ref asked) < 1;)
+            {
+                Assert.True(waited.Elapsed < Within(Limits.Interaction, request.Limits.DriverStop), "The application was never asked who it is after its driver ran out of time.");
+                await Task.Delay(20);
+            }
+            stop.Cancel();
+            await driving.WaitAsync(Within(Limits.Interaction));
+            // The driver has not ended, and the host knows it has not: the session is one whose driver was left behind.
+            Assert.True(AppSessions.Left.ContainsKey(session.SessionId), "A driver that did not stop is not kept as left behind after a stop during the askings.");
+            await session.StopAsync();
+            var report = session.Collect();
+            Say(report);
+            Assert.Equal(AppCleanup.Uncertain, report.Cleanup);
+            Assert.Contains("session:" + report.SessionId, report.Quarantined);
+            Assert.Contains(report.Quarantined, q => q.StartsWith("scenario:", StringComparison.Ordinal));
+            Assert.Contains(report.Quarantined, q => q.StartsWith("port:", StringComparison.Ordinal));
+            Assert.Equal(report.Quarantined.Order(StringComparer.Ordinal), host.Store.Quarantined().Select(q => q.Resource).Order(StringComparer.Ordinal));
+        }
+        finally
+        {
+            release.Set();
+            for (var waited = Stopwatch.StartNew(); AppSessions.Left.ContainsKey(session.SessionId) && waited.Elapsed < TimeSpan.FromSeconds(30);) await Task.Delay(50);
+            foreach (var q in host.Store.Quarantined()) host.Store.Release(q.Resource);
+        }
+    }
+
+    // ---------------------------------------------------------------- removing a folder with long and odd names in it
+
+    [WindowsFact]
+    public void Removing_a_sessions_folder_removes_long_and_odd_names_and_a_second_name_of_a_file_as_a_name()
+    {
+        static void Cmd(string line)
+        {
+            using var made = Process.Start(new ProcessStartInfo("cmd.exe", "/c " + line) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!;
+            var error = made.StandardError.ReadToEnd();
+            made.WaitForExit();
+            Assert.True(made.ExitCode == 0, line + ": " + error);
+        }
+        var host = Host();
+        Directory.CreateDirectory(host.Store.Folder);
+        var root = host.Store.RootOf("s-00000000000000d1");
+        var copy = Path.Combine(root, "copy");
+        Directory.CreateDirectory(copy);
+        // A read-only file far down: its whole path is longer than the 260 characters an unprefixed name may have.
+        var deep = copy;
+        for (var i = 0; i < 5; i++) deep = Path.Combine(deep, new string((char)('a' + i), 60));
+        Directory.CreateDirectory(deep);
+        var far = Path.Combine(deep, "read-only.txt");
+        File.WriteAllText(far, "far down");
+        File.SetAttributes(far, FileAttributes.ReadOnly);
+        Assert.True(far.Length > 300);
+        // Names Windows only keeps when they are written out in full: a file that ends in a dot, a folder that ends in a blank, each read only or with something read only in it.
+        const string whole = @"\\?\";
+        File.WriteAllText(whole + Path.Combine(copy, "dot."), "a dot");
+        File.SetAttributes(whole + Path.Combine(copy, "dot."), FileAttributes.ReadOnly);
+        Directory.CreateDirectory(whole + Path.Combine(copy, "blank "));
+        File.WriteAllText(whole + Path.Combine(copy, "blank ", "in it.txt"), "in a folder that ends in a blank");
+        File.SetAttributes(whole + Path.Combine(copy, "blank ", "in it.txt"), FileAttributes.ReadOnly);
+        // And a second name of somebody's read-only file, far down too.
+        var theirs = Path.Combine(temp.Path, "somebody's", "keep.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(theirs)!);
+        File.WriteAllText(theirs, "somebody's");
+        File.SetAttributes(theirs, FileAttributes.ReadOnly | FileAttributes.Hidden);
+        try
+        {
+            Cmd($"mklink /H \"{Path.Combine(copy, "link.txt")}\" \"{theirs}\"");
+            Assert.True(host.Remove(root, TimeSpan.FromSeconds(10)), "The folder couldn't be removed: " + string.Join(", ", Directory.Exists(root) ? Directory.EnumerateFileSystemEntries(whole + root, "*", SearchOption.AllDirectories).Select(p => p[^Math.Min(p.Length, 40)..]) : []));
+            Assert.False(Directory.Exists(root));
+            Assert.Equal((FileAttributes.ReadOnly | FileAttributes.Hidden, "somebody's"), (File.GetAttributes(theirs) & (FileAttributes.ReadOnly | FileAttributes.Hidden), File.ReadAllText(theirs)));
+        }
+        finally
+        {
+            File.SetAttributes(theirs, FileAttributes.Normal);
+            if (Directory.Exists(root))
+            {
+                foreach (var file in Directory.EnumerateFiles(whole + root, "*", SearchOption.AllDirectories)) File.SetAttributes(file, FileAttributes.Normal);
+                Directory.Delete(whole + root, recursive: true);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- a key or a folder that is anyone else's to use
+
+    private static string Access(string path) =>
+        (Directory.Exists(path) ? (FileSystemSecurity)new DirectoryInfo(path).GetAccessControl() : new FileInfo(path).GetAccessControl()).GetSecurityDescriptorSddlForm(AccessControlSections.Access | AccessControlSections.Owner);
+
+    // Who may use a file is said here in Windows's own terms (a list of its own, what it takes from the folder above); elsewhere it is the mode, which the tests of the third review hold.
+    [WindowsFact]
+    public async Task A_key_or_a_hosts_folder_that_is_anyone_elses_to_use_is_refused_and_nothing_of_it_is_changed()
+    {
+        var everyone = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+        var known = Enumerable.Range(1, 32).Select(i => (byte)i).ToArray();
+
+        // A folder that lets others read what is in it, and a key that takes that from it: as a folder made by hand, or by an earlier LlamaTree, would be.
+        var wide = Path.Combine(temp.Path, "wide host");
+        Directory.CreateDirectory(wide);
+        {
+            var info = new DirectoryInfo(wide);
+            var acl = info.GetAccessControl();
+            acl.AddAccessRule(new FileSystemAccessRule(everyone, FileSystemRights.ReadAndExecute, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            info.SetAccessControl(acl);
+        }
+        var key = Path.Combine(wide, "sessions.key");
+        File.WriteAllBytes(key, known);
+        var (folderWas, keyWas) = (Access(wide), Access(key));
+        var host = new AppSessions(Path.Combine(temp.Path, "wide sessions"), wide, null, GitOptions());
+        var refused = Assert.ThrowsAny<IOException>(() => host.Store.Key());
+        said.WriteLine(refused.Message);
+        Assert.Contains("sessions.key", refused.Message);
+        Assert.ThrowsAny<IOException>(() => host.Store.NextGo());
+        Assert.ThrowsAny<IOException>(() => host.Vouch(AGo("go-real", 5)));
+        // Nothing of it was changed by looking: who may use the folder and the key is as it was, the key is the same, and nothing was put beside it.
+        Assert.Equal((folderWas, keyWas), (Access(wide), Access(key)));
+        Assert.Equal(known, File.ReadAllBytes(key));
+        Assert.Equal(new[] { "sessions.key" }, Directory.EnumerateFileSystemEntries(wide).Select(Path.GetFileName));
+        // And nothing is prepared, with the key said as the reason.
+        var session = await PrepareAsync(host, await RequestAsync());
+        var report = session.Collect();
+        Say(report);
+        Assert.Equal(AppSessionOutcome.Unavailable, report.Outcome);
+        Assert.Contains("sessions.key", report.Why);
+        await session.StopAsync();
+
+        // The same folder with no key in it yet: nothing is made in a folder others can use.
+        var empty = Path.Combine(temp.Path, "wide and empty");
+        Directory.CreateDirectory(empty);
+        {
+            var info = new DirectoryInfo(empty);
+            var acl = info.GetAccessControl();
+            acl.AddAccessRule(new FileSystemAccessRule(everyone, FileSystemRights.Modify, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            info.SetAccessControl(acl);
+        }
+        var emptyWas = Access(empty);
+        Assert.ThrowsAny<IOException>(() => new AppSessions(Path.Combine(temp.Path, "empty sessions"), empty, null, GitOptions()).Store.Key());
+        Assert.Equal(emptyWas, Access(empty));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(empty));
+
+        // Any right at all for anyone else, with no right to read among them: to write it, to remove it, to say who may use it, to take it over.
+        foreach (var right in new[] { FileSystemRights.WriteData, FileSystemRights.Delete, FileSystemRights.ChangePermissions, FileSystemRights.TakeOwnership, FileSystemRights.WriteAttributes })
+        {
+            var folder = Path.Combine(temp.Path, "host with a key others may " + right);
+            Directory.CreateDirectory(folder);
+            KeepToMyself(folder);
+            var file = Path.Combine(folder, "sessions.key");
+            File.WriteAllBytes(file, known);
+            var acl = new FileSecurity();
+            acl.SetAccessRuleProtection(true, false);
+            acl.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.FullControl, AccessControlType.Allow));
+            acl.AddAccessRule(new FileSystemAccessRule(everyone, right, AccessControlType.Allow));
+            new FileInfo(file).SetAccessControl(acl);
+            var was = Access(file);
+            var no = Assert.ThrowsAny<IOException>(() => new AppSessions(Path.Combine(temp.Path, "sessions " + right), folder, null, GitOptions()).Store.Key());
+            Assert.Contains("sessions.key", no.Message);
+            Assert.Equal(was, Access(file));
+        }
+    }
+
+    [BookingSampleFact]
+    public async Task While_the_key_is_not_taken_no_record_is_removed_and_the_key_is_said_as_the_reason()
+    {
+        var host = Host();
+        host.Store.Key();
+        // A record the host wrote, of a session whose folder is gone: with the key it is read and put away; without, it reads as junk that names nothing here.
+        const string id = "s-00000000000000e1";
+        host.Store.Write(new AppSessionRecord(id, "go-e1", null, host.Store.RootOf(id), AppSessionRecorded.Prepared, Environment.ProcessId, 0, null, null, null, null, null, [], DateTime.UtcNow));
+        var records = Path.Combine(host.Store.Host, "records");
+        var kept = Assert.Single(Directory.GetFiles(records, "s-*.json"));
+        var written = File.ReadAllText(kept);
+        var key = Path.Combine(host.Store.Host, "sessions.key");
+        OpenToOthers(key);
+        try
+        {
+            var later = Host();
+            var found = await later.RecoverAsync();
+            var one = Assert.Single(found);
+            said.WriteLine(one.Why);
+            Assert.Equal(AppRecovery.Quarantined, one.Action);
+            Assert.Contains("sessions.key", one.Why);
+            Assert.DoesNotContain("can't be read, or were not written", one.Why);
+            Assert.Equal(written, File.ReadAllText(Assert.Single(Directory.GetFiles(records, "s-*.json"))));
+            Assert.Empty(later.Store.Quarantined());
+        }
+        finally { KeepToMyself(key); }
+        // The key kept for this account alone again, as the person would after looking: the record is the host's, as it always was.
+        Assert.NotNull(Assert.Single(Host().Store.Records()).Record);
+        host.Store.Forget(id);
+    }
+
+    // ---------------------------------------------------------------- an argument's value, and what MSBuild fills in from items
+
+    [Fact]
+    public void A_value_is_looked_at_without_the_blanks_before_it_and_one_that_asks_for_items_or_their_details_is_refused()
+    {
+        var (root, copy) = (Path.Combine(temp.Path, "root"), Path.Combine(temp.Path, "root", "copy"));
+        Directory.CreateDirectory(Path.Combine(copy, "sub"));
+        var elsewhere = Path.Combine(temp.Path, "elsewhere", "x");
+        string Of(string argument) => AppSession.Outside(new AppCommand(Dotnet.Value.Name, [argument], Dotnet.Value.Digest), "It", root, copy)?.Reason ?? "allowed";
+        var rows = new (string Argument, string Expected)[]
+        {
+            // MSBuild takes the blanks and tabs before a value away: what is left is the path.
+            ("-p:OutDir= " + elsewhere, AppSessionReason.OutputOutsideRoot),
+            ("-p:OutDir=\t" + elsewhere, AppSessionReason.OutputOutsideRoot),
+            ("-p:OutDir= \t " + elsewhere, AppSessionReason.OutputOutsideRoot),
+            ("-p:A=1;OutDir=  " + elsewhere, AppSessionReason.OutputOutsideRoot),
+            ("-o: " + elsewhere, AppSessionReason.OutputOutsideRoot),
+            ("-p:OutDir= " + elsewhere[2..], AppSessionReason.OutputOutsideRoot),   // from the top of whatever drive
+            ("-p:OutDir= sub/../../../x", AppSessionReason.EscapingPath),
+            // A list of items turned into something else, and a detail of an item: filled in by the builder from the commit's own files.
+            ("-p:OutDir=@(Elsewhere)", AppSessionReason.Expansion),
+            ("-p:OutDir=@(Compile->'%(RootDir)out')", AppSessionReason.Expansion),
+            ("-p:OutDir=%(RootDir)out", AppSessionReason.Expansion),
+            ("-p:OutDir=\"@\"(Elsewhere)", AppSessionReason.Expansion),
+            // And what stays allowed.
+            ("-p:Label= fine", "allowed"),
+            ("-p:Mail=someone@example.test", "allowed"),
+            ("-p:OutDir= " + Path.Combine(copy, "sub", "out"), "allowed"),
+        };
+        var wrong = rows.Where(r => Of(r.Argument) != r.Expected).Select(r => $"{r.Argument}: {Of(r.Argument)}, and it is to be {r.Expected}").ToList();
+        Assert.True(wrong.Count == 0, string.Join("\n", wrong));
+    }
+
+    // ---------------------------------------------------------------- files a builder reads by itself, above the copy
+
+    [Fact]
+    public void A_file_a_builder_reads_by_itself_is_found_in_every_folder_above_the_copy()
+    {
+        var top = Path.Combine(temp.Path, "above");
+        var home = Path.Combine(top, "a person");
+        var copy = Path.Combine(home, "sessions", "s-1", "copy");
+        Directory.CreateDirectory(copy);
+        Assert.Null(AppSession.ReadAbove(copy, top, home));
+        var folders = new[] { Path.Combine(home, "sessions", "s-1"), Path.Combine(home, "sessions"), home, top };
+        var names = new[]
+        {
+            "Directory.Build.props", "Directory.Build.targets", "Directory.Build.rsp", "Directory.Packages.props", "global.json", "nuget.config", "NuGet.Config", "NUGET.CONFIG",
+            "directory.build.props", ".editorconfig", "package.json", "pnpm-workspace.yaml", "Cargo.toml", "go.work", "pyproject.toml",
+        };
+        var wrong = new List<string>();
+        foreach (var folder in folders)
+            foreach (var name in names)
+            {
+                var file = Path.Combine(folder, name);
+                File.WriteAllText(file, "");
+                if (!string.Equals(AppSession.ReadAbove(copy, top, home), file, StringComparison.OrdinalIgnoreCase)) wrong.Add($"{file}: {AppSession.ReadAbove(copy, top, home) ?? "nothing found"}");
+                File.Delete(file);
+            }
+        // A person's own settings for their tools, in their own folder: read by those tools wherever a build is, and not by going up from the copy. Anywhere else they are found.
+        foreach (var name in new[] { ".npmrc", ".yarnrc", ".yarnrc.yml", ".cargo" })
+        {
+            foreach (var folder in folders)
+            {
+                var path = Path.Combine(folder, name);
+                if (name == ".cargo") Directory.CreateDirectory(path); else File.WriteAllText(path, "");
+                var found = AppSession.ReadAbove(copy, top, home);
+                if (folder == home ? found != null : !string.Equals(found, path, StringComparison.OrdinalIgnoreCase)) wrong.Add($"{path}: {found ?? "nothing found"}");
+                if (name == ".cargo") Directory.Delete(path); else File.Delete(path);
+            }
+        }
+        // What is in the copy is the commit's own, and what is above the top is not looked at.
+        File.WriteAllText(Path.Combine(copy, "Directory.Build.props"), "");
+        File.WriteAllText(Path.Combine(temp.Path, "global.json"), "");
+        if (AppSession.ReadAbove(copy, top, home) is { } other) wrong.Add("in the copy, or above the top: " + other);
+        File.Delete(Path.Combine(temp.Path, "global.json"));
+        Assert.True(wrong.Count == 0, string.Join("\n", wrong));
+    }
+
+    [BookingSampleFact]
+    public async Task Nothing_is_built_or_started_while_a_file_a_builder_reads_by_itself_stands_above_the_copy()
+    {
+        var host = new AppSessions(Sessions, HostData, null, GitOptions()) { AboveTop = temp.Path };
+        Directory.CreateDirectory(host.Store.Folder);
+        // In the sessions' folder, which outlives every session (so one build could leave it for all that follow), and above it.
+        foreach (var (folder, name) in new[] { (host.Store.Folder, "Directory.Build.props"), (host.Store.Folder, "Directory.Build.rsp"), (temp.Path, "NuGet.Config"), (temp.Path, "global.json") })
+        {
+            var planted = Path.Combine(folder, name);
+            File.WriteAllText(planted, name.EndsWith(".json", StringComparison.Ordinal) ? "{}" : name.EndsWith(".rsp", StringComparison.Ordinal) ? "" : "<Project />");
+            try
+            {
+                var refused = await RefusedAsync(host, await RequestAsync());
+                Assert.Equal(AppSessionReason.ConfigAbove, refused.Reason);
+                Assert.Contains(planted, refused.Why);
+                Assert.True(refused.Build == null && refused.Launch == null, "Something was built or started with " + planted + " above the copy.");
+            }
+            finally { File.Delete(planted); }
+        }
+
+        // One that comes to be in the session's own folder after the build (as the build itself could put it there): the application is not started.
+        string? late = null;
+        var after = new AppSessions(Sessions, HostData, null, GitOptions())
+        {
+            AboveTop = temp.Path,
+            BeforeStart = s => File.WriteAllText(late = Path.Combine(host.Store.RootOf(s.SessionId), "Directory.Build.targets"), "<Project />"),
+        };
+        var notStarted = await RefusedAsync(after, await RequestAsync());
+        Assert.Equal(AppSessionReason.ConfigAbove, notStarted.Reason);
+        Assert.Contains(late!, notStarted.Why);
+        Assert.Null(notStarted.Launch);
+
+        // With nothing there, it runs.
+        var report = await RunAsync(host, await RequestAsync(), (_, _) => Task.CompletedTask);
+        Assert.True(report.Outcome == AppSessionOutcome.Ok, report.Why + report.BuildOutput);
+        NothingLeft(host, report);
+    }
+
+    // ---------------------------------------------------------------- what is set aside, and the person's word to release it
+
+    [Fact]
+    public void What_is_set_aside_is_released_on_the_persons_word_for_it_and_on_nothing_else()
+    {
+        var host = Host();
+        host.Store.Quarantine("port:5123", "s-00000000000000f1", "A test set it aside.");
+        host.Store.Quarantine("port:5124", "s-00000000000000f1", "A test set it aside.");
+        string[] Aside() => [.. host.Store.Quarantined().Select(q => q.Resource).Order(StringComparer.Ordinal)];
+
+        // With no word, a word for nothing in particular, a word for a go, or a word for something else that is set aside: nothing is released, said in words.
+        var forAGo = AppAttendance.ByPerson("a test", "go-1", new string('a', 40), "sha256:" + new string('e', 64));
+        foreach (var word in new[] { null, AppAttendance.ByPerson("a test"), forAGo, AppAttendance.ToRelease("a test", "port:5124") })
+        {
+            Assert.False(string.IsNullOrWhiteSpace(host.Release("port:5123", word)));
+            Assert.Equal(new[] { "port:5123", "port:5124" }, Aside());
+        }
+        // On their word for it, it is released; the word is good once, and for something that is set aside.
+        var theirs = AppAttendance.ToRelease("a test", "port:5123");
+        Assert.Null(host.Release("port:5123", theirs));
+        Assert.Equal(new[] { "port:5124" }, Aside());
+        host.Store.Quarantine("port:5123", "s-00000000000000f2", "A test set it aside again.");
+        Assert.NotNull(host.Release("port:5123", theirs));
+        Assert.Equal(new[] { "port:5123", "port:5124" }, Aside());
+        Assert.NotNull(host.Release("port:6000", AppAttendance.ToRelease("a test", "port:6000")));   // nothing is set aside under that
+
+        // Files among what is set aside that can't be read, one of them with nothing where the resource is named: the one thing set aside for them says which files they
+        // are, and the person's word for it, after looking, takes them away.
+        var folder = Path.Combine(host.Store.Host, "quarantine");
+        File.WriteAllText(Path.Combine(folder, "cut-short.json"), "{ \"resource\": \"port:7");
+        File.WriteAllText(Path.Combine(folder, "names-nothing.json"), "{ \"resource\": null, \"session\": \"s-1\", \"why\": \"x\", \"at\": \"2026-01-01T00:00:00Z\" }");
+        var unread = Assert.Single(host.Store.Quarantined(), q => q.Resource == AppSessionStore.UnreadableAside);
+        said.WriteLine(unread.Why);
+        Assert.Contains("cut-short.json", unread.Why);
+        Assert.Contains("names-nothing.json", unread.Why);
+        Assert.NotNull(host.Release(AppSessionStore.UnreadableAside, AppAttendance.ToRelease("a test", "port:5123")));
+        Assert.Null(host.Release(AppSessionStore.UnreadableAside, AppAttendance.ToRelease("a test", AppSessionStore.UnreadableAside)));
+        Assert.Equal(new[] { "port:5123", "port:5124" }, Aside());
+        Assert.False(File.Exists(Path.Combine(folder, "cut-short.json")) || File.Exists(Path.Combine(folder, "names-nothing.json")));
+    }
+
+    // ---------------------------------------------------------------- the count at its end, and names Windows keeps for devices
+
+    [Fact]
+    public void The_hosts_count_of_goes_stops_at_its_end_and_does_not_begin_again()
+    {
+        var host = Host();
+        host.Store.Key();
+        var path = Path.Combine(host.Store.Host, "goes.count");
+        File.WriteAllText(path, (long.MaxValue - 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal(long.MaxValue, Host().Store.NextGo());
+        foreach (var window in new[] { host, Host() })
+        {
+            var no = Assert.ThrowsAny<IOException>(() => window.Store.NextGo());
+            Assert.Contains("goes.count", no.Message);
+            Assert.Equal(long.MaxValue.ToString(System.Globalization.CultureInfo.InvariantCulture), File.ReadAllText(path));
+        }
+    }
+
+    // Names Windows keeps for devices, as a build can leave them: ordinary files when they are written out in full. Elsewhere they are names like any other.
+    [WindowsFact]
+    public void A_file_with_a_name_windows_keeps_for_a_device_is_listed_as_the_file_it_is()
+    {
+        const string whole = @"\\?\";
+        var copy = Path.Combine(temp.Path, "reserved names");
+        Directory.CreateDirectory(copy);
+        File.WriteAllText(Path.Combine(copy, "entry.dll"), "x");
+        var files = new (string Name, string Holds)[] { ("NUL.txt", "not the null device"), ("COM1", "not a port"), ("aux.log", "a log") };
+        foreach (var (name, holds) in files) File.WriteAllText(whole + Path.Combine(copy, name), holds);
+        try
+        {
+            var listed = AppBuildManifest.Listed(copy, "entry.dll", out var why, out var reason, CancellationToken.None);
+            Assert.True(listed != null, $"{reason}: {why}");
+            foreach (var (name, holds) in files)
+                Assert.Equal("sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(holds))), listed.Files.Single(f => f.Path == name).Digest);
+        }
+        finally { foreach (var (name, _) in files) File.Delete(whole + Path.Combine(copy, name)); }
+    }
+
+    // The way a read-only name is removed where Windows can't remove it as it is (before Windows 10 1809, or not on NTFS), asked for by itself: this Windows never needs it.
+    [WindowsFact]
+    public void Where_a_read_only_name_cant_be_removed_as_it_is_the_mark_is_put_back_on_the_file()
+    {
+        var theirs = Path.Combine(temp.Path, "somebody's own", "keep.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(theirs)!);
+        File.WriteAllText(theirs, "somebody's");
+        var second = Path.Combine(temp.Path, "a second name.txt");
+        using (var made = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /H \"{second}\" \"{theirs}\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!)
+        {
+            made.WaitForExit();
+            Assert.Equal(0, made.ExitCode);
+        }
+        File.SetAttributes(theirs, FileAttributes.ReadOnly | FileAttributes.Hidden);
+        try
+        {
+            Assert.True(AppSessionNative.RemoveNameAndPutMarksBack(second));
+            Assert.False(File.Exists(second));
+            Assert.Equal((FileAttributes.ReadOnly | FileAttributes.Hidden, "somebody's"), (File.GetAttributes(theirs) & (FileAttributes.ReadOnly | FileAttributes.Hidden), File.ReadAllText(theirs)));
+        }
+        finally { File.SetAttributes(theirs, FileAttributes.Normal); }
+    }
+}

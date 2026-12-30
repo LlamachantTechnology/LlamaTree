@@ -1676,6 +1676,7 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
                 OperatingSystem.IsWindows() ? AppProcessGroup.Job : AppProcessGroup.ProcessGroup, decoy.Port, [], DateTime.UtcNow);
         void Forge(AppSessionRecord record)
         {
+            host.Store.Key();   // the host has made its own folder, for this account alone, as it does when it is first used: what follows is put into it by hand
             Directory.CreateDirectory(Path.GetDirectoryName(host.Store.RecordOf(record.SessionId))!);
             File.WriteAllText(host.Store.RecordOf(record.SessionId), record.ToText());
         }
@@ -1721,6 +1722,7 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
     {
         var host = Host();
         var records = Path.GetDirectoryName(host.Store.RecordOf("s-x"))!;
+        host.Store.Key();   // the host has made its own folder, for this account alone, as it does when it is first used: what follows is put into it by hand
         Directory.CreateDirectory(records);
         for (var i = 0; i < 50; i++) File.WriteAllText(Path.Combine(records, $"s-{i:x16}.json"), i % 2 == 0 ? "junk" : $$"""{"schema":1,"session":"s-{{i:x16}}","pid":{{Environment.ProcessId}}}""");
         // One of them has a folder where a session's would be: something may be in it, so it stays for a person to look at.

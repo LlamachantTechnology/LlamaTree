@@ -127,6 +127,12 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
     /// <summary>For a test: told when a stop has had its turn, after whatever was being prepared, built or started when it was asked for, and is about to put the session away.</summary>
     internal Action<AppSession>? StopTurn { get; init; }
 
+    /// <summary>For a test: the folder at which the look above a copy for files a builder reads by itself ends, in place of the top of the drive.</summary>
+    internal string? AboveTop { get; init; }
+
+    /// <summary>The person says that what was set aside under <paramref name="resource"/> may be used again. Why it was not released; null when it was.</summary>
+    public string? Release(string resource, AppAttendance? by) => "Nothing is released yet.";
+
     /// <summary>For a test: told as a session is about to become prepared, everything for it done.</summary>
     internal Action<AppSession>? Preparing { get; init; }
 

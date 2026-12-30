@@ -75,6 +75,8 @@ internal static class AppSessionReason
     public const string Expansion = "expansion", SharedBuildChanged = "sharedBuildChanged", NotAttended = "notAttended", CopyDiffers = "copyDiffers", ListTimeout = "listTimeout";
     /// <summary>The repository has an object that stands in for another (a replace ref, a graft); the copy holds more files than are listed; something in the copy is not a file, a folder or a link; the port the go was given can't be had on this computer.</summary>
     public const string StandIn = "standIn", TooManyFiles = "tooManyFiles", SpecialFile = "specialFile", PortUnavailable = "portUnavailable";
+    /// <summary>A file a builder reads by itself was found in a folder above the copy, where the host put none.</summary>
+    public const string ConfigAbove = "configAbove";
     public const string PrepareTimeout = "prepareTimeout", LeaseTimeout = "leaseTimeout", NotLoopback = "notLoopback", ExecutableChanged = "executableChanged";
     // ---- unavailable ----
     public const string CopyFailed = "copyFailed", ExecutableMissing = "executableMissing", PortTaken = "portTaken", NoProcessGroup = "noProcessGroup";
@@ -200,6 +202,9 @@ internal sealed class AppAttendance
 
     /// <summary>A word given for nothing in particular. No session takes it: it says only where something was said, and is kept for what shows that.</summary>
     public static AppAttendance ByPerson(string surface) => new(surface, null, null, null);
+
+    /// <summary>For the person's own controls only: their word that what was set aside under <paramref name="resource"/> may be used again, after they looked.</summary>
+    public static AppAttendance ToRelease(string surface, string resource) => new(surface, null, null, null);
 
     /// <summary>
     /// For the person's own controls only: the handler of a click, a key or a typed command of the person's, for
@@ -840,6 +845,9 @@ internal sealed partial class AppSession : IAsyncDisposable
     /// (<see cref="AppSessionEnvironment"/>): only a profile whose command turns those off ("-noAutoResponse", a
     /// "--configfile" in the session's folder) closes them, and only as far as the builder honours it.</para>
     /// </remarks>
+    /// <summary>The first file a builder reads by itself that is found in a folder above <paramref name="copy"/>, up to <paramref name="top"/> or the top of the drive; null when there is none.</summary>
+    internal static string? ReadAbove(string copy, string? top = null, string? home = null) => null;
+
     internal static (string Reason, string Why)? Outside(AppCommand filled, string what, string root, string copy, string? also = null)
     {
         bool Within(string full) => OriginPaths.Inside(full, root) || also != null && OriginPaths.Inside(full, also);
