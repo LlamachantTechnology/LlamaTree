@@ -432,6 +432,63 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
 
     // ---------------------------------------------------------------- 7: a reader while a writer saves
 
+    /// <summary>The journal's file and the copy before it, open as a reader has them: sharing everything, which on Windows still keeps the one from being replaced by a move and the other's name from being used again while it is open.</summary>
+    private static IDisposable[] HeldAsAReaderHolds(EngineeringJournal journal) =>
+    [
+        new FileStream(journal.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete),
+        new FileStream(journal.Path + ".bak", FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete),
+    ];
+
+    [Fact]
+    public async Task A_save_waits_out_a_reader_that_has_the_files_open_for_a_moment()
+    {
+        using var temp = new TempFolder();
+        var journal = Open(temp);
+        Ok(journal.Cursor("page", 1, "first"));
+        Ok(journal.Cursor("page", 2, "second"));   // now there is a copy before it too
+
+        // Another window is in the middle of reading both files, and is done a third of a second later.
+        var held = HeldAsAReaderHolds(journal);
+        var let = Task.Delay(300).ContinueWith(_ => { foreach (var h in held) h.Dispose(); });
+        var saved = journal.Cursor("page", 3, "third");
+        await let;
+
+        Ok(saved);
+        var view = Open(temp).Read();
+        Assert.Equal((null, null, 3L, "third"), (view.Problem, view.State.Recovered, view.State.Cursor("page")!.Sequence, view.State.Cursor("page")!.Value));
+        // The copy is the journal as it was before this save, whole, and nothing half written is left.
+        Assert.Contains("second", File.ReadAllText(journal.Path + ".bak"));
+        Assert.DoesNotContain(Directory.GetFiles(journal.Folder), f => f.EndsWith(".tmp"));
+    }
+
+    // Only Windows keeps a file that is open from being replaced; elsewhere the save above goes through at once, and this is reported as not run.
+    [WindowsFact]
+    public void A_save_that_is_kept_out_all_along_says_so_after_a_while_and_leaves_the_journal_as_it_was()
+    {
+        using var temp = new TempFolder();
+        var journal = Open(temp);
+        Ok(journal.Cursor("page", 1, "first"));
+        Ok(journal.Cursor("page", 2, "second"));
+        var (before, copy) = (File.ReadAllBytes(journal.Path), File.ReadAllBytes(journal.Path + ".bak"));
+
+        var held = HeldAsAReaderHolds(journal);
+        var started = Stopwatch.GetTimestamp();
+        var refused = journal.Cursor("page", 3, "third");
+        var took = Stopwatch.GetElapsedTime(started);
+        foreach (var h in held) h.Dispose();
+
+        // Not at the first refusal, and not for ever: it waited as long as a save waits (two seconds), and then said it wasn't saved.
+        Assert.False(refused.Ok);
+        Assert.Contains(refused.Code, new[] { JournalCode.Denied, JournalCode.NotSaved });
+        Assert.InRange(took, TimeSpan.FromSeconds(1.5), TimeSpan.FromSeconds(20));
+        output.WriteLine($"refused as {refused.Code} after {took.TotalMilliseconds:0} ms: {refused.Message}");
+        // Neither file is changed, lost or half written, and the next save goes through.
+        Assert.Equal((before, copy), (File.ReadAllBytes(journal.Path), File.ReadAllBytes(journal.Path + ".bak")));
+        Assert.Equal(2, Open(temp).Read().State.Cursor("page")!.Sequence);
+        Ok(journal.Cursor("page", 3, "third"));
+        Assert.Null(Open(temp).Read().State.Recovered);
+    }
+
     [Fact]
     public async Task Reading_while_another_window_saves_gives_the_journal_before_the_change_or_after_it()
     {
