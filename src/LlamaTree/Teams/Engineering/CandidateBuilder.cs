@@ -42,7 +42,7 @@ internal static partial class CandidateBuilder
 
     private const string Zero = "0000000000000000000000000000000000000000";
 
-    private static readonly IReadOnlyDictionary<string, string?> Identity = new Dictionary<string, string?>
+    internal static readonly IReadOnlyDictionary<string, string?> Identity = new Dictionary<string, string?>
     {
         ["GIT_AUTHOR_NAME"] = "LlamaTree", ["GIT_AUTHOR_EMAIL"] = "llamatree@localhost",
         ["GIT_COMMITTER_NAME"] = "LlamaTree", ["GIT_COMMITTER_EMAIL"] = "llamatree@localhost",
@@ -249,7 +249,8 @@ internal static partial class CandidateBuilder
     /// history holds every piece. Nothing is checked out and no ref is moved: keep the result with
     /// <see cref="RetainAsync"/> before relying on it.
     /// </summary>
-    public static async Task<Candidate> CombineAsync(string repo, IReadOnlyList<string> tips, TimeSpan? timeout = null)
+    /// <param name="message">What a merge made here says of itself, where it is not a run's own candidate; null for that.</param>
+    public static async Task<Candidate> CombineAsync(string repo, IReadOnlyList<string> tips, TimeSpan? timeout = null, string? message = null)
     {
         Candidate Not(CombineStatus status, string error, IReadOnlyList<string>? used = null) => new(status, null, null, used ?? [], [], Error: error);
         var all = tips.Distinct(StringComparer.Ordinal).ToList();
@@ -279,7 +280,7 @@ internal static partial class CandidateBuilder
             switch (merge.ExitCode)
             {
                 case 0 when IsSha(lines[0]):
-                    var made = await GitService.RunAsync(repo, ["commit-tree", "--no-gpg-sign", lines[0], "-p", commit, "-p", next, "-m", "LlamaTree engineering run: combined"], environment: Identity);
+                    var made = await GitService.RunAsync(repo, ["commit-tree", "--no-gpg-sign", lines[0], "-p", commit, "-p", next, "-m", message ?? "LlamaTree engineering run: combined"], environment: Identity);
                     if (!made.Ok || !IsSha(made.Text.Trim())) return Not(CombineStatus.Failed, "Git couldn't record the combined commit: " + made.Error.Trim(), used);
                     commit = made.Text.Trim();
                     break;

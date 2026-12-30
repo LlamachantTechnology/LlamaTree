@@ -228,8 +228,17 @@ internal static class EngineeringLandings
     /// checked out in <paramref name="folder"/> as it is now, with the evidence of the checks run for it (none when the
     /// branch hasn't moved: the result was checked as it is). Never throws for what Git or the checks do.
     /// </summary>
-    public static async Task<(EngineeringLanding Landing, List<EngineeringEvidence> Evidence)> PrepareAsync(
-        EngineeringRun run, string candidate, string folder, CheckRunner checks, string id, DateTime now, CancellationToken ct = default, Func<Task>? checkedOnce = null)
+    public static Task<(EngineeringLanding Landing, List<EngineeringEvidence> Evidence)> PrepareAsync(
+        EngineeringRun run, string candidate, string folder, CheckRunner checks, string id, DateTime now, CancellationToken ct = default, Func<Task>? checkedOnce = null) =>
+        PrepareAtAsync(run, candidate, () => WhereAsync(folder, ct), checks, id, now, ct, checkedOnce);
+
+    /// <summary>
+    /// <see cref="PrepareAsync"/> for a target that is given and not read from a folder: <paramref name="target"/> says,
+    /// each time it is asked, the commit the target is at and the branch that is (null for what can't be read). It is
+    /// asked when a round begins and again once that round's checks are in, exactly as the folder is.
+    /// </summary>
+    public static async Task<(EngineeringLanding Landing, List<EngineeringEvidence> Evidence)> PrepareAtAsync(
+        EngineeringRun run, string candidate, Func<Task<(string? Tip, string? Branch)>> target, CheckRunner checks, string id, DateTime now, CancellationToken ct = default, Func<Task>? checkedOnce = null)
     {
         var landing = new EngineeringLanding { Id = id, At = now };
         var evidence = new List<EngineeringEvidence>();
@@ -240,7 +249,7 @@ internal static class EngineeringLandings
         }
 
         var verifier = new Verifier(checks);
-        Task<(string? Tip, string? Branch)> WhereAsync() => EngineeringLandings.WhereAsync(folder, ct);
+        Task<(string? Tip, string? Branch)> WhereAsync() => target();
         async Task<string?> TreeAsync(string commit) =>
             await GitService.RunAsync(run.RepoIdentity, ["rev-parse", "--verify", "-q", "--end-of-options", commit + "^{tree}"], ct: ct) is { Ok: true } t && t.Text.Trim().Length >= 40 ? t.Text.Trim() : null;
 
