@@ -676,7 +676,7 @@ public class EngineeringApplicationSpecSixthReviewTests
             var whole = AppSecrets.Shown(text);
             Assert.StartsWith($"(not shown #1, {text.Length} characters", whole);
             var shown = AppSecrets.Shown(new JsonObject { ["body"] = new JsonObject { ["note"] = text, ["password"] = text } }.ToJsonString());
-            Assert.Contains($"(not shown #1, {text.Length} characters", shown);
+            Assert.Contains($", {text.Length} characters", shown);   // the password, whole; what is under "note" is shown, but for what in it reads as a parameter by a secret's name
             Assert.True(took.Elapsed < limit, $"Shown of {what} took {took.Elapsed}");
             took.Restart();
             _ = unkeepable.Invoke(null, [spec, text, text]);

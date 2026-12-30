@@ -454,7 +454,8 @@ internal static partial class AppSecrets
     private const RegexOptions Linear = RegexOptions.CultureInvariant | RegexOptions.NonBacktracking;
 
     /// <summary>One form: what it is called, how it is found, and (where the pattern alone would take a word for one) what else has to hold of what was found.</summary>
-    private sealed record Shape(string Kind, Regex Pattern, Func<string, Match, bool>? Holds = null);
+    /// <param name="With">What the text as a whole has to hold besides: asked once of a text, before the pattern, and not once for each thing found.</param>
+    private sealed record Shape(string Kind, Regex Pattern, Func<string, Match, bool>? Holds = null, Regex? With = null);
 
     private const string Issued = "a token a provider issued, by how it begins and how long it is", Block = "a private key, as a key block";
 
@@ -463,6 +464,12 @@ internal static partial class AppSecrets
     // What says where a database is. A user's name beside a password says no such thing ("user=ada;password=…" is a form's text, and masked by its name).
     private const string ServerKey = "(?:Server|Data Source|Host|Addr|Address|Network Address|Initial Catalog|Database|DSN)";
 
+    private static readonly Regex SaysFor = new(@"[?&](?:sv|se|sp|sr|X-Amz-Credential|X-Amz-Expires)=", Linear);
+
+    // How long a look takes. Every pattern here that is run over a text a stranger wrote is of the kind that takes time in proportion to the text and
+    // no more (Linear: no backtracking, so no time limit is needed and none can run out); what is not (Placeholder, and the patterns for names) is run
+    // from the start of a text only, over one piece of it, or over a name of 200 characters at most; and what is asked of each thing found is asked of that thing, never of the whole text again. The journal's list is asked through IsIssued, which
+    // answers "issued" where it could not look through a text in its time, and never through its pattern, which throws there.
     private static readonly Shape[] Shapes =
     [
         // Numbers on both sides of the colon are a time ("meet://12:30@noon"), and up to five digits after it a port ("proto://host:8080@room"): neither is a name and its password.
@@ -474,7 +481,7 @@ internal static partial class AppSecrets
         new("a connection string with its password or key", new(@"(?:^|[;=\s""'])\s*(?:Password|Pwd)\s*=\s*(?<pw>[^;]+);(?:[^;]*;)*\s*" + ServerKey + @"\s*=", Linear | RegexOptions.IgnoreCase), Said),
         new("a connection string with its password or key", new(@"jdbc:[A-Za-z0-9]+:\S*[;?&](?:password|pwd)=(?<pw>[^;&\s]+)", Linear | RegexOptions.IgnoreCase), Said),
         // A signature in an address is a credential where the address says for how long or for what it holds, as a storage service's and a cloud's signed addresses do; "sig=" alone is any application's parameter.
-        new("an address signed for whoever holds it", new(@"[?&](?:sig|X-Amz-Signature)=[A-Za-z0-9%+/=_\-]{20,}", Linear), (text, _) => Regex.IsMatch(text, @"[?&](?:sv|se|sp|sr|X-Amz-Credential|X-Amz-Expires)=", RegexOptions.CultureInvariant)),
+        new("an address signed for whoever holds it", new(@"[?&](?:sig|X-Amz-Signature)=[A-Za-z0-9%+/=_\-]{20,}", Linear), With: SaysFor),
         // A token, not a long word with a year in it: digits and letters change places several times, or it is written with a token's own signs.
         new("what a request is authorized by", new(@"\b[Bb]earer\s+(?<v>[A-Za-z0-9._~+/=\-]{24,})", Linear), (_, m) => Mixed(m.Groups["v"].Value)),
         new("what a request is authorized by", new(@"^\s*[Tt]oken\s+(?<v>[A-Za-z0-9._~+/=\-]{30,})\s*$", Linear)),
@@ -533,8 +540,11 @@ internal static partial class AppSecrets
         }
         if (JournalSecrets.IsIssued(text)) return Issued;
         foreach (var shape in Shapes)
+        {
+            if (shape.With != null && !shape.With.IsMatch(text)) continue;
             for (var m = shape.Pattern.Match(text); m.Success; m = m.NextMatch())
                 if (shape.Holds == null || shape.Holds(text, m)) return shape.Kind;
+        }
         return null;
     }
 
