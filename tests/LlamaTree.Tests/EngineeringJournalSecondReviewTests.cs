@@ -136,7 +136,7 @@ public sealed class SubstFactAttribute : FactAttribute
 public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
 {
     private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(30);
-    private static readonly JournalWrite Person = new(ReferenceActor.Person, null);
+    private static readonly JournalWrite Person = JournalWrite.ByPerson(Me);
     private static readonly JournalWrite Host = new(ReferenceActor.Host, null);
 
     private static JournalLease Taken(JournalAnswer answer) => Ok(answer).Lease!;
@@ -258,6 +258,13 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Refused(JournalCode.PausedByPerson, journal.Watch(link, WatchState.Watching, PrPolicy.Observe, how: reader));
         Refused(JournalCode.PausedByPerson, journal.Watch(link, WatchState.Paused, PrPolicy.Observe, "GitHub could not be reached.", reader));
         Assert.Equal(1, journal.Read().State.Cursor("page")!.Sequence);
+        // Nor is it for the holder to leave the watch unsaid (third review): a cursor that is the watch's by its name is refused
+        // under the lease alone, and so is stopping the watch, which would make the person's pause LlamaTree's stop.
+        var counter = "github.watch." + key.Replace(':', '.');
+        Refused(JournalCode.PausedByPerson, journal.Cursor(counter, 1, "v1 1 0 -", reader with { Watch = null }));
+        Refused(JournalCode.PausedByPerson, journal.Watch(link, WatchState.Stopped, PrPolicy.Observe, "The pull request was closed.", reader with { Watch = null }));
+        Assert.Equal((WatchState.Paused, ReferenceActor.Person), (journal.Read().State.Watch(key)!.State, journal.Read().State.Watch(key)!.By));
+        Assert.Null(journal.Read().State.Cursor(counter));
         // Its lease is its own still, for whatever else it watches: a renewal that names no watch goes through.
         Ok(journal.Renew(lease));
 
@@ -318,7 +325,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         var run = Planned();
         var (first, second) = (Invocation(run), Invocation(run, "reservation-app-2", "invocation-2", go: 2));
         foreach (var go in new[] { first, second }) Ok(journal.ReserveInvocation(go));
-        Ok(journal.BeginInvocation(first.Reservation));
+        Ok(journal.BeginInvocation(first.Reservation, Send(journal)));
         Ok(journal.EndInvocation(first.Reservation, InvocationState.Interrupted, why: "The desktop was locked."));
         Ok(journal.Forget(AppInvocation.Record, first.Reservation));
         Assert.Equal(run.RunId, Assert.Single(journal.Read().State.Forgotten).Run);
@@ -326,7 +333,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
 
         // While a go of the run is still to end, the run isn't over.
         Refused(JournalCode.WrongState, journal.ForgetRun(run.RunId));
-        Ok(journal.BeginInvocation(second.Reservation));
+        Ok(journal.BeginInvocation(second.Reservation, Send(journal)));
         Ok(journal.EndInvocation(second.Reservation, InvocationState.Interrupted, why: "The desktop was locked."));
 
         // The run is over, and whoever knows that says so: nothing of its goes is kept, ended or remembered.
@@ -395,10 +402,10 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Refused(JournalCode.Forgotten, journal.Prepare(push with { OperationId = "old-0" }));
 
         // The way out is the person's, with a reason, and it says what is given up.
-        Refused(JournalCode.PersonOnly, journal.ClearForgotten(ActionIntent.Record, "Housekeeping.", Host));
-        Refused(JournalCode.Invalid, journal.ClearForgotten(ActionIntent.Record, " ", Person));
-        Refused(JournalCode.Invalid, journal.ClearForgotten("cursor", "Housekeeping.", Person));
-        var cleared = Ok(journal.ClearForgotten(ActionIntent.Record, "Every branch these were pushed to is merged and deleted.", Person));
+        Refused(JournalCode.PersonOnly, journal.ClearForgotten(ActionIntent.Record, "Housekeeping.", null!));
+        Refused(JournalCode.Invalid, journal.ClearForgotten(ActionIntent.Record, " ", Me));
+        Refused(JournalCode.Invalid, journal.ClearForgotten("cursor", "Housekeeping.", Me));
+        var cleared = Ok(journal.ClearForgotten(ActionIntent.Record, "Every branch these were pushed to is merged and deleted.", Me));
         Assert.Contains(JournalState.MaxGone.ToString(), cleared.Message);
         Assert.Contains("again", cleared.Message);
         var state = journal.Read().State;
@@ -452,23 +459,23 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         var journal = Open(temp);
         var push = FactFixtures.PushIntent();
         Ok(journal.Prepare(push));
-        Ok(journal.Dispatching(push.OperationId));   // and LlamaTree closed: the token is gone with it, and whether the push left isn't known
+        Ok(journal.Dispatching(push.OperationId, Send(journal)));   // and LlamaTree closed: the token is gone with it, and whether the push left isn't known
         Refused(JournalCode.NotDispatcher, journal.Settle(push.OperationId, DispatchStatus.Failed, hostAnswer: "500 error"));
-        Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId));
+        Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId, Send(journal)));
 
         // Only the person gives it up, saying why. It is then neither failed nor confirmed: it is the person's word that nothing more is done.
-        Refused(JournalCode.PersonOnly, journal.Abandon(push.OperationId, "It will not arrive.", Host));
-        Refused(JournalCode.Invalid, journal.Abandon(push.OperationId, " ", Person));
-        Refused(JournalCode.Unknown, journal.Abandon("no-such-operation", "It will not arrive.", Person));
-        Ok(journal.Abandon(push.OperationId, "The branch was deleted by hand, so this push will never be seen.", Person));
+        Refused(JournalCode.PersonOnly, journal.Abandon(push.OperationId, "It will not arrive.", null!));
+        Refused(JournalCode.Invalid, journal.Abandon(push.OperationId, " ", Me));
+        Refused(JournalCode.Unknown, journal.Abandon("no-such-operation", "It will not arrive.", Me));
+        Ok(journal.Abandon(push.OperationId, "The branch was deleted by hand, so this push will never be seen.", Me));
         var state = journal.Read().State;
         Assert.Equal((JournalStanding.AbandonedByPerson, DispatchStatus.Unknown), (state.StatusOf(push.OperationId), state.Action(push.OperationId)!.Status));
         Assert.Equal("The branch was deleted by hand, so this push will never be seen.", state.Sent.Single().Abandoned);
         Assert.Empty(state.Unfinished());
-        Assert.True(Ok(journal.Abandon(push.OperationId, "The branch was deleted by hand, so this push will never be seen.", Person)).Replayed);
+        Assert.True(Ok(journal.Abandon(push.OperationId, "The branch was deleted by hand, so this push will never be seen.", Me)).Replayed);
 
         // It is still never sent again, and still not failed on anyone's say-so.
-        Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId));
+        Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId, Send(journal)));
         Refused(JournalCode.NotDispatcher, journal.Settle(push.OperationId, DispatchStatus.Failed, token: new string('0', 32), hostAnswer: "500 error"));
         // And if the host turns out to hold it after all, what was read back confirms it.
         Ok(journal.Settle(push.OperationId, DispatchStatus.Confirmed, Seen(push)));
@@ -483,14 +490,14 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         var push = FactFixtures.PushIntent();
         Ok(journal.Prepare(push));
         // Kept and never noted as sent: nothing on the host depends on it, so it is withdrawn, by anyone, not given up.
-        Refused(JournalCode.WrongState, journal.Abandon(push.OperationId, "It will not arrive.", Person));
+        Refused(JournalCode.WrongState, journal.Abandon(push.OperationId, "It will not arrive.", Me));
 
         // Brought back from the copy, a kept and unsent action is unknown, with no dispatcher there ever was a token for.
         Ok(journal.Cursor("page", 1, "first"));
         LoseTheLastChange(journal);
         Assert.Equal(DispatchStatus.Unknown, journal.Read().State.Action(push.OperationId)!.Status);
         Refused(JournalCode.WrongState, journal.Forget(ActionIntent.Record, push.OperationId));   // not settled
-        Ok(journal.Abandon(push.OperationId, "Nothing was pushed: the branch is as it was.", Person));
+        Ok(journal.Abandon(push.OperationId, "Nothing was pushed: the branch is as it was.", Me));
         Assert.Equal(JournalStanding.AbandonedByPerson, journal.Read().State.StatusOf(push.OperationId));
         Ok(journal.Forget(ActionIntent.Record, push.OperationId));
         Refused(JournalCode.Forgotten, journal.Prepare(push));
@@ -506,6 +513,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Directory.CreateDirectory(Path.Combine(repo, ".git", "worktrees", "wt"));
         File.WriteAllText(Path.Combine(repo, ".git", "worktrees", "wt", "commondir"), "../..\n");
         var worktree = Directory.CreateDirectory(Path.Combine(temp.Path, "wt")).FullName;
+        File.WriteAllText(Path.Combine(repo, ".git", "worktrees", "wt", "gitdir"), Path.Combine(worktree, ".git") + "\n");   // Git's note that names the worktree back
         var dotGit = Path.Combine(worktree, ".git");
         File.WriteAllText(dotGit, "gitdir: " + Path.Combine(repo, ".git", "worktrees", "wt").Replace('\\', '/') + "\n");
         var key = EngineeringJournal.ProjectKey(repo);
@@ -574,7 +582,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Ok(journal.Renew(lease));
 
         // Nothing begins: not the repair the copy still calls reserved.
-        Refused(JournalCode.Recovering, journal.BeginRepair(repair.IntentId, lease));
+        Refused(JournalCode.Recovering, Watching(journal).BeginRepair(repair.IntentId, lease));
         // The run that holds it says it was stopped, and that is what it then is.
         Ok(journal.Reconcile([Linked(repair, RepairOutcome.Stopped)]));
         Assert.Equal(RepairOutcome.Stopped, journal.Read().State.Repair(repair.IntentId)!.Outcome);
@@ -585,14 +593,14 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Ok(journal.Reserve(next));
         Ok(journal.ReserveInvocation(go));
         Ok(journal.Prepare(again));
-        Refused(JournalCode.Recovering, journal.BeginRepair(next.IntentId, lease));
-        Refused(JournalCode.Recovering, journal.BeginInvocation(go.Reservation));
-        Assert.Contains("Acknowledge", Refused(JournalCode.Recovering, journal.Dispatching(again.OperationId)).Message);
+        Refused(JournalCode.Recovering, Watching(journal).BeginRepair(next.IntentId, lease));
+        Refused(JournalCode.Recovering, journal.BeginInvocation(go.Reservation, Send(journal)));
+        Assert.Contains("Acknowledge", Refused(JournalCode.Recovering, journal.Dispatching(again.OperationId, Send(journal))).Message);
 
-        Ok(journal.Acknowledge(Person));
-        Ok(journal.BeginRepair(next.IntentId, lease));
-        Ok(journal.BeginInvocation(go.Reservation));
-        Ok(journal.Dispatching(again.OperationId));
+        Ok(journal.Acknowledge(Me));
+        Ok(Watching(journal).BeginRepair(next.IntentId, lease));
+        Ok(journal.BeginInvocation(go.Reservation, Send(journal)));
+        Ok(journal.Dispatching(again.OperationId, Send(journal)));
     }
 
     // ---------------------------------------------------------------- 6: a save that fails loses nothing
@@ -625,18 +633,28 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void Where_the_file_system_cannot_replace_the_copy_is_put_in_place_only_after_the_file_is()
+    public void Where_the_file_system_cannot_replace_the_copy_is_never_two_changes_behind_the_file()
     {
         using var temp = new TempFolder();
         var (journal, files, main, copy) = TwoSaves(temp);
         files.OnReplace = (_, _, _) => new IOException("The request is not supported.", SeamFiles.NotSupported);
+        long Revision(string path) => FactFixtures.Whole(JournalState.Read(File.ReadAllText(path))).Revision;
 
-        // The move of the new file fails: the copy before is still the copy before, and nothing is left lying.
-        files.OnMove = (from, _) => from.EndsWith(".tmp") ? new IOException("There is not enough space on the disk.", SeamFiles.DiskFull) : null;
+        // The copy can't be given its name: the save fails with the file and the copy before it as they were, and nothing is left lying.
+        // (Third review: the file used to be put in place first, and a copy then refused its name was left two changes behind it.)
+        files.OnMove = (_, to) => to.EndsWith(".bak") ? new IOException("There is not enough space on the disk.", SeamFiles.DiskFull) : null;
         Refused(JournalCode.NotSaved, journal.Cursor("page", 3, "third"));
         Assert.Equal(main, File.ReadAllBytes(journal.Path));
         Assert.Equal(copy, File.ReadAllBytes(journal.Path + ".bak"));
         Assert.Equal(["journal.json", "journal.json.bak", "journal.lock"], Names(journal));
+
+        // The move of the new file fails: the file is as it was, and the copy is that same file, whole. Nothing is left lying.
+        files.OnMove = (from, _) => from.EndsWith(".tmp") ? new IOException("There is not enough space on the disk.", SeamFiles.DiskFull) : null;
+        Refused(JournalCode.NotSaved, journal.Cursor("page", 3, "third"));
+        Assert.Equal(main, File.ReadAllBytes(journal.Path));
+        Assert.Equal(main, File.ReadAllBytes(journal.Path + ".bak"));
+        Assert.Equal(["journal.json", "journal.json.bak", "journal.lock"], Names(journal));
+        Assert.Null(Open(temp).Read().State.Recovered);   // a copy that is the file itself is no loss
 
         // It goes through: the file is the new one, the copy the one before it.
         files.OnMove = null;
@@ -651,6 +669,15 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Ok(journal.Cursor("page", 5, "fifth"));
         Assert.Equal(tried, files.Replaces);
         Assert.Null(Open(temp).Read().State.Recovered);
+
+        // So the copy is one change behind the file at most, and what is recovered from it goes on from a revision the lost file never had.
+        var last = Revision(journal.Path);
+        Assert.Equal(last - 1, Revision(journal.Path + ".bak"));
+        var whole = File.ReadAllBytes(journal.Path);
+        File.WriteAllBytes(journal.Path, whole[..(whole.Length / 2)]);
+        var recovered = Open(temp).Read().State;
+        Assert.NotNull(recovered.Recovered);
+        Assert.True(recovered.Revision > last);
     }
 
     [Fact]
@@ -853,7 +880,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         var words = "GitHub said: " + secret;
         Assert.True(JournalSecrets.InWords(words));
         Ok(journal.Prepare(push));
-        var sent = Ok(journal.Dispatching(push.OperationId));
+        var sent = Ok(journal.Dispatching(push.OperationId, Send(journal)));
         Ok(journal.ReserveInvocation(Invocation(run)));
 
         foreach (var refused in new[]
@@ -861,9 +888,9 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
                      journal.Watch(link, WatchState.Paused, PrPolicy.Observe, words),
                      journal.Settle(push.OperationId, DispatchStatus.Failed, token: sent.Token, hostAnswer: secret),
                      journal.EndInvocation("reservation-app-1", InvocationState.Interrupted, why: words),
-                     journal.Abandon(push.OperationId, words, Person),
-                     journal.ClearForgotten(ActionIntent.Record, words, Person),
-                     journal.StartAfresh(words),
+                     journal.Abandon(push.OperationId, words, Me),
+                     journal.ClearForgotten(ActionIntent.Record, words, Me),
+                     journal.StartAfresh(words, Me),
                  })
         {
             Refused(JournalCode.Sensitive, refused);
@@ -880,7 +907,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         var (link, push, run) = (FactFixtures.Link(), FactFixtures.PushIntent(), Planned());
         var longer = string.Join(' ', Enumerable.Repeat("word", 101));   // 504 characters
         Ok(journal.Prepare(push));
-        var sent = Ok(journal.Dispatching(push.OperationId));
+        var sent = Ok(journal.Dispatching(push.OperationId, Send(journal)));
         Ok(journal.ReserveInvocation(Invocation(run)));
 
         Refused(JournalCode.Invalid, journal.Watch(link, WatchState.Paused, PrPolicy.Observe, "First line.\nSecond line."));

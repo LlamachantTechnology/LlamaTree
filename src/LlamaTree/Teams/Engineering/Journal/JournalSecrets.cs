@@ -36,6 +36,9 @@ internal static partial class JournalSecrets
     /// </summary>
     public static bool InWords(string? text) => text != null && (In(text) || Runs().IsMatch(text));
 
+    /// <summary>A shape only as yet (third review): whether a text looks like a path or has the account's name in it. Says no.</summary>
+    public static bool Personal(string? text, bool account = false, string? name = null) => false;
+
     public static bool In(string? text) => text != null && (RecordRedaction.Tokens(text) != text || Shapes().IsMatch(text));
 
     /// <summary>Whether any text anywhere in <paramref name="node"/> has such a shape.</summary>

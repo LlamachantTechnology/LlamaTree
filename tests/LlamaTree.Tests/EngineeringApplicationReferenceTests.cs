@@ -192,18 +192,18 @@ public class EngineeringApplicationReferenceTests(ITestOutputHelper output)
         Refused(JournalCode.Invalid, journal.ReserveInvocation(wanted with { Reservation = "reservation-app-3", InvocationId = "invocation-3", State = InvocationState.Started }));
 
         Refused(JournalCode.WrongState, journal.EndInvocation(wanted.Reservation, InvocationState.Finished, "app-evidence-1", FactFixtures.Evidence().Fingerprint));   // not before it was started
-        Ok(journal.BeginInvocation(wanted.Reservation));
+        Ok(journal.BeginInvocation(wanted.Reservation, Send(journal)));
         // Being told once is the only leave to start it: asked again, by anyone, the answer is never "go on".
-        Refused(JournalCode.WrongState, journal.BeginInvocation(wanted.Reservation));
-        Refused(JournalCode.WrongState, Open(temp).BeginInvocation(wanted.Reservation, new JournalWrite("host", "begin-1")));
-        Refused(JournalCode.Unknown, journal.BeginInvocation("reservation-app-2"));
+        Refused(JournalCode.WrongState, journal.BeginInvocation(wanted.Reservation, Send(journal)));
+        Refused(JournalCode.WrongState, Open(temp).BeginInvocation(wanted.Reservation, Send(journal) with { Actor = "host", RequestId = "begin-1" }));
+        Refused(JournalCode.Unknown, journal.BeginInvocation("reservation-app-2", Send(journal)));
         Assert.Equal(JournalNext.MarkInterrupted, journal.Read().State.Unfinished().Single().Next);
 
         Refused(JournalCode.Invalid, journal.EndInvocation(wanted.Reservation, InvocationState.Finished));                              // finished names its evidence
         Refused(JournalCode.Invalid, journal.EndInvocation(wanted.Reservation, InvocationState.Interrupted));                           // interrupted says why
         Ok(journal.EndInvocation(wanted.Reservation, InvocationState.Finished, "app-evidence-1", FactFixtures.Evidence().Fingerprint));
         Refused(JournalCode.WrongState, journal.EndInvocation(wanted.Reservation, InvocationState.Interrupted, why: "It was stopped."));
-        Refused(JournalCode.WrongState, journal.BeginInvocation(wanted.Reservation));
+        Refused(JournalCode.WrongState, journal.BeginInvocation(wanted.Reservation, Send(journal)));
         Assert.Empty(journal.Read().State.Unfinished());
 
         // Another go at the same need is a reservation of its own, with the next number: asked for, never made by itself.
@@ -236,7 +236,7 @@ public class EngineeringApplicationReferenceTests(ITestOutputHelper output)
         var go = journal.Read().State.Invocation(reserved.Subject!)!;
         if (go.State == InvocationState.Reserved)
         {
-            if (!journal.BeginInvocation(go.Reservation).Ok) return;
+            if (!journal.BeginInvocation(go.Reservation, Send(journal)).Ok) return;
             var seen = driver.Run(go, run.Run.RunId);
             Ok(journal.EndInvocation(go.Reservation, InvocationState.Finished, seen.EvidenceId, seen.Fingerprint));
             go = journal.Read().State.Invocation(go.Reservation)!;
@@ -354,7 +354,7 @@ public class EngineeringApplicationReferenceTests(ITestOutputHelper output)
             // The driver was started, and LlamaTree closed before it ended.
             var journal = Open(temp);
             Ok(journal.ReserveInvocation(Invocation(before.Run)));
-            Ok(journal.BeginInvocation("reservation-app-1"));
+            Ok(journal.BeginInvocation("reservation-app-1", Send(journal)));
         }
 
         await using var run = await ReopenAsync(store, "run1");

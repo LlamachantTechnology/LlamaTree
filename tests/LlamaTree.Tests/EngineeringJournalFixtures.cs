@@ -255,6 +255,32 @@ internal static class Journals
             null, go, InvocationState.Reserved, null, null, null);
     }
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, JournalWrite> Senders = new();
+
+    /// <summary>The journal, with the fixtures' pull request watched in it (kept by the person, with leave to publish repairs): what a repair's child is started for.</summary>
+    public static EngineeringJournal Watching(EngineeringJournal journal)
+    {
+        Send(journal);
+        return journal;
+    }
+
+    /// <summary>
+    /// What leave to send, or to start a driver's go, is asked with in a test that is about something else: a lease
+    /// taken once for the journal's folder, and the fixtures' pull request, which the person has watched. The same
+    /// for every window on that folder, as one holder would have it.
+    /// </summary>
+    public static JournalWrite Send(EngineeringJournal window) => Senders.GetOrAdd(window.Folder, folder =>
+    {
+        // Through a journal of its own on the same folder, with nothing of the test's in its way (a clock, files made to fail).
+        var journal = new EngineeringJournal(Path.GetDirectoryName(Path.GetDirectoryName(folder)!)!, Path.GetFileName(folder));
+        Ok(journal.Watch(FactFixtures.Link(), WatchState.Watching, PrPolicy.PublishRepairs, how: JournalWrite.ByPerson(Me)));
+        var lease = Ok(journal.Acquire("sender", "sender-1", TimeSpan.FromSeconds(EngineeringJournal.MaxLeaseSeconds))).Lease!;
+        return new JournalWrite(Under: lease, Watch: FactFixtures.Link().Fingerprint);
+    });
+
+    /// <summary>The person, acting in the window: what a test has in place of a click.</summary>
+    public static readonly JournalPerson Me = JournalPerson.AtControls("a test");
+
     /// <summary>The run kept under <paramref name="id"/>, as LlamaTree finds it when it starts again.</summary>
     public static async Task<EngineeringCoordinator> ReopenAsync(EngineeringStore store, string id, Func<EngineeringRun, Task>? save = null)
     {

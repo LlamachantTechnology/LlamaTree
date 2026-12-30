@@ -207,7 +207,7 @@ public class EngineeringGitHubReferenceTests(ITestOutputHelper output)
             }
             var lease = Ok(taken).Lease!;
             await SendAsync(new LinkChild("link-child-" + intent.IntentId, ReferenceActor.Host, Child(intent with { Outcome = RepairOutcome.Reserved })));
-            Assert.Equal(intent.ChildRunId, Ok(journal.BeginRepair(intent.IntentId, lease)).Subject);
+            Assert.Equal(intent.ChildRunId, Ok(Watching(journal).BeginRepair(intent.IntentId, lease)).Subject);
             // Told to: and the first thing done is to look for the run with the id reserved for the child, which whoever was told before may have made.
             var child = store.Load().Runs.SingleOrDefault(r => r.RunId == intent.ChildRunId);
             if (child == null)
@@ -313,7 +313,7 @@ public class EngineeringGitHubReferenceTests(ITestOutputHelper output)
         var next = JournalNext.Of(kept);
         if (next == JournalNext.Send)
         {
-            if (!journal.Dispatching(kept.OperationId).Ok) return;   // someone else has it, or the note couldn't be kept: then nothing is sent
+            if (!journal.Dispatching(kept.OperationId, Send(journal)).Ok) return;   // someone else has it, or the note couldn't be kept: then nothing is sent
             try { remote.Push(kept); }
             catch (IOException) { /* no answer came: what the host holds is the only thing that says */ }
             next = JournalNext.ReadBack;
@@ -378,6 +378,6 @@ public class EngineeringGitHubReferenceTests(ITestOutputHelper output)
         Assert.Equal((1, DispatchStatus.Confirmed, push.Commit), (remote.Sends, end.Status, end.Receipt!.Value));
         // Another window that prepares the very same operation is told it is there, and has nothing to send.
         Assert.True(Ok(Open(temp).Prepare(push)).Replayed);
-        Refused(JournalCode.WrongState, Open(temp).Dispatching(push.OperationId));
+        Refused(JournalCode.WrongState, Open(temp).Dispatching(push.OperationId, Send(Open(temp))));
     }
 }

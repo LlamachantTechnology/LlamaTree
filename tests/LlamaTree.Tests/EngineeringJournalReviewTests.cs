@@ -18,7 +18,7 @@ namespace LlamaTree.Tests;
 public class EngineeringJournalReviewTests(ITestOutputHelper output)
 {
     private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(30);
-    private static readonly JournalWrite Person = new(ReferenceActor.Person, null);
+    private static readonly JournalWrite Person = JournalWrite.ByPerson(Me);
 
     private static JournalLease Taken(JournalAnswer answer) => Ok(answer).Lease!;
 
@@ -170,6 +170,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Directory.CreateDirectory(worktree);
         Directory.CreateDirectory(admin);
         File.WriteAllText(Path.Combine(admin, "commondir"), "../..\n");
+        File.WriteAllText(Path.Combine(admin, "gitdir"), Path.Combine(worktree, ".git") + "\n");   // Git's note that names the worktree back
         File.WriteAllText(Path.Combine(worktree, ".git"), "gitdir: " + admin.Replace('\\', '/') + "\n");
         Assert.Equal(key, EngineeringJournal.ProjectKey(worktree));
 
@@ -192,20 +193,20 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
 
         // An action: kept, sent, confirmed, forgotten. The same operation is not kept a second time, so nobody is told to send it again.
         Ok(journal.Prepare(push));
-        Ok(journal.Dispatching(push.OperationId));
+        Ok(journal.Dispatching(push.OperationId, Send(journal)));
         Ok(journal.Settle(push.OperationId, DispatchStatus.Confirmed, Seen(push)));
         Ok(journal.Forget(ActionIntent.Record, push.OperationId));
         // (Since the second review an action and a repair are remembered by a mark, which no longer says what each ended as, or under which id a request was kept.)
         var gone = Refused(JournalCode.Forgotten, journal.Prepare(push));
         Assert.Contains("settled and forgotten", gone.Message);
         Refused(JournalCode.Conflict, journal.Prepare(push with { Commit = push.Expected[0].Value }));
-        Assert.False(journal.Dispatching(push.OperationId).Ok);
+        Assert.False(journal.Dispatching(push.OperationId, Send(journal)).Ok);
         Assert.Empty(journal.Read().State.Actions);
 
         // A repair: reserved, started, repaired, forgotten. The same request is not reserved again, under its own ids or new ones.
         var lease = Taken(journal.Acquire("repairs", "window-a", Ttl));
         Ok(journal.Reserve(repair));
-        Ok(journal.BeginRepair(repair.IntentId, lease));
+        Ok(Watching(journal).BeginRepair(repair.IntentId, lease));
         Ok(journal.Repair(repair.IntentId, RepairOutcome.Repaired));
         Ok(journal.Forget(RepairIntent.Record, repair.IntentId));
         Refused(JournalCode.Forgotten, journal.Reserve(repair));
@@ -219,7 +220,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
 
         // A driver's go: the same need is not reserved, and so not run, again.
         Ok(journal.ReserveInvocation(go));
-        Ok(journal.BeginInvocation(go.Reservation));
+        Ok(journal.BeginInvocation(go.Reservation, Send(journal)));
         Ok(journal.EndInvocation(go.Reservation, InvocationState.Interrupted, why: "The desktop was locked."));
         Ok(journal.Forget(AppInvocation.Record, go.Reservation));
         Refused(JournalCode.Forgotten, journal.ReserveInvocation(go with { Reservation = "reservation-app-2", InvocationId = "invocation-2" }));
@@ -281,7 +282,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         var tries = await Task.WhenAll(windows.Select((w, i) => Task.Run(() =>
         {
             var got = w.Acquire("repairs", "window-" + i, Ttl);
-            return got.Ok ? (Lease: got.Lease, Answer: w.BeginRepair(repair.IntentId, got.Lease!)) : (Lease: (JournalLease?)null, Answer: got);
+            return got.Ok ? (Lease: got.Lease, Answer: Watching(w).BeginRepair(repair.IntentId, got.Lease!)) : (Lease: (JournalLease?)null, Answer: got);
         })));
         var yes = Assert.Single(tries, t => t.Answer.Ok);
         Assert.Equal(repair.ChildRunId, yes.Answer.Subject);
@@ -289,12 +290,12 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         var (holder, lease) = (windows[Array.IndexOf(tries, yes)], yes.Lease!);
 
         // And the holder itself is told once, however many of its own deliveries ask at once.
-        var more = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() => holder.BeginRepair(repair.IntentId, lease))));
+        var more = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() => Watching(holder).BeginRepair(repair.IntentId, lease))));
         Assert.All(more, m => Refused(JournalCode.WrongState, m));
         // Under some other lease it is nobody's to start.
         var elsewhere = Taken(holder.Acquire("something-else", lease.Holder, Ttl));
-        Refused(JournalCode.WrongState, holder.BeginRepair(repair.IntentId, elsewhere));
-        Refused(JournalCode.Unknown, holder.BeginRepair("no-such-intent", lease));
+        Refused(JournalCode.WrongState, Watching(holder).BeginRepair(repair.IntentId, elsewhere));
+        Refused(JournalCode.Unknown, Watching(holder).BeginRepair("no-such-intent", lease));
 
         // Everyone can read who was told, and that the child has not been seen yet.
         var start = windows[0].Read().State.Start(repair.IntentId)!;
@@ -311,7 +312,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         var repair = FactFixtures.Intent();
         Ok(first.Reserve(repair));
         var gone = Taken(first.Acquire("repairs", "window-1", Ttl));
-        Ok(first.BeginRepair(repair.IntentId, gone));
+        Ok(Watching(first).BeginRepair(repair.IntentId, gone));
         // The first window ends here: whether it made the child run, nothing in the journal says.
 
         // While its lease lasts nobody else is told anything.
@@ -319,11 +320,11 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         clock.Pass(Ttl);
         var next = Taken(second.Acquire("repairs", "window-2", Ttl));
         // The one that holds the lease now is told, once: it looks for the run with the id reserved for the child, and makes it only if there is none.
-        var leave = Ok(second.BeginRepair(repair.IntentId, next));
+        var leave = Ok(Watching(second).BeginRepair(repair.IntentId, next));
         Assert.Equal(repair.ChildRunId, leave.Subject);
-        Refused(JournalCode.WrongState, second.BeginRepair(repair.IntentId, next));
+        Refused(JournalCode.WrongState, Watching(second).BeginRepair(repair.IntentId, next));
         // The one that ended wakes up after all: it is told nothing, and can say nothing.
-        Refused(JournalCode.LeaseLost, first.BeginRepair(repair.IntentId, gone));
+        Refused(JournalCode.LeaseLost, Watching(first).BeginRepair(repair.IntentId, gone));
         Refused(JournalCode.LeaseLost, first.RepairChildSeen(repair.IntentId, gone));
 
         // The child is there (found or made): said by the one that was told, and from then on nobody is told again.
@@ -334,7 +335,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Ok(second.Release(next));
         clock.Pass(Ttl);
         var later = Taken(third.Acquire("repairs", "window-3", Ttl));
-        Refused(JournalCode.WrongState, third.BeginRepair(repair.IntentId, later));
+        Refused(JournalCode.WrongState, Watching(third).BeginRepair(repair.IntentId, later));
         Refused(JournalCode.WrongState, third.RepairChildSeen(repair.IntentId, later));
     }
 
@@ -347,7 +348,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         var (dispatcher, reader) = (Open(temp, new JournalClock(T0)), Open(temp, new JournalClock(T0)));
         var push = FactFixtures.PushIntent();
         Ok(dispatcher.Prepare(push));
-        var leave = Ok(dispatcher.Dispatching(push.OperationId));
+        var leave = Ok(dispatcher.Dispatching(push.OperationId, Send(dispatcher)));
         Assert.Matches("^[a-f0-9]{32}$", leave.Token);
         Assert.DoesNotContain(leave.Token!, File.ReadAllText(dispatcher.Path));   // what proves who was told is not left lying in the file
 
@@ -365,7 +366,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         // The dispatcher alone says the host refused, and only with what the host answered.
         var second = push with { OperationId = "operation-2" };
         Ok(dispatcher.Prepare(second));
-        var token = Ok(dispatcher.Dispatching(second.OperationId)).Token;
+        var token = Ok(dispatcher.Dispatching(second.OperationId, Send(dispatcher))).Token;
         Refused(JournalCode.Invalid, dispatcher.Settle(second.OperationId, DispatchStatus.Failed, token: token));
         Ok(dispatcher.Settle(second.OperationId, DispatchStatus.Failed, token: token, hostAnswer: "422: the branch is protected"));
         var failed = dispatcher.Read().State;
@@ -382,7 +383,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Refused(JournalCode.WrongState, reader.Settle(third.OperationId, DispatchStatus.Unknown));
         Ok(reader.Settle(third.OperationId, DispatchStatus.Denied));
         Refused(JournalCode.WrongState, reader.Settle(third.OperationId, DispatchStatus.Confirmed, Seen(third)));
-        Refused(JournalCode.WrongState, reader.Dispatching(third.OperationId));
+        Refused(JournalCode.WrongState, reader.Dispatching(third.OperationId, Send(reader)));
     }
 
     // ---------------------------------------------------------------- 5: what a recovery lost
@@ -429,10 +430,17 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
 
         // Nothing is reserved before the runs were asked what they hold: not even something unrelated.
         Assert.Contains("Reconcile", Refused(JournalCode.Recovering, journal.Reserve(unrelated)).Message);
-        Refused(JournalCode.Recovering, journal.Acknowledge(Person));
+        Refused(JournalCode.Recovering, journal.Acknowledge(Me));
         // Nothing unattended goes on by itself: only the person sets a watch going again.
         Refused(JournalCode.PersonOnly, journal.Watch(link, WatchState.Watching, PrPolicy.PublishRepairs));
         Refused(JournalCode.PersonOnly, journal.Watch(link, WatchState.Watching, PrPolicy.Observe, how: new JournalWrite(ReferenceActor.Host, "resume-1")));
+        // Nor does whoever reads for it go on meanwhile: every write for the held watch is refused, under a lease as without one.
+        var reader = Taken(journal.Acquire("watch", "window-a", Ttl));
+        Refused(JournalCode.PersonOnly, journal.Renew(reader, link.Fingerprint));
+        Refused(JournalCode.PersonOnly, journal.Cursor("page", 2, "second", new JournalWrite(Under: reader, Watch: link.Fingerprint)));
+        // And "the runs hold no repairs" is not taken from whoever asks (third review): the journal stays as it is.
+        Refused(JournalCode.PersonOnly, journal.Reconcile([]));
+        Assert.True(journal.Read().State.Unreconciled);
         Ok(journal.Watch(link, WatchState.Stopped, PrPolicy.Observe, "The pull request was closed."));   // stopping it is anyone's
 
         Ok(journal.Reconcile([Linked(lost), Linked(ended, RepairOutcome.Repaired)]));
@@ -447,10 +455,10 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
 
         // That it was recovered stays said until the person has seen it.
         Assert.NotNull(journal.Read().State.Recovered);
-        Refused(JournalCode.PersonOnly, journal.Acknowledge(new JournalWrite(ReferenceActor.Host, null)));
-        Ok(journal.Acknowledge(Person));
+        Refused(JournalCode.PersonOnly, journal.Acknowledge(null!));
+        Ok(journal.Acknowledge(Me));
         Assert.Null(journal.Read().State.Recovered);
-        Assert.True(Ok(journal.Acknowledge(Person)).Replayed);
+        Assert.True(Ok(journal.Acknowledge(Me)).Replayed);
         Ok(journal.Watch(link, WatchState.Watching, PrPolicy.Observe, how: Person));
     }
 
@@ -465,7 +473,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         var push = FactFixtures.PushIntent();
         Ok(journal.Prepare(push));
         var older = File.ReadAllBytes(journal.Path);   // revision 1: kept, and not sent
-        Ok(journal.Dispatching(push.OperationId));      // revision 2
+        Ok(journal.Dispatching(push.OperationId, Send(journal)));      // revision 2
         Ok(journal.Cursor("page", 1, "first"));         // revision 3, with revision 2 as the copy before it
         // The file is put back as it was at revision 1 (a restore, a sync, a second machine): whole, with a digest that holds.
         File.WriteAllBytes(journal.Path, older);
@@ -476,10 +484,13 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Assert.True(view.State.Revision > 3);
         Assert.Equal(DispatchStatus.Unknown, view.State.Action(push.OperationId)!.Status);
         // It was sent. Nobody is told to send it again: not while the recovery is neither looked into nor seen, and not after.
-        Refused(JournalCode.Recovering, Open(temp, clock).Dispatching(push.OperationId));
-        Ok(journal.Reconcile([]));
-        Ok(journal.Acknowledge(Person));
-        Refused(JournalCode.WrongState, Open(temp, clock).Dispatching(push.OperationId));
+        // (Asked for the watch, the answer is that the recovery holds that watch; asked under the lease alone, that the journal is recovering.)
+        Refused(JournalCode.PersonOnly, Open(temp, clock).Dispatching(push.OperationId, Send(Open(temp, clock))));
+        Refused(JournalCode.Recovering, Open(temp, clock).Dispatching(push.OperationId, Send(Open(temp, clock)) with { Watch = null }));
+        Refused(JournalCode.PersonOnly, journal.Reconcile([]));   // that no run holds a repair is the person's to say (third review)
+        Ok(journal.Reconcile([], noRepairs: Me));
+        Ok(journal.Acknowledge(Me));
+        Refused(JournalCode.WrongState, Open(temp, clock).Dispatching(push.OperationId, Send(Open(temp, clock)) with { Watch = null }));
         Assert.Single(Directory.GetFiles(journal.Folder, EngineeringJournal.FileName + ".corrupt-*"));
     }
 

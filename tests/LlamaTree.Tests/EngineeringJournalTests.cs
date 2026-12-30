@@ -32,14 +32,14 @@ public class EngineeringJournalTests
 
         var (link, repair, push) = (FactFixtures.Link(), FactFixtures.Intent(), FactFixtures.PushIntent());
         Ok(journal.Watch(link, WatchState.Watching, PrPolicy.Observe));
-        Ok(journal.Cursor("checks:" + link.Fingerprint, 3, "W/\"0815\""));
+        Ok(journal.Cursor("checks:pr12", 3, "W/\"0815\""));
         Assert.Equal(repair.IntentId, Ok(journal.Reserve(repair)).Subject);
         Assert.Equal(push.OperationId, Ok(journal.Prepare(push)).Subject);
 
         var state = Open(temp).Read().State;   // another window, or LlamaTree started again
         Assert.Equal(4, state.Revision);
         Assert.Equal((WatchState.Watching, PrPolicy.Observe, link.Fingerprint), (state.Watch(link.Fingerprint)!.State, state.Watch(link.Fingerprint)!.Policy, state.Watches.Single().Link.Fingerprint));
-        Assert.Equal((3L, "W/\"0815\""), (state.Cursor("checks:" + link.Fingerprint)!.Sequence, state.Cursor("checks:" + link.Fingerprint)!.Value));
+        Assert.Equal((3L, "W/\"0815\""), (state.Cursor("checks:pr12")!.Sequence, state.Cursor("checks:pr12")!.Value));
         Assert.Equal(repair.Fingerprint, state.Repair(repair.IntentId)!.Fingerprint);
         Assert.Equal(push.Fingerprint, state.Action(push.OperationId)!.Fingerprint);
 
@@ -124,7 +124,7 @@ public class EngineeringJournalTests
         Assert.Null(journal.Read().State.Repair(FactFixtures.Intent().IntentId));
 
         // Someone else's request with the same id is their own.
-        Assert.False(Ok(journal.Cursor("page", 2, "second", new JournalWrite("person", "request-1"))).Replayed);
+        Assert.False(Ok(journal.Cursor("page", 2, "second", JournalWrite.ByPerson(Me, "request-1"))).Replayed);
         // What was asked is kept as a digest: the journal doesn't hold the request's own words a second time.
         var receipt = journal.Read().State.Receipts[0];
         Assert.Equal(("host", "request-1"), (receipt.Actor, receipt.RequestId));
@@ -137,9 +137,10 @@ public class EngineeringJournalTests
     public async Task Two_windows_changing_the_journal_at_once_are_answered_in_turn_and_lose_nothing()
     {
         using var temp = new TempFolder();
-        var windows = new[] { Open(temp), Open(temp) };
+        // Two windows of this process, and one as another process has the files: only the lock on the file itself between them.
+        var windows = new[] { Open(temp), Open(temp), Open(temp, files: new OtherProcessFiles()) };
 
-        var answers = await Task.WhenAll(Enumerable.Range(0, 40).Select(i => Task.Run(() => windows[i % 2].Cursor("cursor-" + i, 1, "value-" + i))));
+        var answers = await Task.WhenAll(Enumerable.Range(0, 40).Select(i => Task.Run(() => windows[i % 3].Cursor("cursor-" + i, 1, "value-" + i))));
 
         Assert.All(answers, a => Ok(a));
         Assert.Equal(Enumerable.Range(1, 40).Select(i => (long)i), answers.Select(a => a.Revision).Order());   // each its own revision, none twice
@@ -173,7 +174,8 @@ public class EngineeringJournalTests
         Ok(Open(temp).Prepare(push));
         var windows = new[] { Open(temp), Open(temp, files: new OtherProcessFiles()) };
 
-        var answers = await Task.WhenAll(Enumerable.Range(0, 10).Select(i => Task.Run(() => windows[i % 2].Dispatching(push.OperationId, new JournalWrite("host", "send-1")))));
+        var how = Send(windows[0]) with { Actor = "host", RequestId = "send-1" };
+        var answers = await Task.WhenAll(Enumerable.Range(0, 10).Select(i => Task.Run(() => windows[i % 2].Dispatching(push.OperationId, how))));
 
         // Being told once is the only leave there is to send: a second asking, even the same request again, is never answered "go on".
         Assert.Single(answers, a => a.Ok);
@@ -264,7 +266,8 @@ public class EngineeringJournalTests
         var theirs = Taken(b.Acquire("watch", "window-b", Ttl));
         Assert.Equal(3, theirs.Epoch);
 
-        // Not renewed for its whole length, it is anyone's.
+        // Not renewed for its whole length, it is anyone's who watched it that long.
+        Refused(JournalCode.LeaseHeld, a.Acquire("watch", "window-a", Ttl));
         clock.Pass(Ttl);
         Assert.Equal(4, Taken(a.Acquire("watch", "window-a", Ttl)).Epoch);
     }
@@ -278,7 +281,8 @@ public class EngineeringJournalTests
         var old = Taken(stale.Acquire("watch", "worker-1", Ttl));
         Ok(stale.Cursor("page", 1, "first", new JournalWrite(Under: old)));
 
-        // The first worker stalls past its time, and a second takes the lease.
+        // The first worker stalls past its time, and a second, which watched it all that time, takes the lease.
+        Refused(JournalCode.LeaseHeld, current.Acquire("watch", "worker-2", Ttl));
         clock.Pass(Ttl + TimeSpan.FromSeconds(1));
         var taken = Taken(current.Acquire("watch", "worker-2", Ttl));
         Ok(current.Cursor("page", 2, "second", new JournalWrite(Under: taken)));
@@ -318,8 +322,8 @@ public class EngineeringJournalTests
         clock.Pass(TimeSpan.FromSeconds(20));
         Refused(JournalCode.LeaseHeld, b.Acquire("watch", "window-b", Ttl));
 
-        // The holder goes quiet. Thirty seconds later, by the count of time passed and whatever the time of day says, the lease is free.
-        clock.Pass(TimeSpan.FromSeconds(9));
+        // The holder goes quiet. Thirty seconds after it was last seen alive, by the count of time passed and whatever the time of day says, the lease is free.
+        clock.Pass(TimeSpan.FromSeconds(29));
         Refused(JournalCode.LeaseHeld, b.Acquire("watch", "window-b", Ttl));
         clock.Pass(TimeSpan.FromSeconds(1));
         var theirs = Taken(b.Acquire("watch", "window-b", Ttl));
@@ -351,10 +355,15 @@ public class EngineeringJournalTests
         // The clock jumps a week ahead. Ten seconds ago its holder renewed it: by the time passed, it is not due.
         clock.Set(clock.Wall.AddDays(7));
         Refused(JournalCode.LeaseHeld, b.Acquire("watch", "window-b", Ttl));
+        // Nor for a window that opens only now and never saw the lease: the time of day, a week on, is all it has, and it is not gone by.
+        var unseen = Open(temp, clock);
+        Refused(JournalCode.LeaseHeld, unseen.Acquire("watch", "window-c", Ttl));
         mine = Taken(a.Renew(mine));
+        Refused(JournalCode.LeaseHeld, b.Acquire("watch", "window-b", Ttl));   // seen renewed once more
         clock.Pass(TimeSpan.FromSeconds(29));
         Refused(JournalCode.LeaseHeld, b.Acquire("watch", "window-b", Ttl));
 
+        Refused(JournalCode.LeaseHeld, unseen.Acquire("watch", "window-c", Ttl));
         // Whatever the clock did, a holder that was fenced out stays out: the second takes it only once it really went quiet.
         clock.Pass(TimeSpan.FromSeconds(1));
         Taken(b.Acquire("watch", "window-b", Ttl));
@@ -368,11 +377,15 @@ public class EngineeringJournalTests
         var clock = new JournalClock(T0);
         var left = Taken(Open(temp, clock).Acquire("watch", "process-1", Ttl));
 
-        // LlamaTree starts again: a new process, which never saw the lease being renewed and has only the time of day to go by.
+        // LlamaTree starts again, later than the lease lasts: a new process, which never saw the lease being renewed.
+        // The time of day is not what it goes by (third review): it takes the lease once it has itself watched it for its whole length.
+        clock.Pass(TimeSpan.FromSeconds(31));
+        var again = Open(temp, clock);
+        Refused(JournalCode.LeaseHeld, again.Acquire("watch", "process-2", Ttl));
         clock.Pass(TimeSpan.FromSeconds(29));
-        Refused(JournalCode.LeaseHeld, Open(temp, clock).Acquire("watch", "process-2", Ttl));
+        Refused(JournalCode.LeaseHeld, again.Acquire("watch", "process-2", Ttl));
         clock.Pass(TimeSpan.FromSeconds(1));
-        var taken = Taken(Open(temp, clock).Acquire("watch", "process-2", Ttl));
+        var taken = Taken(again.Acquire("watch", "process-2", Ttl));
         Assert.Equal(left.Epoch + 1, taken.Epoch);
 
         // A length that is no length, or one nobody could wait out, is not a lease.
@@ -403,7 +416,7 @@ public class EngineeringJournalTests
         foreach (var refused in new[]
                  {
                      journal.Cursor("page", 3, "third"), journal.Reserve(FactFixtures.Intent()), journal.Prepare(FactFixtures.PushIntent()), journal.Acquire("watch", "window-a", Ttl),
-                     journal.Watch(FactFixtures.Link(), WatchState.Watching, PrPolicy.Observe), journal.StartAfresh("try to write over it"),
+                     journal.Watch(FactFixtures.Link(), WatchState.Watching, PrPolicy.Observe), journal.StartAfresh("try to write over it", Me),
                  })
             Assert.Contains("newer LlamaTree", Refused(JournalCode.Newer, refused).Message);
         Assert.Equal(newer, File.ReadAllText(journal.Path));
@@ -480,6 +493,28 @@ public class EngineeringJournalTests
     }
 
     [Fact]
+    public void A_journal_changed_by_hand_with_its_digest_made_again_is_not_the_file_that_was_last_seen()
+    {
+        using var temp = new TempFolder();
+        var (journal, _) = Filled(temp, new JournalClock(T0));
+        var before = FactFixtures.Whole(JournalState.Read(File.ReadAllText(journal.Path)));
+        // Whoever edits it knows how the digest is made: where a reading got to is changed, and the digest made again over the result.
+        var edited = JsonNode.Parse(File.ReadAllText(journal.Path))!.AsObject();
+        edited["cursors"]![0]!["value"] = "changed by hand";
+        edited.Remove("digest");
+        edited["digest"] = LlamaTree.Teams.Engineering.Facts.Canonical.Digest(JournalState.Kind, edited);
+        File.WriteAllText(journal.Path, edited.ToJsonString());
+        Assert.Null(JournalState.Read(File.ReadAllText(journal.Path)).Problem);   // by itself the file is whole: the digest holds
+
+        // What says it is not the journal is outside the folder: it was last seen at this revision as another file.
+        var state = journal.Read().State;
+        Assert.Contains("not the file that was written then", state.Recovered);
+        Assert.Equal(DispatchStatus.Unknown, state.Action(FactFixtures.PushIntent().OperationId)!.Status);   // nothing in it is taken as it stands
+        Assert.True(state.Unreconciled && state.AfreshAt != null);
+        Assert.True(state.Revision > before.Revision);
+    }
+
+    [Fact]
     public void With_no_copy_that_can_be_read_nothing_is_written_until_someone_says_to_start_afresh()
     {
         using var temp = new TempFolder();
@@ -497,7 +532,7 @@ public class EngineeringJournalTests
         Assert.Equal("not a journal", File.ReadAllText(journal.Path + ".bak"));
 
         // A person says to. Both files are kept under other names, and the new journal says what happened.
-        var afresh = Ok(journal.StartAfresh("Both copies were damaged by a full disk."));
+        var afresh = Ok(journal.StartAfresh("Both copies were damaged by a full disk.", Me));
         var state = journal.Read().State;
         Assert.Equal((afresh.Revision, 0, 0), (state.Revision, state.Actions.Count, state.Repairs.Count));
         Assert.Contains("full disk", state.Recovered);
@@ -613,7 +648,7 @@ public class EngineeringJournalTests
         Refused(JournalCode.Sensitive, journal.Watch(FactFixtures.Link(), WatchState.Paused, PrPolicy.Observe, "The token " + token + " was refused."));
         Refused(JournalCode.Sensitive, journal.Cursor("page", 2, "second", new JournalWrite("host", token)));
         Refused(JournalCode.Sensitive, journal.Acquire("watch", token, Ttl));
-        Refused(JournalCode.Sensitive, journal.StartAfresh("because of " + token));
+        Refused(JournalCode.Sensitive, journal.StartAfresh("because of " + token, Me));
 
         Assert.Equal(1, journal.Read().State.Revision);
         foreach (var file in Directory.GetFiles(journal.Folder)) Assert.DoesNotContain(token, File.ReadAllText(file));
@@ -675,22 +710,22 @@ public class EngineeringJournalTests
         var push = FactFixtures.PushIntent();
         var seen = new RemoteReceipt(RemoteWhat.Ref, push.Destination.Ref!, push.Commit!, T0);
 
-        Refused(JournalCode.Unknown, journal.Dispatching(push.OperationId));               // nothing is sent that wasn't kept first
+        Refused(JournalCode.Unknown, journal.Dispatching(push.OperationId, Send(journal)));               // nothing is sent that wasn't kept first
         Ok(journal.Prepare(push));
         Assert.Equal(JournalNext.Send, JournalNext.Of(journal.Read().State.Action(push.OperationId)!));
         Refused(JournalCode.WrongState, journal.Settle(push.OperationId, DispatchStatus.Confirmed, seen));   // nor confirmed before it was sent
         Assert.True(Ok(journal.Prepare(push)).Replayed);                                    // kept again, it is the one that is kept
         Refused(JournalCode.Conflict, journal.Prepare(push with { Commit = push.Expected[0].Value }));       // the same id for another commit is another action
 
-        Ok(journal.Dispatching(push.OperationId));
-        Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId));
+        Ok(journal.Dispatching(push.OperationId, Send(journal)));
+        Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId, Send(journal)));
         Assert.Equal(JournalNext.ReadBack, JournalNext.Of(journal.Read().State.Action(push.OperationId)!));
         Assert.True(Ok(journal.Prepare(push)).Replayed);                                    // found again after a restart: still sent, not "kept and never sent"
         Assert.Equal(DispatchStatus.Dispatched, journal.Read().State.Action(push.OperationId)!.Status);
 
         // What the host holds doesn't say: unknown, which is never a reason to send again, and can still be confirmed once it is seen.
         Ok(journal.Settle(push.OperationId, DispatchStatus.Unknown));
-        Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId));
+        Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId, Send(journal)));
         Refused(JournalCode.Invalid, journal.Settle(push.OperationId, DispatchStatus.Confirmed));   // confirmed is what was read back, or nothing
         Ok(journal.Settle(push.OperationId, DispatchStatus.Confirmed, seen));
         var confirmed = journal.Read().State.Action(push.OperationId)!;
@@ -731,8 +766,8 @@ public class EngineeringJournalTests
         // Started is said by being told to start its child, once, under the repairs' lease (since the review), and no other way.
         var lease = Ok(journal.Acquire("repairs", "window-a", TimeSpan.FromSeconds(30))).Lease!;
         Refused(JournalCode.WrongState, journal.Repair(repair.IntentId, RepairOutcome.Started));
-        Assert.Equal(repair.ChildRunId, Ok(journal.BeginRepair(repair.IntentId, lease)).Subject);
-        Refused(JournalCode.WrongState, journal.BeginRepair(repair.IntentId, lease));
+        Assert.Equal(repair.ChildRunId, Ok(Watching(journal).BeginRepair(repair.IntentId, lease)).Subject);
+        Refused(JournalCode.WrongState, Watching(journal).BeginRepair(repair.IntentId, lease));
         Assert.Equal(RepairOutcome.Started, journal.Read().State.Repair(repair.IntentId)!.Outcome);
         Refused(JournalCode.WrongState, journal.Repair(repair.IntentId, RepairOutcome.Reserved));
         Refused(JournalCode.Invalid, journal.Repair(repair.IntentId, RepairOutcome.Superseded));     // superseded says by what
@@ -753,7 +788,7 @@ public class EngineeringJournalTests
         var (repair, push) = (FactFixtures.Intent(), FactFixtures.PushIntent());
         Ok(journal.Reserve(repair));
         Ok(journal.Prepare(push));
-        Ok(journal.Dispatching(push.OperationId));
+        Ok(journal.Dispatching(push.OperationId, Send(journal)));
 
         Refused(JournalCode.WrongState, journal.Forget(ActionIntent.Record, push.OperationId));   // sent and not read back: forgetting it would let it be sent again
         Refused(JournalCode.WrongState, journal.Forget(RepairIntent.Record, repair.IntentId));

@@ -57,6 +57,23 @@ internal static class JournalCode
     public const string PausedByPerson = "paused_by_person";
     /// <summary>The person stopped the watch this was asked for (or unlinked it). Whoever reads for it stops; only the person sets it going again.</summary>
     public const string StoppedByPerson = "stopped_by_person";
+    /// <summary>Not answered yet (third review): the person forgot the watch this was asked for.</summary>
+    public const string ForgottenByPerson = "forgotten_by_person";
+    /// <summary>Not answered yet (third review): the host is asked about an operation before it is kept.</summary>
+    public const string AskHost = "ask_host_first";
+    /// <summary>Not answered yet (third review): done only under a lease and for a watch that is kept.</summary>
+    public const string Unfenced = "lease_and_watch_required";
+    /// <summary>Not answered yet (third review): the files say they are another project's journal.</summary>
+    public const string OtherProject = "other_project";
+}
+
+/// <summary>That the person did this, themselves, in the window. A shape only as yet (third review): nothing is decided by it.</summary>
+internal sealed class JournalPerson
+{
+    private JournalPerson(string surface, DateTime at) => (Surface, At) = (surface, at);
+    public string Surface { get; }
+    public DateTime At { get; }
+    public static JournalPerson AtControls(string surface) => new(surface, DateTime.UtcNow);
 }
 
 /// <summary>Where an action stands as the journal has it, where that is more than the action's own record says.</summary>
@@ -85,12 +102,15 @@ internal sealed record JournalLease(string Name, string Holder, long Epoch);
 /// <param name="Expected">The revision the caller read: the change is made only while the journal is still at it.</param>
 /// <param name="Under">The lease the caller acts under: the change is made only while that lease is still its own.</param>
 /// <param name="Watch">The watch the change is made for (its link's fingerprint): the change is refused when the person has paused or stopped that watch, or a recovery holds it, so that whoever reads for it finds out at its next write.</param>
-internal sealed record JournalWrite(string? Actor = null, string? RequestId = null, long? Expected = null, JournalLease? Under = null, string? Watch = null);
+internal sealed record JournalWrite(string? Actor = null, string? RequestId = null, long? Expected = null, JournalLease? Under = null, string? Watch = null, JournalPerson? By = null)
+{
+    public static JournalWrite ByPerson(JournalPerson by, string? requestId = null, long? expected = null) => new(ReferenceActor.Person, requestId, expected, By: by);
+}
 
 /// <summary>A lease as the journal keeps it.</summary>
 /// <param name="Renewals">How many times its holder has renewed it: with <paramref name="Epoch"/>, what someone waiting watches for a sign of life.</param>
 /// <param name="RenewedAt">When it was taken or last renewed, by the holder's clock. Only gone by when nobody has watched it for its whole length.</param>
-internal sealed record LeaseEntry(string Name, string Holder, long Epoch, long Renewals, DateTime RenewedAt, int TtlSeconds);
+internal sealed record LeaseEntry(string Name, string Holder, long Epoch, long Renewals, DateTime RenewedAt, int TtlSeconds, string? Proof = null);
 
 /// <summary>Whether a linked pull request is read.</summary>
 internal static class WatchState
@@ -273,6 +293,12 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
     /// <summary>The last time the person cleared what was remembered of the forgotten, and how often that was done.</summary>
     public ClearNote? Cleared { get; init; }
     public int Clearings { get; init; }
+
+    // Shapes only as yet (third review): none of these is kept or read.
+    public string? Project { get; init; }
+    public long? AfreshAt { get; init; }
+    public IReadOnlyList<string> Asked { get; init; } = [];
+    public IReadOnlyList<string> GoneWatches { get; init; } = [];
 
     private const int MarkPart = 16, MarkLength = 3 * MarkPart;
 

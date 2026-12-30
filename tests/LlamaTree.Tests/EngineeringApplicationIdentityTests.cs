@@ -118,8 +118,28 @@ public class EngineeringApplicationIdentityTests
             Ok(await run.SendAsync(new SubmitPlan("p1", 0, Plan("a"))));
             Ok(await run.SendAsync(new ApproveScenario("approve-1", ReferenceActor.Person, 0, With(AppPinned.IdentityOf(Scenario().Digest, Environment('a'))))));
         }
-        var written = JsonNode.Parse(File.ReadAllText(store.PathOf("run1")))!["references"]!;
+        var path = store.PathOf("run1");
+        var written = JsonNode.Parse(File.ReadAllText(path))!["references"]!;
         Assert.Equal(2, (int)written["version"]!);
         Assert.StartsWith("sha256:", (string)written["scenarios"]![0]!["identity"]!);
+
+        // The reader that doesn't know: this LlamaTree, faced with references one version above its own, as a LlamaTree
+        // before this is faced with these. It neither opens the run nor writes over it, in the file or in the copy before it.
+        var (mine, none) = store.Load();
+        Assert.Empty(none);
+        var newer = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        newer["references"]!["version"] = RunReferences.CurrentVersion + 1;
+        newer["references"]!["scenarios"]![0]!["somethingNewer"] = "kept";
+        foreach (var onlyTheCopy in new[] { false, true })
+        {
+            File.WriteAllText(path, newer.ToJsonString());
+            if (onlyTheCopy) File.Move(path, path + ".bak", overwrite: true);
+            var at = onlyTheCopy ? path + ".bak" : path;
+            var (runs, problems) = store.Load();
+            Assert.Empty(runs);
+            Assert.Contains("newer LlamaTree", Assert.Single(problems));
+            Assert.Throws<InvalidOperationException>(() => store.Save(mine.Single()));
+            Assert.Contains("somethingNewer", File.ReadAllText(at));
+        }
     }
 }

@@ -95,8 +95,9 @@ internal sealed class EngineeringJournal
     /// <param name="dataFolder">The profile's data folder.</param>
     /// <param name="project">The project's key (<see cref="ProjectKey"/>): a name, never a path.</param>
     /// <param name="lockWait">How long a change waits for another window or process to finish its own; five seconds when not said.</param>
-    public EngineeringJournal(string dataFolder, string project, TimeProvider? time = null, JournalFiles? files = null, TimeSpan? lockWait = null)
+    public EngineeringJournal(string dataFolder, string project, TimeProvider? time = null, JournalFiles? files = null, TimeSpan? lockWait = null, string? seenFolder = null)
     {
+        _ = seenFolder;   // a shape only as yet (third review)
         if (!FactRules.Name(project) || project.Contains("..")) throw new ArgumentException("A project's journal is named by a key, not by a path.", nameof(project));
         _folder = System.IO.Path.Combine(dataFolder, FolderName, project);
         _time = time ?? TimeProvider.System;
@@ -131,6 +132,9 @@ internal sealed class EngineeringJournal
         if (OperatingSystem.IsWindows()) identity = identity.ToLowerInvariant();
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(identity)))[..24];
     }
+
+    /// <summary>A shape only as yet (third review): the main checkout is not gone by.</summary>
+    public static string ProjectKey(string repository, string mainCheckout) => ProjectKey(repository);
 
     /// <summary><see cref="ProjectKey"/> as an answer: false, with why in words, when there is no journal to go by now (<see cref="JournalCode.Unavailable"/>).</summary>
     public static bool TryProjectKey(string repository, out string? key, out string? why)
@@ -503,8 +507,9 @@ internal sealed class EngineeringJournal
     /// did stopped renewing it for its whole length. What comes back (<see cref="JournalAnswer.Lease"/>) is what the
     /// holder acts under; a holder's name is its own for one process and one start of it.
     /// </summary>
-    public JournalAnswer Acquire(string name, string holder, TimeSpan ttl)
+    public JournalAnswer Acquire(string name, string holder, TimeSpan ttl, string? secret = null)
     {
+        _ = secret;   // a shape only as yet (third review)
         if (Secret(name, holder)) return SensitiveAnswer;
         if (!Plain(name, JournalState.MaxName) || !Plain(holder, JournalState.MaxName)) return Refuse(JournalCode.Invalid, $"A lease and its holder are each named in at most {JournalState.MaxName} characters on one line.");
         if (ttl < TimeSpan.FromSeconds(1) || ttl > TimeSpan.FromSeconds(MaxLeaseSeconds)) return Refuse(JournalCode.Invalid, "A lease lasts from a second to a day.");
@@ -841,6 +846,9 @@ internal sealed class EngineeringJournal
     /// recovery the answer is <see cref="JournalCode.Recovering"/> until the runs were asked what they hold and the
     /// person has seen it.
     /// </summary>
+    /// <summary>A shape only as yet (third review): what the host says of one operation. Refused.</summary>
+    public JournalAnswer HostSaid(ActionIntent intent, RemoteReceipt? there, JournalWrite? how = null) => Refuse(JournalCode.Invalid, "Not built yet.");
+
     public JournalAnswer Dispatching(string operationId, JournalWrite? how = null) => Change(how, "dispatching", null, s =>
     {
         if (Unsettled(s)) return No(JournalCode.Recovering, SeenFirst);
@@ -943,7 +951,9 @@ internal sealed class EngineeringJournal
     /// (<see cref="Settle"/>), as it would have. An action that was kept and never noted as sent is not given up but
     /// withdrawn, by anyone (<see cref="DispatchStatus.Superseded"/>).
     /// </remarks>
-    public JournalAnswer Abandon(string operationId, string why, JournalWrite how)
+    public JournalAnswer Abandon(string operationId, string why, JournalPerson by, JournalWrite? how = null) => Abandon(operationId, why, (how ?? new JournalWrite()) with { Actor = by == null ? ReferenceActor.Host : ReferenceActor.Person }, 0);
+
+    private JournalAnswer Abandon(string operationId, string why, JournalWrite how, int shape)
     {
         if (how.Actor != ReferenceActor.Person) return Refuse(JournalCode.PersonOnly, "Giving up an action that may have been sent is the person's to say. Nothing was changed.");
         if (SecretWords(why)) return SensitiveAnswer;
@@ -1131,7 +1141,9 @@ internal sealed class EngineeringJournal
     /// made, should anything still ask for one of them; nothing that is kept and not forgotten is touched.
     /// </remarks>
     /// <param name="kind"><see cref="ActionIntent.Record"/>, <see cref="RepairIntent.Record"/> or <see cref="AppInvocation.Record"/>.</param>
-    public JournalAnswer ClearForgotten(string kind, string why, JournalWrite how)
+    public JournalAnswer ClearForgotten(string kind, string why, JournalPerson by, JournalWrite? how = null) => ClearForgotten(kind, why, (how ?? new JournalWrite()) with { Actor = by == null ? ReferenceActor.Host : ReferenceActor.Person }, 0);
+
+    private JournalAnswer ClearForgotten(string kind, string why, JournalWrite how, int shape)
     {
         if (how.Actor != ReferenceActor.Person) return Refuse(JournalCode.PersonOnly, "Clearing what the journal remembers of the forgotten is the person's to say: it is what keeps things from being done twice. Nothing was changed.");
         if (kind is not (ActionIntent.Record or RepairIntent.Record or AppInvocation.Record)) return Refuse(JournalCode.Invalid, "What is remembered of the forgotten is of actions, of repairs or of goes of a driver.");
@@ -1169,8 +1181,9 @@ internal sealed class EngineeringJournal
     /// holds at once, or more ended ones than it remembers; neither lasts: repairs end, and the person can clear
     /// what is remembered (<see cref="ClearForgotten"/>). The refusal says which.
     /// </remarks>
-    public JournalAnswer Reconcile(IEnumerable<ChildRef> linked, JournalWrite? how = null)
+    public JournalAnswer Reconcile(IEnumerable<ChildRef> linked, JournalWrite? how = null, JournalPerson? noRepairs = null)
     {
+        _ = noRepairs;   // a shape only as yet (third review)
         var children = linked.ToList();
         if (children.Any(c => Secret(c.ChildRunId, c.IntentId) || Secret(c.Reservations.ToArray()))) return SensitiveAnswer;
         if (children.Any(c => c.Problem != null || !RepairOutcome.All.Contains(c.Outcome))) return Refuse(JournalCode.Invalid, "A repair a run holds is given as the run has it: whole, and standing somewhere a repair stands.");
@@ -1206,7 +1219,9 @@ internal sealed class EngineeringJournal
     /// cleared. Not before the runs were asked what they hold (<see cref="Reconcile"/>), and not by anyone else. The
     /// watches a recovery held back stay held until the person sets each going again (<see cref="Watch"/>).
     /// </summary>
-    public JournalAnswer Acknowledge(JournalWrite how)
+    public JournalAnswer Acknowledge(JournalPerson by, JournalWrite? how = null) => Acknowledge((how ?? new JournalWrite()) with { Actor = by == null ? ReferenceActor.Host : ReferenceActor.Person }, 0);
+
+    private JournalAnswer Acknowledge(JournalWrite how, int shape)
     {
         if (how.Actor != ReferenceActor.Person) return Refuse(JournalCode.PersonOnly, "That the journal was recovered is the person's to have seen. Nothing was changed.");
         return Change(how, "acknowledge", new JsonObject(), s =>
@@ -1222,8 +1237,9 @@ internal sealed class EngineeringJournal
     /// taken for something in this one. Like a recovery, it reserves nothing until the runs were asked what they
     /// hold (<see cref="Reconcile"/>). Refused for a journal that can be read, and for one a newer LlamaTree wrote.
     /// </summary>
-    public JournalAnswer StartAfresh(string why)
+    public JournalAnswer StartAfresh(string why, JournalPerson by)
     {
+        _ = by;   // a shape only as yet (third review)
         if (SecretWords(why)) return SensitiveAnswer;
         if (!Line(why, JournalState.MaxReason)) return Refuse(JournalCode.Invalid, $"Why the journal is started afresh is said in a few words on one line (at most {JournalState.MaxReason} characters).");
         var from = Math.Max(Now.Ticks, 1);
