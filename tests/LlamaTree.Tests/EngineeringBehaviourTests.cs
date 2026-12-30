@@ -300,7 +300,7 @@ public class EngineeringBehaviourTests
           <Target Name="Accept">
             <WriteLinesToFile File="$(Report)" Lines="llamatree-examples 1" Overwrite="true" />
             <Message Importance="high" Text="REPORT AT $(Report)" />
-        {string.Concat(new[] { ("Adjacent", "A=9;B=10;C=10;D=11", "false", "adjacent"), ("Contained", "A=9;B=12;C=10;D=11", "true", "contained") }.Where(x => tries.Contains(x.Item4)).Select(x =>
+        {string.Concat(new[] { ("Adjacent", "A=9;B=10;C=10;D=11", "false", "adjacent"), ("Contained", "A=9;B=12;C=10;D=11", "true", "contained") }.Where(x => tries.Contains(x.Item4)).OrderBy(x => Array.IndexOf(tries, x.Item4)).Select(x =>
             $"    <MSBuild Projects=\"$(Checkout)/booking.proj\" Targets=\"Overlap\" Properties=\"{x.Item2}\"><Output TaskParameter=\"TargetOutputs\" ItemName=\"{x.Item1}\" /></MSBuild>\n"
             + $"    <WriteLinesToFile File=\"$(Report)\" Lines=\"failed {x.Item4}\" Condition=\"'@({x.Item1})' != '{x.Item3}'\" />\n"
             + (ends ? $"    <Error Condition=\"'@({x.Item1})' != '{x.Item3}'\" Code=\"ACCEPT\" Text=\"{x.Item4}\" />\n" : "")
@@ -650,6 +650,224 @@ public class EngineeringBehaviourTests
             Assert.DoesNotContain("kept examples hold", said.Why);
             Assert.Empty(said.Needed);   // it was applied: nothing is run again for it
         }
+    }
+
+    // ---------------------------------------------------------------- which failures are the change's: by name, never by place
+
+    /// <summary>A set of <paramref name="kind"/> whose examples are <paramref name="names"/>, declared in that order.</summary>
+    private static AcceptanceSet Named(string kind, params string[] names) => Set(kind) with { Examples = [.. names.Select(n => new AcceptanceExample(n, ""))] };
+
+    /// <summary>A go whose evaluator wrote <paramref name="lines"/> to its report, in that order, and ended with <paramref name="exit"/>: read and classified as any go is.</summary>
+    private static BehaviourEvidence Reported(AcceptanceSet set, string role, string[] lines, int exit = 1)
+    {
+        var report = ExampleReports.Parse([.. set.Examples.Select(e => e.Name)], System.Text.Encoding.UTF8.GetBytes("llamatree-examples 1\n" + string.Join("\n", lines) + "\n"));
+        var (outcome, example, message) = EvaluatorRunner.Classify(set, new ProcessRan(exit, ""), report);
+        return new BehaviourEvidence(set.Version, set.Identity, role == BehaviourRole.Base ? Base : "2222222222222222222222222222222222222222", role == BehaviourRole.Base ? "0000" : TreeA, role, outcome, exit, example, message, "log", set.At, report);
+    }
+
+    /// <summary>A go whose evaluator wrote no report and ended badly printing an assertion that names <paramref name="name"/>: all that is known of it is that one name.</summary>
+    private static BehaviourEvidence Printed(AcceptanceSet set, string role, string name)
+    {
+        var (outcome, example, message) = EvaluatorRunner.Classify(set, new ProcessRan(1, $"AssertionError: {name}\n"));
+        return new BehaviourEvidence(set.Version, set.Identity, role == BehaviourRole.Base ? Base : "2222222222222222222222222222222222222222", role == BehaviourRole.Base ? "0000" : TreeA, role, outcome, 1, example, message, "log", set.At);
+    }
+
+    /// <summary>Every way round: the order the examples are declared in, and the order each report's lines are written in.</summary>
+    private static IEnumerable<(string[] Declared, bool BaseTurned, bool TreeTurned)> EveryOrder() =>
+        from declared in new[] { new[] { "A", "B", "C" }, ["B", "A", "C"], ["C", "B", "A"] } from b in new[] { false, true } from t in new[] { false, true } select (declared, b, t);
+
+    private static string[] Turned(bool turned, params string[] lines) => turned ? [.. lines.Reverse()] : lines;
+
+    /// <summary>
+    /// A refactor whose starting commit already fails "A", and whose result fails "A" and "B". "B" is a failure the
+    /// change brought: the result is contradicted, and "B" is named, whichever of the two the evaluator reported
+    /// first and whichever is declared first. (It depended on that: the first failed name on each side was compared,
+    /// so with "A" first on both the new failure was never named, and the result only "not shown".)
+    /// </summary>
+    [Fact]
+    public void A_refactors_new_failure_is_the_changes_whichever_failure_is_named_first()
+    {
+        var said = new List<string>();
+        foreach (var (declared, baseTurned, treeTurned) in EveryOrder())
+        {
+            var set = Named(AcceptanceKind.Refactor, declared);
+            var onBase = Reported(set, BehaviourRole.Base, Turned(baseTurned, "failed A", "held B", "held C"));
+            var onTree = Reported(set, BehaviourRole.Candidate, Turned(treeTurned, "failed A", "failed B", "held C"));
+            var v = AcceptanceRules.Judge(set, [onBase, onTree], TreeA);
+            var how = $"declared {string.Join(",", declared)}, the starting commit's report {(baseTurned ? "turned" : "as written")}, the result's {(treeTurned ? "turned" : "as written")}";
+            Assert.True(v.State == OriginState.Contradicted, $"{how}: {v.State}: {v.Why}");
+            Assert.True(v.Why.Contains("The example \"B\" doesn't hold on this tree") && !v.Why.Contains("\"A\" doesn't hold on this tree"), $"{how}: {v.Why}");
+            said.Add(v.Why);
+        }
+        Assert.Single(said.Distinct());   // the same words every way round
+    }
+
+    /// <summary>
+    /// A refactor whose starting commit already fails "A" and "B", and whose result fails only "B". "B" failed before
+    /// the change: it is not the change's, whichever was named first. What is said is that the examples that fail on
+    /// the starting commit don't describe behaviour to keep, both of them by name.
+    /// </summary>
+    [Fact]
+    public void A_failure_a_refactor_started_with_is_not_the_changes_whichever_failure_is_named_first()
+    {
+        var said = new List<string>();
+        foreach (var (declared, baseTurned, treeTurned) in EveryOrder())
+        {
+            var set = Named(AcceptanceKind.Refactor, declared);
+            var onBase = Reported(set, BehaviourRole.Base, Turned(baseTurned, "failed A", "failed B", "held C"));
+            var how = $"declared {string.Join(",", declared)}, the starting commit's report {(baseTurned ? "turned" : "as written")}, the result's {(treeTurned ? "turned" : "as written")}";
+            // The result's failure reported with the rest, and only printed as the evaluator ended (one name, which the starting commit's report has).
+            foreach (var onTree in new[] { Reported(set, BehaviourRole.Candidate, Turned(treeTurned, "held A", "failed B", "held C")), Printed(set, BehaviourRole.Candidate, "B") })
+            {
+                var v = AcceptanceRules.Judge(set, [onBase, onTree], TreeA);
+                Assert.True(v.State == OriginState.NotShown, $"{how}: {v.State}: {v.Why}");
+                Assert.True(!v.Why.Contains("doesn't hold on this tree") && !v.Why.Contains("don't hold on this tree"), $"{how}: {v.Why}");
+                Assert.True(v.Why.Contains("\"A\", \"B\" don't hold on the commit the run started from"), $"{how}: {v.Why}");
+                if (onTree.Report != null) said.Add(v.Why);
+            }
+        }
+        Assert.Single(said.Distinct());
+    }
+
+    /// <summary>
+    /// What a go that named one example as it ended badly can and can't show. It knows that one name and nothing of
+    /// the others. A failure on the result is the change's unless it is known to have failed on the starting commit
+    /// too: one the starting commit's go says nothing of is not known to, and is said as that.
+    /// </summary>
+    [Fact]
+    public void A_failure_on_the_result_is_excused_only_where_it_is_known_to_have_failed_on_the_starting_commit_too()
+    {
+        foreach (var declared in new[] { new[] { "A", "B", "C" }, ["B", "A", "C"] })
+        {
+            var set = Named(AcceptanceKind.Refactor, declared);
+            // The starting commit's go printed "A" and stopped: nothing is known of "B" there. The result fails "A" and "B".
+            var v = AcceptanceRules.Judge(set, [Printed(set, BehaviourRole.Base, "A"), Reported(set, BehaviourRole.Candidate, ["failed A", "failed B", "held C"])], TreeA);
+            Assert.True(v.State == OriginState.Contradicted && v.Why.Contains("The example \"B\" doesn't hold on this tree"), $"{string.Join(",", declared)}: {v.State}: {v.Why}");
+            Assert.Contains("Nothing says whether it held on the commit the run started from", v.Why);
+            Assert.DoesNotContain("It held on the commit the run started from", v.Why);
+            // Both printed one name each, and not the same one: as before.
+            var two = AcceptanceRules.Judge(set, [Printed(set, BehaviourRole.Base, "A"), Printed(set, BehaviourRole.Candidate, "B")], TreeA);
+            Assert.True(two.State == OriginState.Contradicted && two.Why.Contains("The example \"B\" doesn't hold on this tree"), two.Why);
+            // The same one name on both sides: no behaviour to keep, as before; and nothing is said to be without a new failure.
+            var same = AcceptanceRules.Judge(set, [Printed(set, BehaviourRole.Base, "A"), Printed(set, BehaviourRole.Candidate, "A")], TreeA);
+            Assert.Equal(OriginState.NotShown, same.State);
+            Assert.Contains("The example \"A\" doesn't hold on the commit the run started from, so it doesn't describe behaviour to keep", same.Why);
+        }
+    }
+
+    /// <summary>The controls: with one failure, or none, everything is said as it was.</summary>
+    [Fact]
+    public void One_failure_or_none_is_judged_as_it_was_for_each_kind_of_work()
+    {
+        foreach (var declared in new[] { new[] { "A", "B", "C" }, ["C", "B", "A"] })
+        {
+            var refactor = Named(AcceptanceKind.Refactor, declared);
+            string[] held = ["held A", "held B", "held C"];
+            // A refactor failing the same one example on both sides.
+            var same = AcceptanceRules.Judge(refactor, [Reported(refactor, BehaviourRole.Base, ["failed A", "held B", "held C"]), Reported(refactor, BehaviourRole.Candidate, ["held C", "held B", "failed A"])], TreeA);
+            Assert.Equal(OriginState.NotShown, same.State);
+            Assert.StartsWith("The example \"A\" doesn't hold on the commit the run started from, so it doesn't describe behaviour to keep. Change the examples (a new version), or call the work a bug fix.", same.Why);
+            // A new single failure.
+            var fresh = AcceptanceRules.Judge(refactor, [Reported(refactor, BehaviourRole.Base, held, 0), Reported(refactor, BehaviourRole.Candidate, ["held A", "failed B", "held C"])], TreeA);
+            Assert.Equal((OriginState.Contradicted, "The example \"B\" doesn't hold on this tree. It held on the commit the run started from."), (fresh.State, fresh.Why));
+            // All holding.
+            var kept = AcceptanceRules.Judge(refactor, [Reported(refactor, BehaviourRole.Base, held, 0), Reported(refactor, BehaviourRole.Candidate, held, 0)], TreeA);
+            Assert.Equal((OriginState.Shown, "All 3 kept examples hold on this tree and on the commit the run started from: the behaviour is kept."), (kept.State, kept.Why));
+            // A bug fix: one example failed, and holds now.
+            var fix = Named(AcceptanceKind.BugFix, declared);
+            var mended = AcceptanceRules.Judge(fix, [Reported(fix, BehaviourRole.Base, ["held A", "failed B", "held C"]), Reported(fix, BehaviourRole.Candidate, held, 0)], TreeA);
+            Assert.Equal((OriginState.Shown, "All 3 kept examples hold on this tree, and \"B\" didn't on the commit the run started from: the behaviour asked for is there now and wasn't before."), (mended.State, mended.Why));
+            // A feature: one example fails on the result.
+            var feature = Named(AcceptanceKind.Feature, declared);
+            var missing = AcceptanceRules.Judge(feature, [Reported(feature, BehaviourRole.Candidate, ["held A", "failed B", "held C"])], TreeA);
+            Assert.Equal((OriginState.Contradicted, "The example \"B\" doesn't hold on this tree."), (missing.State, missing.Why));
+        }
+    }
+
+    /// <summary>
+    /// A bug fix and a new feature with more than one failure: every one is named, in the same words whichever is
+    /// declared or reported first. A bug fix whose starting commit fails "A" and "B" and whose result still fails "B"
+    /// is contradicted by "B"; one whose result holds says that both failed there before.
+    /// </summary>
+    [Fact]
+    public void A_bug_fix_and_a_feature_name_every_failure_in_the_same_words_whichever_is_first()
+    {
+        var (still, mended, feature) = (new List<string>(), new List<string>(), new List<string>());
+        foreach (var (declared, baseTurned, treeTurned) in EveryOrder())
+        {
+            var fix = Named(AcceptanceKind.BugFix, declared);
+            var onBase = Reported(fix, BehaviourRole.Base, Turned(baseTurned, "failed A", "failed B", "held C"));
+            var one = AcceptanceRules.Judge(fix, [onBase, Reported(fix, BehaviourRole.Candidate, Turned(treeTurned, "held A", "failed B", "held C"))], TreeA);
+            Assert.True(one.State == OriginState.Contradicted && one.Why.StartsWith("The example \"B\" doesn't hold on this tree."), one.Why);
+            still.Add(one.Why);
+            var all = AcceptanceRules.Judge(fix, [onBase, Reported(fix, BehaviourRole.Candidate, Turned(treeTurned, "held A", "held B", "held C"), 0)], TreeA);
+            Assert.True(all.State == OriginState.Shown && all.Why.Contains("\"A\", \"B\" didn't on the commit the run started from"), all.Why);
+            mended.Add(all.Why);
+            var set = Named(AcceptanceKind.Feature, declared);
+            var both = AcceptanceRules.Judge(set, [Reported(set, BehaviourRole.Candidate, Turned(treeTurned, "failed A", "failed B", "held C"))], TreeA);
+            Assert.True(both.State == OriginState.Contradicted && both.Why.StartsWith("The examples \"A\", \"B\" don't hold on this tree."), both.Why);
+            feature.Add(both.Why);
+        }
+        Assert.All(new[] { still, mended, feature }, said => Assert.Single(said.Distinct()));
+    }
+
+    /// <summary>A rule under which bookings that only touch overlap and a booking inside another doesn't: both of the two examples fail on it.</summary>
+    private const string BothWrong = """
+        <Project>
+          <Target Name="Overlap" Returns="$(Overlaps)">
+            <PropertyGroup>
+              <Overlaps>false</Overlaps>
+              <Overlaps Condition="$(B) == $(C)">true</Overlaps>
+            </PropertyGroup>
+          </Target>
+        </Project>
+
+        """;
+
+    /// <summary>
+    /// The same two situations through a real evaluator, which reports its failures in the order it is told to and
+    /// ends with 0. "adjacent" is "A" and "contained" is "B". Whichever is reported first and whichever is declared
+    /// first: a failure the change brought contradicts the result and is named, and one the starting commit had is
+    /// not the change's.
+    /// </summary>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task A_real_evaluators_failures_are_the_changes_or_not_by_name_whatever_order_it_reports_them_in(bool turned, bool declaredTurned)
+    {
+        using var f = new Fixture();
+        string[] order = turned ? ["contained", "adjacent"] : ["adjacent", "contained"];
+        AcceptanceExample[] examples = declaredTurned ? [Two[1], Two[0]] : Two;
+        var version = 0;
+        async Task<BehaviourVerdict> Judged((string, string) onBase, (string, string) onTree)
+        {
+            f.Repo.Commit(onBase, ("n.txt", $"{version}\n"));
+            var (start, startTree) = (f.Head(), f.Tree());
+            f.Repo.Commit(onTree, ("n.txt", $"{version} changed\n"));
+            var (result, resultTree) = (f.Head(), f.Tree());
+            var set = f.Sets.Keep(Fixture.Run, AcceptanceKind.Refactor, start, Command, examples, [("acceptance.proj", Reports(order, ends: false))], [], [f.Repo.Root], version++ == 0 ? null : "The other situation.");
+            var evidence = new List<BehaviourEvidence>();
+            foreach (var (commit, tree, role) in new[] { (start, startTree, BehaviourRole.Base), (result, resultTree, BehaviourRole.Candidate) })
+            {
+                f.Repo.Git("checkout", "-q", commit);
+                var ran = await f.Runner.RunAsync(Fixture.Run, set, f.Repo.Root, commit, tree, role);
+                Assert.True(ran is { Outcome: BehaviourOutcome.FailedExpectation, ExitCode: 0, Report.Reported: 2 }, f.Store.ReadArtifact(Fixture.Run, ran.LogRef ?? "none"));
+                evidence.Add(ran);
+            }
+            f.Repo.Git("checkout", "-q", "-");
+            return AcceptanceRules.Judge(set, evidence, resultTree);
+        }
+
+        // The starting commit fails "adjacent"; the result fails "adjacent" and "contained".
+        var brought = await Judged(("booking.proj", Booking("&lt;=")), ("booking.proj", BothWrong));
+        Assert.True(brought.State == OriginState.Contradicted && brought.Why.Contains("The example \"contained\" doesn't hold on this tree") && !brought.Why.Contains("\"adjacent\" doesn't hold on this tree"), $"a failure the change brought: {brought.State}: {brought.Why}");
+        Assert.Equal(["adjacent", "contained"], brought.Tally!.Failed.Order(StringComparer.Ordinal));
+        // The starting commit fails both; the result fails only "contained".
+        var had = await Judged(("booking.proj", BothWrong), ("booking.proj", Booking(null)));
+        Assert.True(had.State == OriginState.NotShown && !had.Why.Contains("on this tree"), $"a failure the starting commit had: {had.State}: {had.Why}");
+        Assert.Contains("\"adjacent\", \"contained\" don't hold on the commit the run started from", had.Why);
     }
 
     // ---------------------------------------------------------------- what counts as showing the behaviour
