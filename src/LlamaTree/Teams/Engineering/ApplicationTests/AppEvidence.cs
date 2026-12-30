@@ -1,0 +1,234 @@
+using System.Text.Json.Nodes;
+using LlamaTree.Teams.Engineering.Facts;
+
+namespace LlamaTree.Teams.Engineering.ApplicationTests;
+
+/// <summary>What was seen for one thing a scenario expects. Three things, and never two: not having looked is neither.</summary>
+internal static class AssertionOutcome
+{
+    /// <summary>What was seen is what was expected.</summary>
+    public const string Held = "held";
+    /// <summary>What was seen is something else, on the build that was asked about.</summary>
+    public const string Failed = "failed";
+    /// <summary>It wasn't looked at (the go ended before it, or the step before it failed).</summary>
+    public const string NotObserved = "notObserved";
+
+    public static readonly IReadOnlyList<string> All = [Held, Failed, NotObserved];
+}
+
+/// <summary>How a go at a scenario ended, apart from what it saw. Only <see cref="Complete"/> leaves what it saw to be gone by as a whole.</summary>
+internal static class AppCompletion
+{
+    /// <summary>Every step was done, in order, to the end.</summary>
+    public const string Complete = "complete";
+    /// <summary>It ended before the end, and says so.</summary>
+    public const string Incomplete = "incomplete";
+    /// <summary>It was stopped: by the person, a time limit or the host closing.</summary>
+    public const string Interrupted = "interrupted";
+    /// <summary>What it needs wasn't there (no browser, a locked desktop, a port already taken): nothing was tried.</summary>
+    public const string Unavailable = "unavailable";
+    /// <summary>What it reported can't be relied on (cut short, out of order, of another go).</summary>
+    public const string Unreliable = "unreliable";
+
+    public static readonly IReadOnlyList<string> All = [Complete, Incomplete, Interrupted, Unavailable, Unreliable];
+}
+
+/// <summary>Whether what a go started was put away again.</summary>
+internal static class AppCleanup
+{
+    /// <summary>Everything it started was seen to have ended, and what it reserved was given back.</summary>
+    public const string Complete = "complete";
+    /// <summary>Something it started is known to be still there.</summary>
+    public const string Failed = "failed";
+    /// <summary>Whether everything ended isn't known.</summary>
+    public const string Uncertain = "uncertain";
+    /// <summary>Nothing was started, so there was nothing to put away.</summary>
+    public const string NotRun = "notRun";
+
+    public static readonly IReadOnlyList<string> All = [Complete, Failed, Uncertain, NotRun];
+}
+
+/// <summary>One thing a scenario expects, and what was seen for it.</summary>
+/// <param name="Step">The step it belongs to (<see cref="AppStep.Id"/>).</param>
+/// <param name="Id">Its name within the step ("status", "json.count").</param>
+/// <param name="Ordinal">Where it came in what the driver did, from 1: the order things were done in, which is not the order they were delivered or are kept in.</param>
+/// <param name="Outcome">An <see cref="AssertionOutcome"/>.</param>
+/// <param name="Expected">What the approved scenario expects, as canonical JSON.</param>
+/// <param name="Actual">What was seen, as canonical JSON: "null" for something that wasn't there, and for one that wasn't looked at.</param>
+internal sealed record AppAssertion(string Step, string Id, int Ordinal, string Outcome, string Expected, string Actual);
+
+/// <summary>What the host itself saw of what was run. Each is null where it wasn't seen, which is never taken for a match.</summary>
+/// <param name="Process">The identity of the process that answered (what it was started from and when), as a digest.</param>
+/// <param name="Build">The digest of what was built and started.</param>
+internal sealed record AppObserved(string? Process, string? Build);
+
+/// <summary>Something kept beside the evidence (a screenshot, a trace), by the id it was given and the digest of its contents.</summary>
+internal sealed record ArtifactRef(string Id, string Digest);
+
+/// <summary>
+/// What one go at a scenario saw, and exactly what it was a go at: the run, task and go at the task, what it was for,
+/// the commit and its tree, the base, the target and landing where it is of something to land, the scenario by its
+/// digest and its versions, the environment, the profile and driver by version, and the build that was observed.
+/// It holds facts and no verdict: what they come to is worked out from them each time, by the host, and a driver or
+/// the application under test has nowhere here to say "passed".
+/// </summary>
+/// <param name="EvidenceId">The host's id for this piece of evidence.</param>
+/// <param name="InvocationId">The id the host gave this one go of the driver: another go that saw the same is other evidence.</param>
+/// <param name="Purpose">A <see cref="CheckPurpose"/>: the same words as the checks' goes.</param>
+/// <param name="Commit">The commit that was built and run, in full. The same files under another commit are not this.</param>
+/// <param name="Tree">Its tree, in full.</param>
+/// <param name="Base">The commit the run started from, in full.</param>
+/// <param name="Target">The tip of the branch the result is to land on as it was, in full; null where the go isn't of something to land.</param>
+/// <param name="LandingId">Which landing it was a go at; there exactly for <see cref="CheckPurpose.Landing"/>.</param>
+/// <param name="Scenario">The scenario's <see cref="AppSpec.Id"/> and <paramref name="ScenarioVersion"/> its version, and <paramref name="Spec"/> its <see cref="AppSpec.Digest"/> as it was pinned.</param>
+/// <param name="Environment">A digest of what it ran in: the driver's own build, the fixture's contents, what the profile resolved to.</param>
+/// <param name="Assertions">What was seen. A set, by step and name; each carries where it came in the order of doing.</param>
+/// <param name="Completion">An <see cref="AppCompletion"/>.</param>
+/// <param name="Cleanup">An <see cref="AppCleanup"/>.</param>
+/// <param name="Artifacts">What is kept beside it. A set, by id.</param>
+/// <param name="ObservedAt">When the go ended, in UTC. Not part of the fingerprint.</param>
+internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskId, string AttemptId, string InvocationId, string Purpose, string Commit, string Tree, string Base, string? Target, string? LandingId,
+    string Scenario, int ScenarioVersion, string Spec, string Environment, string Profile, int ProfileVersion, string Driver, int DriverVersion, AppObserved Observed,
+    IReadOnlyList<AppAssertion> Assertions, string Completion, string Cleanup, IReadOnlyList<ArtifactRef> Artifacts, DateTime ObservedAt)
+{
+    /// <summary>The version of this record that is written, and the newest that is read.</summary>
+    public const int Schema = 1;
+    /// <summary>What kind of record this is, in its fingerprint.</summary>
+    public const string Record = "appEvidence";
+
+    /// <summary>What keeps this from being whole evidence, in words; null when it is.</summary>
+    public string? Problem =>
+        !FactRules.Id(EvidenceId) || !FactRules.Id(RunId) || !FactRules.Id(TaskId) || !FactRules.Id(AttemptId) || !FactRules.Id(InvocationId) ? "The evidence, the run, the task, the go at the task and the driver's go are each named by an id."
+        : !CheckPurpose.All.Contains(Purpose) ? $"\"{Purpose}\" is not something a go is for."
+        : !GitIds.Full(Commit) || !GitIds.Full(Tree) || !GitIds.Full(Base) || Target != null && !GitIds.Full(Target) ? "The commit, its tree, the base and the target are full object ids: a short name or a branch is not an identity."
+        : Purpose == CheckPurpose.Landing != (LandingId != null) ? "Which landing it is of is said exactly for a go at what would land."
+        : LandingId != null && (!FactRules.Id(LandingId) || Target == null) ? "A go at what would land names the landing and the tip of the branch it would land on."
+        : !FactRules.Name(Scenario) || ScenarioVersion <= 0 || !FactRules.Name(Profile) || ProfileVersion <= 0 || !FactRules.Name(Driver) || DriverVersion <= 0 ? "The scenario, the profile and the driver are each named with a version of 1 or more."
+        : !Canonical.IsDigest(Spec) || !Canonical.IsDigest(Environment) ? "The scenario and the environment are named by their digests: a name alone can come to mean another thing."
+        : Observed.Process != null && !Canonical.IsDigest(Observed.Process) || Observed.Build != null && !Canonical.IsDigest(Observed.Build) ? "The process and the build that were observed are named by digests."
+        : Assertions.Any(a => !FactRules.Name(a.Step) || !FactRules.Name(a.Id) || a.Ordinal <= 0 || !AssertionOutcome.All.Contains(a.Outcome)) ? "Each thing seen names its step and itself, where it came in order, and whether it held, failed or wasn't looked at."
+        : FactRules.Twice(Assertions, a => a.Step + "/" + a.Id) is { } twice ? $"{twice} is reported twice: which of the two was seen isn't known."
+        : FactRules.Twice(Assertions, a => a.Ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture)) is { } place ? $"Two things are said to have come at {place} in the order of doing."
+        : Assertions.Any(a => a.Outcome == AssertionOutcome.NotObserved && a.Actual != "null") ? "Something that wasn't looked at has nothing that was seen for it."
+        : !AppCompletion.All.Contains(Completion) ? $"\"{Completion}\" is not a way a go ends."
+        : !AppCleanup.All.Contains(Cleanup) ? $"\"{Cleanup}\" is not something that can be said of what was put away."
+        : Artifacts.Any(a => !FactRules.Id(a.Id) || !Canonical.IsDigest(a.Digest)) || FactRules.Twice(Artifacts, a => a.Id) != null ? "Each thing kept beside it is named by an id, once, and the digest of its contents."
+        : null;
+
+    /// <summary>What it says, without when: every set in one order.</summary>
+    private JsonObject Said() => new()
+    {
+        ["schema"] = Schema, ["evidenceId"] = EvidenceId, ["run"] = RunId, ["task"] = TaskId, ["attempt"] = AttemptId, ["invocation"] = InvocationId, ["purpose"] = Purpose,
+        ["commit"] = Commit, ["tree"] = Tree, ["base"] = Base, ["target"] = Target, ["landingId"] = LandingId,
+        ["scenario"] = Scenario, ["scenarioVersion"] = ScenarioVersion, ["spec"] = Spec, ["environment"] = Environment,
+        ["profile"] = Profile, ["profileVersion"] = ProfileVersion, ["driver"] = Driver, ["driverVersion"] = DriverVersion,
+        ["observed"] = new JsonObject { ["process"] = Observed.Process, ["build"] = Observed.Build },
+        ["assertions"] = new JsonArray([.. Assertions.OrderBy(a => a.Step, StringComparer.Ordinal).ThenBy(a => a.Id, StringComparer.Ordinal).Select(a => (JsonNode)new JsonObject
+        {
+            ["step"] = a.Step, ["id"] = a.Id, ["ordinal"] = a.Ordinal, ["outcome"] = a.Outcome, ["expected"] = FactRules.Node(a.Expected), ["actual"] = FactRules.Node(a.Actual),
+        })]),
+        ["completion"] = Completion, ["cleanup"] = Cleanup,
+        ["artifacts"] = new JsonArray([.. Artifacts.OrderBy(a => a.Id, StringComparer.Ordinal).Select(a => (JsonNode)new JsonObject { ["id"] = a.Id, ["digest"] = a.Digest })]),
+    };
+
+    /// <summary>
+    /// What duplicates are found by: a digest of everything it says (<see cref="Canonical.Digest"/>), without
+    /// <see cref="ObservedAt"/> and with every set in one order. The same go delivered twice is one piece of evidence.
+    /// </summary>
+    public string Fingerprint => Canonical.Digest(Record, Said());
+
+    /// <summary>As it is kept: every property written, what is absent as null, every set in one order.</summary>
+    public JsonObject ToJson()
+    {
+        var o = Said();
+        o["observedAt"] = FactRules.Time(ObservedAt);
+        return o;
+    }
+
+    /// <summary>The evidence kept as <paramref name="json"/>, or why it isn't read.</summary>
+    public static FactRead<AppEvidence> Read(string? json) => FactObject.Read(json, "The application evidence", Schema, o =>
+    {
+        var (id, run, task, attempt, invocation, purpose) = (o.Text("evidenceId"), o.Text("run"), o.Text("task"), o.Text("attempt"), o.Text("invocation"), o.Text("purpose"));
+        var (commit, tree, @base, target, landing) = (o.Text("commit"), o.Text("tree"), o.Text("base"), o.TextOrNull("target"), o.TextOrNull("landingId"));
+        var (scenario, scenarioVersion, spec, environment) = (o.Text("scenario"), o.Int("scenarioVersion", int.MinValue), o.Text("spec"), o.Text("environment"));
+        var (profile, profileVersion, driver, driverVersion) = (o.Text("profile"), o.Int("profileVersion", int.MinValue), o.Text("driver"), o.Int("driverVersion", int.MinValue));
+        var seen = o.Object("observed");
+        var observed = new AppObserved(seen.TextOrNull("process"), seen.TextOrNull("build"));
+        seen.Done();
+        var assertions = o.List("assertions", a => new AppAssertion(a.Text("step"), a.Text("id"), a.Int("ordinal", int.MinValue), a.Text("outcome"), a.Json("expected"), a.Json("actual")));
+        var (completion, cleanup) = (o.Text("completion"), o.Text("cleanup"));
+        var artifacts = o.List("artifacts", a => new ArtifactRef(a.Text("id"), a.Text("digest")));
+        var at = o.Time("observedAt");
+        o.Done();
+        var evidence = new AppEvidence(id, run, task, attempt, invocation, purpose, commit, tree, @base, target, landing, scenario, scenarioVersion, spec, environment, profile, profileVersion, driver, driverVersion,
+            observed, assertions, completion, cleanup, artifacts, at);
+        return evidence.Problem is { } problem ? throw o.NotWhole(problem) : evidence;
+    });
+}
+
+/// <summary>
+/// What evidence is asked for now: exactly what a go would have to have been a go at to say anything of it. Every
+/// part of it is compared (<see cref="AppFreshness.Of"/>): the same files are not enough.
+/// </summary>
+/// <param name="Build">The digest of what is built and would be started now; null while that isn't known.</param>
+internal sealed record AppNeed(string RunId, string TaskId, string AttemptId, string Purpose, string Commit, string Tree, string Base, string? Target, string? LandingId,
+    string Scenario, int ScenarioVersion, string Spec, string Environment, string Profile, int ProfileVersion, string Driver, int DriverVersion, string? Build)
+{
+    /// <summary>What <paramref name="e"/> was itself a go at.</summary>
+    public static AppNeed Of(AppEvidence e) => new(e.RunId, e.TaskId, e.AttemptId, e.Purpose, e.Commit, e.Tree, e.Base, e.Target, e.LandingId, e.Scenario, e.ScenarioVersion, e.Spec, e.Environment,
+        e.Profile, e.ProfileVersion, e.Driver, e.DriverVersion, e.Observed.Build);
+}
+
+/// <summary>What moved between a go and what is asked for now. Any one of them, and the go says nothing of it.</summary>
+internal static class AppStale
+{
+    public const string Commit = "commit", Tree = "tree", Base = "base", Target = "target", Landing = "landing", Profile = "profile", Driver = "driver", Scenario = "scenario", Spec = "spec",
+        Environment = "environment", Run = "run", Task = "task", Attempt = "attempt", Purpose = "purpose", Build = "build";
+    /// <summary>The build wasn't observed by the go, or isn't known for what is asked now: unknown is never taken for the same.</summary>
+    public const string BuildUnknown = "buildUnknown";
+}
+
+/// <summary>
+/// Whether evidence still says anything of what is asked for now. Stricter than the same files: a new target,
+/// profile, driver, version of the scenario, go at the task or build needs a new observation, and so does another
+/// commit that happens to hold the same tree, which takes nothing over from the one that was observed.
+/// </summary>
+/// <param name="Changed">What moved, each an <see cref="AppStale"/>, in one order. Empty when the evidence applies.</param>
+/// <param name="Why">The same in words for the person; null when the evidence applies.</param>
+internal sealed record AppFreshness(IReadOnlyList<string> Changed, string? Why)
+{
+    /// <summary>Whether the evidence is of exactly what is asked for.</summary>
+    public bool Applies => Changed.Count == 0;
+
+    /// <summary>How <paramref name="e"/> stands to what is asked for <paramref name="now"/>.</summary>
+    public static AppFreshness Of(AppEvidence e, AppNeed now)
+    {
+        var changed = new List<string>();
+        var why = new List<string>();
+        void Moved(bool moved, string what, string words)
+        {
+            if (!moved) return;
+            changed.Add(what);
+            why.Add(words);
+        }
+        Moved(e.Commit != now.Commit, AppStale.Commit, e.Tree == now.Tree
+            ? $"It was of the commit {GitIds.Short(e.Commit)}, and what is asked about is {GitIds.Short(now.Commit)}: the same files, and another commit, which takes nothing over from the one that was observed."
+            : $"It was of the commit {GitIds.Short(e.Commit)}, and what is asked about is {GitIds.Short(now.Commit)}.");
+        Moved(e.Tree != now.Tree, AppStale.Tree, "The files are not the ones it ran against.");
+        Moved(e.Base != now.Base, AppStale.Base, "The commit the work started from is another.");
+        Moved(e.Target != now.Target, AppStale.Target, "The branch it is to land on has moved, or is another.");
+        Moved(e.LandingId != now.LandingId, AppStale.Landing, "It was of another landing.");
+        Moved(e.Profile != now.Profile || e.ProfileVersion != now.ProfileVersion, AppStale.Profile, $"The profile is {now.Profile} version {now.ProfileVersion}, and it ran with {e.Profile} version {e.ProfileVersion}.");
+        Moved(e.Driver != now.Driver || e.DriverVersion != now.DriverVersion, AppStale.Driver, $"The driver is {now.Driver} version {now.DriverVersion}, and it ran with {e.Driver} version {e.DriverVersion}.");
+        Moved(e.Scenario != now.Scenario || e.ScenarioVersion != now.ScenarioVersion, AppStale.Scenario, $"The scenario is {now.Scenario} version {now.ScenarioVersion}, and it was a go at {e.Scenario} version {e.ScenarioVersion}.");
+        Moved(e.Spec != now.Spec, AppStale.Spec, "The scenario as it is approved now is not the one it was a go at.");
+        Moved(e.Environment != now.Environment, AppStale.Environment, "What it ran in (the driver's build, the fixture, what the profile resolves to) has changed.");
+        Moved(e.RunId != now.RunId, AppStale.Run, "It belongs to another run.");
+        Moved(e.TaskId != now.TaskId, AppStale.Task, "It belongs to another task.");
+        Moved(e.AttemptId != now.AttemptId, AppStale.Attempt, "The task has been done again since: it was of an earlier go.");
+        Moved(e.Purpose != now.Purpose, AppStale.Purpose, $"It was run for something else ({e.Purpose}, and {now.Purpose} is asked for).");
+        if (e.Observed.Build == null || now.Build == null) Moved(true, AppStale.BuildUnknown, e.Observed.Build == null ? "Which build it ran against wasn't observed." : "What is built now isn't known yet, so nothing says it ran against that.");
+        else Moved(e.Observed.Build != now.Build, AppStale.Build, "What is built now is not what it ran against.");
+        return new AppFreshness(changed, changed.Count == 0 ? null : string.Join(" ", why));
+    }
+}

@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "host": "github.com",
+  "baseRepositoryId": "R_kgDOExample1",
+  "headRepositoryId": "R_kgDOExample2",
+  "baseRef": "refs/heads/main",
+  "headRef": "refs/heads/fix",
+  "localRepository": "repo-identity-1",
+  "run": "run1",
+  "number": 12,
+  "nodeId": "PR_kwDOExample12",
+  "pendingOperation": null
+}
