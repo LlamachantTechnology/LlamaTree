@@ -491,6 +491,16 @@ test('the person\u2019s examples are said under the result in the host\u2019s wo
   // Shown, with no note about it: both lines, the second saying that each was reported.
   const whole = { state: 'shown', stateText: 'shown', said: 'All 2 kept examples hold on this tree.', reportLine: 'What the evaluator reported on the result: 2 of 2 reported: 2 held, 0 failed.' };
   assert.deepEqual(checks.examplesLines(whole, ['No review requested: nobody but its writers has read the result.']), ['The examples you gave: shown. All 2 kept examples hold on this tree.', whole.reportLine]);
+  // Several failing examples: the page's sentence and count, name for name and in the page's order, with nothing added, dropped or put another way round.
+  // (The two are what the page gives for a result failing two of three, as a new feature and as a refactor one of whose failures the starting commit had:
+  // EngineeringExamplesRunTests.Several_failing_examples_are_named_and_counted_the_same_... holds the page to these very strings.)
+  const counted = 'What the evaluator reported on the result: 3 of 3 reported: 1 held, 2 failed ("contained", "adjacent").';
+  const feature = { state: 'contradicted', stateText: 'contradicted', said: 'The examples "adjacent", "contained" don\'t hold on this tree.', reportLine: counted };
+  assert.deepEqual(checks.examplesLines(feature, []), ['The examples you gave: contradicted. The examples "adjacent", "contained" don\'t hold on this tree.', counted]);
+  const refactor = { state: 'contradicted', stateText: 'contradicted', said: 'The example "contained" doesn\'t hold on this tree. It held on the commit the run started from.', reportLine: counted };
+  assert.deepEqual(checks.examplesLines(refactor, ['No review requested.']), ['The examples you gave: contradicted. The example "contained" doesn\'t hold on this tree. It held on the commit the run started from.', counted]);
+  // Where a note says the sentence already, the count alone is added, names and all.
+  assert.deepEqual(checks.examplesLines(feature, ['The examples you gave for this run don\'t show that the result does what was asked (contradicted): ' + feature.said]), [counted]);
   // Nothing is made up: no examples, or none applied to the result yet.
   assert.deepEqual(checks.examplesLines(null, []), []);
   assert.deepEqual(checks.examplesLines(undefined, undefined), []);

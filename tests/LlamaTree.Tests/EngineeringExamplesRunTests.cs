@@ -959,6 +959,74 @@ public class EngineeringExamplesRunTests
         await Said("an example reported twice", "The evaluator's report of the examples isn't counted: \"adjacent\" is in it twice.", BehaviourOutcome.Insufficient, 0, 2, OriginState.NotShown, takeable: true);
     }
 
+    /// <summary>
+    /// One run whose result fails two of three examples, held to them as a new feature and then as a refactor (one of
+    /// the two fails on the starting commit too, so only the other is the change's). The evaluator reports the two
+    /// in another order than the examples are declared in. Each time the window's page, the lead's
+    /// engineering_status, record.json and record.md give the same state, the same sentence with the same names in
+    /// the same order, and the same counts with the same names in the same order.
+    /// </summary>
+    [Fact]
+    public async Task Several_failing_examples_are_named_and_counted_the_same_in_the_window_the_leads_tool_and_both_forms_of_the_record()
+    {
+        // The starting commit lets bookings that only touch overlap ("adjacent" fails there); its own test doesn't mind.
+        await using var b = await Bench.StartAsync(Start(null), Project("&lt;=", Weakened));
+        await PlanAsync(b);
+        await b.UntilAsync(() => b.Attempt("fix") is { SessionId: not null, Worktree: not null } && b.Dispatch.Idle, "the writer's session");
+        // The writer's change: only bookings that touch overlap. "adjacent" still fails, and "contained" fails now.
+        Write(b.Attempt("fix"), "booking.proj", "<Project>\n  <Target Name=\"Overlap\" Returns=\"$(Overlaps)\">\n    <PropertyGroup>\n      <Overlaps>false</Overlaps>\n      <Overlaps Condition=\"$(B) == $(C)\">true</Overlaps>\n    </PropertyGroup>\n  </Target>\n</Project>\n");
+        var made = await b.HandInAsync(b.Task("fix"), "hand-1");
+        await b.UntilAsync(() => b.Kind(TaskKind.Verification).Status == WorkStatus.Accepted && b.Attempt(b.Kind(TaskKind.Review)) is { SessionId: not null, Status: AttemptStatus.Running } && b.Dispatch.Idle, "the checks to pass and the review to start");
+        await b.ReviewAsync(EngineeringScheduler.Clean, "review-1");
+
+        // Declared as separated, contained, adjacent; reported as contained, adjacent, separated; each reported whatever it came to, and the evaluator ends with 0.
+        AcceptanceExample[] three = [Examples[3], Examples[2], Examples[0]];
+        static string Reports(string item, string bookings, string expected, string name) =>
+            $"    <MSBuild Projects=\"$(Checkout)/booking.proj\" Targets=\"Overlap\" Properties=\"{bookings}\"><Output TaskParameter=\"TargetOutputs\" ItemName=\"{item}\" /></MSBuild>\n"
+            + $"    <WriteLinesToFile File=\"$(Report)\" Lines=\"failed {name}\" Condition=\"'@({item})' != '{expected}'\" />\n"
+            + $"    <WriteLinesToFile File=\"$(Report)\" Lines=\"held {name}\" Condition=\"'@({item})' == '{expected}'\" />\n";
+        var evaluator = "<Project>\n  <Target Name=\"Accept\">\n    <WriteLinesToFile File=\"$(Report)\" Lines=\"llamatree-examples 1\" Overwrite=\"true\" />\n"
+            + Reports("Contained", "A=9;B=12;C=10;D=11", "true", "contained") + Reports("Adjacent", "A=9;B=10;C=10;D=11", "false", "adjacent") + Reports("Separated", "A=9;B=10;C=11;D=12", "false", "separated")
+            + "  </Target>\n</Project>\n";
+
+        async Task<EngineeringReliabilityTests.Shown> Said(string step, int version, string state, string said, string counted, string[] failed, bool onBase)
+        {
+            await b.UntilAsync(() => b.Run.Behaviour.Any(e => e.Version == version && e.Commit == made) && (!onBase || b.Run.Behaviour.Any(e => e.Version == version && e.Commit == b.Run.BaseCommit)) && b.Dispatch.Idle, step + ": the examples to be applied");
+            var shown = await b.AgreeAsync(step, EngineeringScheduler.Status(b.Run), withheld: $"Version {version} of the examples you gave for this run doesn't hold on the result");
+            foreach (var (where, all) in new[] { ("the window", (JsonNode)shown.Page), ("engineering_status", shown.View), ("record.json", shown.Record) })
+            {
+                var (kept, decision) = (all["acceptance"]!, all["decision"]!);
+                var tally = kept["tally"]!;
+                Assert.True((state, said, counted, "What the evaluator reported on the result: " + counted) == (kept["state"]!.GetValue<string>(), kept["said"]!.GetValue<string>(), tally["text"]!.GetValue<string>(), kept["reportLine"]!.GetValue<string>()),
+                    $"{step}: {where} says {kept["state"]}: {kept["said"]} / {tally.ToJsonString()}");
+                Assert.Equal(failed, tally["failed"]!.AsArray().Select(n => n!.GetValue<string>()));
+                // What the window's lines are made of (EngineeringChecks.examplesLines puts these three out as they are; tests/web/engineering-checks.test.js holds it to that with these strings).
+                Assert.Equal("contradicted", kept["stateText"]!.GetValue<string>());
+                Assert.Equal((BehaviourOutcome.FailedExpectation, 3, 3, 1), (tally["state"]!.GetValue<string>(), tally["examples"]!.GetValue<int>(), tally["reported"]!.GetValue<int>(), tally["held"]!.AsArray().Count));
+                Assert.Equal((state, said, tally.ToJsonString()), (decision["behaviour"]!.GetValue<string>(), decision["behaviourWhy"]!.GetValue<string>(), decision["tally"]!.ToJsonString()));
+            }
+            // record.md: the same sentence and the same count, as text.
+            Assert.Contains(said, shown.Text);
+            Assert.Contains("What the evaluator reported on the result: " + counted, shown.Text);
+            Assert.Equal((state, said), (shown.Decision.Behaviour, shown.Decision.BehaviourWhy));
+            Assert.All(shown.All, t => Assert.DoesNotContain("git merge --ff-only", t));
+            Assert.Equal(ResultLabel.ChecksPassed, SeenStrictly.IfStrict(shown.Run).Label);
+            return shown;
+        }
+        const string Counted = "3 of 3 reported: 1 held, 2 failed (\"contained\", \"adjacent\").";
+
+        // A new feature: both failures are the result's, named in the one order.
+        await b.Runs.KeepExamplesAsync(b.RunId, b.Repo.Root, _ => new AcceptanceStart(AcceptanceKind.Feature, Command, three, Evaluator: [("acceptance.proj", evaluator)]));
+        var feature = await Said("a feature failing two of three", 1, OriginState.Contradicted, "The examples \"adjacent\", \"contained\" don't hold on this tree.", Counted, ["contained", "adjacent"], onBase: false);
+        Assert.Equal((BehaviourOutcome.FailedExpectation, 0), (feature.Run.Behaviour[^1].Outcome, feature.Run.Behaviour[^1].ExitCode));
+
+        // A refactor: "adjacent" fails on the starting commit too, so it isn't the change's; "contained" is, and is the one named. The counts are of the result's go, as before.
+        await b.Runs.KeepExamplesAsync(b.RunId, b.Repo.Root, current => new AcceptanceStart(AcceptanceKind.Refactor, current!.Command, three, Evaluator: [("acceptance.proj", evaluator)], Why: "Held as a refactor."));
+        var refactor = await Said("a refactor with one failure of its own", 2, OriginState.Contradicted, "The example \"contained\" doesn't hold on this tree. It held on the commit the run started from. 2 earlier results were made with other examples or another evaluator and aren't counted.", Counted, ["contained", "adjacent"], onBase: true);
+        var there = refactor.Run.Behaviour.Last(e => e.Version == 2 && e.Commit == b.Run.BaseCommit);
+        Assert.Equal((BehaviourOutcome.FailedExpectation, "3 of 3 reported: 2 held, 1 failed (\"adjacent\")."), (there.Outcome, ExampleTally.Of(there).Text));
+    }
+
     // ---------------------------------------------------------------- the same examples given again as a new version, to a run that is over (review 4)
 
     [Fact]

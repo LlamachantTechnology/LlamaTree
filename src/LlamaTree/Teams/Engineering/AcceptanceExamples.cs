@@ -234,10 +234,13 @@ internal sealed class AcceptanceStore(EngineeringStore store, TimeProvider? time
     /// </summary>
     public static string? Misplaced(string folder, IEnumerable<string> checkouts, bool? windows = null)
     {
+        // Each folder as it really is, where it is this machine's (a test's made-up paths of another system are held as given): one reached through a link, or named with a device prefix, is the folder it leads to.
+        string Really(string path) => windows == null ? OriginPaths.Real(path) : path;
+        var kept = Really(folder);
         foreach (var c in checkouts.Where(c => !string.IsNullOrWhiteSpace(c)))
         {
-            if (OriginPaths.Inside(folder, c, windows)) return $"The examples would be kept in {folder}, which is inside {c}, a folder the work is done in: they must be where the work can't change them as part of itself.";
-            if (OriginPaths.Inside(c, folder, windows)) return $"{c}, a folder the work is done in, is inside {folder}, where the examples would be kept.";
+            if (OriginPaths.Inside(kept, Really(c), windows)) return $"The examples would be kept in {folder}, which is inside {c}, a folder the work is done in: they must be where the work can't change them as part of itself.";
+            if (OriginPaths.Inside(Really(c), kept, windows)) return $"{c}, a folder the work is done in, is inside {folder}, where the examples would be kept.";
         }
         return null;
     }
@@ -366,8 +369,11 @@ internal static class ExampleReports
     /// What the evaluator left at <paramref name="file"/>, held against <paramref name="set"/>'s names: null when it
     /// left nothing (no file, or an empty one), else the report, with why where it can't be gone by.
     /// </summary>
-    public static ExampleReport? Read(AcceptanceSet set, string file)
+    /// <param name="contents">For a test: gives the file's bytes, up to one more than <see cref="MaxBytes"/>, in place of opening it.</param>
+    /// <param name="limit">For a test: how long the contents are waited for; <see cref="ReadSeconds"/> seconds when null.</param>
+    public static ExampleReport? Read(AcceptanceSet set, string file, Func<string, byte[]>? contents = null, TimeSpan? limit = null)
     {
+        var wait = limit ?? TimeSpan.FromSeconds(ReadSeconds);
         var names = set.Examples.Select(e => e.Name).ToList();
         ExampleReport Not(string problem) => new([], [], names, problem);
         byte[] bytes;
@@ -385,11 +391,12 @@ internal static class ExampleReports
             // nobody writes to), and applying the examples must not wait on it for ever.
             var reading = Task.Run(() =>
             {
+                if (contents != null) return contents(file);
                 using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 var read = new byte[MaxBytes + 1];
                 return read[..stream.ReadAtLeast(read, read.Length, throwOnEndOfStream: false)];
             });
-            if (!reading.Wait(TimeSpan.FromSeconds(ReadSeconds))) return Not($"it couldn't be read in {ReadSeconds} seconds: what is there isn't a file with its contents in it");
+            if (!reading.Wait(wait)) return Not($"it couldn't be read in {wait.TotalSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} seconds: what is there isn't a file with its contents in it");
             bytes = reading.Result;
             if (bytes.Length > MaxBytes) return Not($"it is larger than {MaxBytes / 1024} KiB");
         }
@@ -452,6 +459,9 @@ internal sealed partial class EvaluatorRunner(EngineeringStore store, Acceptance
 {
     private readonly TimeProvider time = time ?? TimeProvider.System;
 
+    /// <summary>For a test: how a go's report is read, where it isn't <see cref="ExampleReports.Read"/> as it is (one whose contents never come, without a pipe to stand there).</summary>
+    internal Func<AcceptanceSet, string, ExampleReport?>? Reading { get; set; }
+
     // What a failing example looks like in what an evaluator prints: Python's assert, MSBuild's and compilers' "error ACCEPT…: name", or a line of its own.
     [GeneratedRegex(@"(?:\bAssertionError|\berror ACCEPT\w*\s*|\bACCEPTANCE FAILED)\s*:\s*(.+?)(?:\s+\[[^\]]*\])?\s*$", RegexOptions.CultureInvariant)]
     private static partial Regex Assertion();
@@ -511,7 +521,9 @@ internal sealed partial class EvaluatorRunner(EngineeringStore store, Acceptance
         try { (reports, reportFile) = ExampleReports.Fresh(temp); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return Evidence(BehaviourOutcome.Broken, null, null, "No folder could be made for the evaluator's report, so it wasn't started: " + ex.Message, null); }
         // Never in what is judged, nor beside what judges: were the temporary folder itself inside one of them, the work or the kept files would hold the report.
-        if (OriginPaths.Inside(reports, full) || OriginPaths.Inside(reports, home))
+        // Each of the three as it really is: a copy, a temporary folder or a kept-files folder reached through a link the person made, or named with a device prefix, still contains what it contains.
+        var really = OriginPaths.Real(reports);
+        if (OriginPaths.Inside(really, OriginPaths.Real(full)) || OriginPaths.Inside(really, OriginPaths.Real(home)))
         {
             ExampleReports.Remove(reports);
             return Evidence(BehaviourOutcome.Broken, null, null, "The folder for the evaluator's report would lie inside the files being judged or the kept files, so the evaluator wasn't started.", null);
@@ -523,7 +535,7 @@ internal sealed partial class EvaluatorRunner(EngineeringStore store, Acceptance
         {
             ran = await KeptProcess.RunAsync(set.Command.Executable, arguments, home, null, set.Command.TimeoutSeconds, ct);
             // Read once, now. An evaluator that was stopped, or was never started, reported nothing that is read.
-            report = ran.Missing || ran.TimedOut ? null : ExampleReports.Read(set, reportFile);
+            report = ran.Missing || ran.TimedOut ? null : (Reading ?? ((s, f) => ExampleReports.Read(s, f)))(set, reportFile);
         }
         finally { ExampleReports.Remove(reports); }
         var (outcome, example, message) = Classify(set, ran, report);

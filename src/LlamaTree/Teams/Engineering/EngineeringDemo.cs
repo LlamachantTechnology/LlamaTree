@@ -168,8 +168,9 @@ internal static class EngineeringDemo
     /// The person's examples, kept outside the repository: four cases the rule must get right, judged by a script of
     /// their own, which reports each of them by its name in the file it is given for that.
     /// </summary>
-    internal static AcceptanceStart Examples() => new(AcceptanceKind.BugFix,
-        OperatingSystem.IsWindows() ? new EvaluatorCommand("cmd", ["/d", "/c", ".\\accept.cmd", "{checkout}", ExampleReports.Placeholder], 120) : new EvaluatorCommand("sh", ["accept.sh", "{checkout}", ExampleReports.Placeholder], 120),
+    /// <param name="windows">Which system's script: this one's when null. (A test asks for the other's, where it can run it.)</param>
+    internal static AcceptanceStart Examples(bool? windows = null) => new(AcceptanceKind.BugFix,
+        windows ?? OperatingSystem.IsWindows() ? new EvaluatorCommand("cmd", ["/d", "/c", ".\\accept.cmd", "{checkout}", ExampleReports.Placeholder], 120) : new EvaluatorCommand("sh", ["accept.sh", "{checkout}", ExampleReports.Placeholder], 120),
         [
             new("adjacent", "9-10 and 10-11 don't overlap"), new("reverse-adjacent", "10-11 and 9-10 don't overlap"),
             new("contained", "9-12 and 10-11 overlap"), new("separated", "9-10 and 11-12 don't overlap"),
@@ -177,7 +178,7 @@ internal static class EngineeringDemo
         Evaluator:
         [
             ("examples.txt", "adjacent 9 10 10 11 false\nreverse-adjacent 10 11 9 10 false\ncontained 9 12 10 11 true\nseparated 9 10 11 12 false\n"),
-            OperatingSystem.IsWindows() ? ("accept.cmd", Cmd("examples.txt", "%~1\\booking.py", "", ExampleFails, each: true)) : ("accept.sh", Sh("examples.txt", "$1/booking.py", "", ExampleFails, each: true)),
+            windows ?? OperatingSystem.IsWindows() ? ("accept.cmd", Cmd("examples.txt", "%~1\\booking.py", "", ExampleFails, each: true)) : ("accept.sh", Sh("examples.txt", "$1/booking.py", "", ExampleFails, each: true)),
         ]);
 
     // ---------------------------------------------------------------- the same story of a real .NET project (--dotnet)

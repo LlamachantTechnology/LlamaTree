@@ -871,8 +871,8 @@ public class EngineeringDecisionTests
     /// named the first only). Each is one the comparison now words or decides differently. Opened: nothing becomes
     /// shown or verified that wasn't; one kept as shown stays so only where every example is reported as held on the
     /// result; and what is said of the result in the window, to the lead and in both forms of the record is what the
-    /// comparison comes to now. Where a sentence is shown as it was kept, that is said here: the fact kept with the
-    /// step of the checks' go (it is lowered when it was kept as shown and isn't; one kept as less is left as kept).
+    /// comparison comes to now: the kept sentence is said nowhere, of the result, of the go at landing or of the
+    /// checks' step.
     /// </summary>
     [Theory]
     // A refactor whose starting commit fails "A" and whose result fails "A" and "B": kept as not shown, "B" never named.
@@ -936,10 +936,8 @@ public class EngineeringDecisionTests
         var kept = Assert.Single(opened.Landings);
         Assert.Equal((nowState, nowWhy, d.Label), (kept.Behaviour, kept.BehaviourWhy, kept.Label));
         var facts = opened.Evidence.Single().Steps!.Where(st => st.Origin != null).Select(st => st.Origin!.Behaviour).ToList();
-        Assert.All(facts, fact => Assert.True(!AcceptanceRules.Shown(fact.State) || held, $"a step's fact: {fact.State}: {fact.Why}"));
-        // The step's fact: said as the comparison says it now where it was kept as shown and isn't; else as it was kept.
-        Assert.All(facts, fact => Assert.Equal(keptState == OriginState.Shown && !held ? (nowState, nowWhy) : (keptState, keptWhy), (fact.State, fact.Why)));
-        if (!held) NowhereVerified(opened);
+        Assert.NotEmpty(facts);
+        Assert.All(facts, fact => Assert.Equal((nowState, nowWhy), (fact.State, fact.Why)));
 
         // What is said of the result, in each place: the comparison's verdict now, in the same words; the kept sentence is nowhere said of the result.
         var (page, view, record) = (EngineeringBoard.Page(opened), LlamaTree.Panels.EngineeringTools.View(opened, "lead"), EngineeringRecord.Build(opened, _ => null, T0));
@@ -950,8 +948,9 @@ public class EngineeringDecisionTests
         {
             var stale = new[] { page.ToJsonString(), view.ToJsonString(), record.ToJsonString(), EngineeringRecord.Text(record), EngineeringBoard.Panel(opened).ToJsonString() }.Select(t => t.Replace("\\u0022", "\"").Replace("\\\"", "\"")).ToList();
             var where = string.Join(", ", new[] { "page", "view", "record.json", "record.md", "panel" }.Where((_, i) => stale[i].Contains(keptWhy)));
-            Assert.Equal(keptState == OriginState.Shown ? "" : "STALE-WHERE", where);
+            Assert.Equal("", where);
         }
+        if (!held) Assert.All(new[] { page, view, record, EngineeringBoard.Panel(opened) }, shown => Assert.DoesNotContain("\"label\":\"verified\"", shown.ToJsonString()));
     }
 
     /// <summary>

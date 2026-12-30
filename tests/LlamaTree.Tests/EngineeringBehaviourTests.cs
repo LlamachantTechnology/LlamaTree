@@ -921,6 +921,83 @@ public class EngineeringBehaviourTests
         }
     }
 
+    /// <summary>
+    /// What stands where the report is to be may never give its contents (a pipe nobody writes to), or never end.
+    /// Neither is waited on for ever, and neither is a pass: an evaluator that ended with 0 on work that gets every
+    /// example right, whose report can't be read in the time allowed or is more than a report may hold, has shown nothing.
+    /// </summary>
+    [Fact]
+    public async Task A_report_whose_contents_never_come_or_never_end_is_not_waited_on_for_ever_and_is_never_a_pass()
+    {
+        using var f = new Fixture();
+        f.Repo.Commit(("booking.proj", Booking("&lt;")));
+        var (commit, tree) = (f.Head(), f.Tree());
+        var set = f.Sets.Keep(Fixture.Run, AcceptanceKind.Feature, commit, Command, Two, [("acceptance.proj", Reports(["adjacent", "contained"]))], [], [f.Repo.Root]);
+        // The control: read as it is, both are reported as held, and that is a pass.
+        var read = await f.Runner.RunAsync(Fixture.Run, set, f.Repo.Root, commit, tree, BehaviourRole.Candidate);
+        Assert.True(read.Outcome == BehaviourOutcome.Passed, f.Store.ReadArtifact(Fixture.Run, read.LogRef ?? "none"));
+
+        using var never = new ManualResetEventSlim();
+        try
+        {
+            // Its contents never come: the reader is still waiting when the time allowed is over (it is let go only when the test ends).
+            var asked = 0;
+            f.Runner.Reading = (s, file) => ExampleReports.Read(s, file, _ => { asked++; never.Wait(); return []; }, TimeSpan.FromMilliseconds(100));
+            var stuck = await f.Runner.RunAsync(Fixture.Run, set, f.Repo.Root, commit, tree, BehaviourRole.Candidate);
+            Assert.Equal((BehaviourOutcome.Insufficient, 0, 1), (stuck.Outcome, stuck.ExitCode, asked));
+            Assert.Equal("it couldn't be read in 0.1 seconds: what is there isn't a file with its contents in it", stuck.Report!.Problem);
+            var shown = AcceptanceRules.Judge(set, [stuck], tree);
+            Assert.Equal((OriginState.NotShown, false), (shown.State, AcceptanceRules.AllowsVerified(shown.State)));
+            Assert.StartsWith("The evaluator's report of the examples isn't counted: it couldn't be read in 0.1 seconds", shown.Tally!.Text);
+            Assert.False(EngineeringBehaviour.NotRun(stuck));   // nor is it applied again and again for that
+            // The time allowed, where none is given, is the ten seconds the format says.
+            Assert.Equal(10, ExampleReports.ReadSeconds);
+
+            // It never ends: no more is taken than one byte past what a report may hold, and that is too large, whatever it begins with.
+            var endless = System.Text.Encoding.UTF8.GetBytes($"{ExampleReports.Header} {ExampleReports.Format}\nheld adjacent\nheld contained\n".PadRight(ExampleReports.MaxBytes + 1, '\n'));
+            f.Runner.Reading = (s, file) => ExampleReports.Read(s, file, _ => endless);
+            var large = await f.Runner.RunAsync(Fixture.Run, set, f.Repo.Root, commit, tree, BehaviourRole.Candidate);
+            Assert.Equal((BehaviourOutcome.Insufficient, "it is larger than 64 KiB"), (large.Outcome, large.Report!.Problem));
+            // And a reader that fails is a report that couldn't be read, not an error of the go.
+            f.Runner.Reading = (s, file) => ExampleReports.Read(s, file, _ => throw new IOException("The pipe has been ended."));
+            var broken = await f.Runner.RunAsync(Fixture.Run, set, f.Repo.Root, commit, tree, BehaviourRole.Candidate);
+            Assert.Equal((BehaviourOutcome.Insufficient, "it couldn't be read: The pipe has been ended."), (broken.Outcome, broken.Report!.Problem));
+        }
+        finally { never.Set(); }
+    }
+
+    /// <summary>
+    /// The demonstration's evaluator as it is on Linux and macOS, a shell script, run here wherever there is an sh:
+    /// it reports each of the four examples by name in the file it is given, the failing ones as failing, as the
+    /// command script does on Windows.
+    /// </summary>
+    [NeedsToolFact("sh")]
+    public async Task The_demonstrations_shell_evaluator_reports_each_example_by_name()
+    {
+        var (sh, first) = Tools.Find("sh")!.Value;
+        using var f = new Fixture();
+        var demo = EngineeringDemo.Examples(windows: false);
+        Assert.Equal(("sh", "accept.sh"), (demo.Command.Executable, demo.Command.Arguments[0]));
+        var command = demo.Command with { Executable = sh, Arguments = [.. first, .. demo.Command.Arguments] };
+        const string Rule = "# The rule.\nRULE = \"{0}\"\n";
+        f.Repo.Commit(("booking.py", string.Format(Rule, "LEQ")));   // touching counts as overlapping: the two "adjacent" examples fail
+        var (wrong, wrongTree) = (f.Head(), f.Tree());
+        f.Repo.Commit(("booking.py", string.Format(Rule, "LSS")));
+        var (right, rightTree) = (f.Head(), f.Tree());
+        var set = f.Sets.Keep(Fixture.Run, demo.Kind, wrong, command, demo.Examples, demo.Evaluator!, [], [f.Repo.Root]);
+
+        f.Repo.Git("checkout", "-q", wrong);
+        var onBase = await f.Runner.RunAsync(Fixture.Run, set, f.Repo.Root, wrong, wrongTree, BehaviourRole.Base);
+        Assert.True(onBase.Outcome == BehaviourOutcome.FailedExpectation, onBase.Message + f.Store.ReadArtifact(Fixture.Run, onBase.LogRef ?? "none"));
+        Assert.Equal("4 of 4 reported: 2 held, 2 failed (\"adjacent\", \"reverse-adjacent\").", ExampleTally.Of(onBase).Text);
+        f.Repo.Git("checkout", "-q", right);
+        var onResult = await f.Runner.RunAsync(Fixture.Run, set, f.Repo.Root, right, rightTree, BehaviourRole.Candidate);
+        Assert.True(onResult.Outcome == BehaviourOutcome.Passed, onResult.Message + f.Store.ReadArtifact(Fixture.Run, onResult.LogRef ?? "none"));
+        Assert.Equal("4 of 4 reported: 4 held, 0 failed.", ExampleTally.Of(onResult).Text);
+        var shown = AcceptanceRules.Judge(set, [onBase, onResult], rightTree);
+        Assert.Equal((OriginState.Shown, "All 4 kept examples hold on this tree, and \"adjacent\", \"reverse-adjacent\" didn't on the commit the run started from: the behaviour asked for is there now and wasn't before."), (shown.State, shown.Why));
+    }
+
     /// <summary>The kept files are no better placed for the folder the work is done in being named under a second spelling: inside it is inside it.</summary>
     [Fact]
     public void Kept_files_inside_a_folder_the_work_is_done_in_are_misplaced_under_a_second_spelling_of_either()

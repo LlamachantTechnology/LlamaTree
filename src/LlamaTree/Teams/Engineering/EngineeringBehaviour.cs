@@ -190,24 +190,33 @@ internal static class EngineeringBehaviour
     /// example says that it ended well (<see cref="BehaviourOutcome.EndedWell"/>), and the file may still call a
     /// step's fact, or a go at landing, shown by it. Each of those is asked again of its tree and, where the examples
     /// are no longer shown to hold on it, says what they show now; a go at landing kept as verified with that is no
-    /// longer called so. Only ever lowers: what was kept as less than shown stays as it was kept, and the go that can
-    /// be the one to take is graded again whole by <see cref="EngineeringCombined.Sync"/>. With no examples nothing is touched.
+    /// longer called so. A sentence kept from an earlier way of comparing (one that named the first failing example
+    /// only, or held the first on each side against each other) is likewise put as it is said now, so that a step or
+    /// a go at landing doesn't say one thing of a tree and the result another. Never raises: what was kept as less
+    /// than shown is not called shown by being opened (that is for the run's next event, which asks everything
+    /// again). With no examples nothing is touched.
     /// </summary>
     public static void Opened(EngineeringRun run)
     {
         if (Current(run) == null) return;
         foreach (var e in run.Evidence.Where(e => e.Steps != null && e.TreeId.Length > 0))
         {
-            if (!e.Steps!.Any(s => AcceptanceRules.Shown(s.Origin?.Behaviour.State))) continue;
+            if (!e.Steps!.Any(s => s.Origin != null)) continue;
             var fact = Verdict(run, e.TreeId, e.AttemptId?.StartsWith("landing:", StringComparison.Ordinal) == true ? BehaviourRole.Landing : RoleOf(run))!.Fact;
-            if (AcceptanceRules.Shown(fact.State)) continue;
-            foreach (var s in e.Steps!.Where(s => AcceptanceRules.Shown(s.Origin?.Behaviour.State))) s.Origin = s.Origin! with { Behaviour = fact };
+            foreach (var s in e.Steps!.Where(s => s.Origin != null && (AcceptanceRules.Shown(s.Origin.Behaviour.State) || !AcceptanceRules.Shown(fact.State)))) s.Origin = s.Origin! with { Behaviour = fact };
         }
-        foreach (var l in run.Landings.Where(l => l is { Commit: not null, Tree: not null } && AcceptanceRules.Shown(l.Behaviour)))
+        foreach (var l in run.Landings.Where(l => l is { Commit: not null, Tree: not null, Behaviour: not null }))
         {
-            if (Verdict(run, l.Tree, l.Commit == l.Result ? RoleOf(run) : BehaviourRole.Landing) is not { } now || AcceptanceRules.Shown(now.State)) continue;
+            if (Verdict(run, l.Tree, l.Commit == l.Result ? RoleOf(run) : BehaviourRole.Landing) is not { } now) continue;
+            if (AcceptanceRules.Shown(now.State))
+            {
+                // Still shown: in the words of now. Kept as less: left as it was kept.
+                if (AcceptanceRules.Shown(l.Behaviour)) l.BehaviourWhy = now.Why;
+                continue;
+            }
+            var was = l.Behaviour;
             (l.Behaviour, l.BehaviourWhy) = (now.State, now.Why);
-            if (l.Label == ResultLabel.Verified) (l.Label, l.NotVerifiedWhy) = (l.Commit == l.Result ? ResultLabel.ChecksPassed : null, l.Commit == l.Result ? l.NotVerifiedWhy : EngineeringCombined.Unverified(run, l));
+            if (AcceptanceRules.Shown(was) && l.Label == ResultLabel.Verified) (l.Label, l.NotVerifiedWhy) = (l.Commit == l.Result ? ResultLabel.ChecksPassed : null, l.Commit == l.Result ? l.NotVerifiedWhy : EngineeringCombined.Unverified(run, l));
         }
     }
 
@@ -290,10 +299,13 @@ internal static class EngineeringBehaviour
     /// </summary>
     public static void Fail(EngineeringRun run, EngineeringEvidence e, BehaviourVerdict verdict)
     {
+        const int ExpectedShown = 400;
         if (e.Outcome != CheckOutcome.Passed || verdict.State != OriginState.Contradicted) return;
         // What each example the tree is held to account for expects, by its name (never by which the sentence has first).
         var failing = verdict.Failing.Select(n => Current(run)?.Examples.FirstOrDefault(x => x.Name == n)).Where(x => x is { Expected.Length: > 0 }).ToList();
-        var expects = failing.Count == 0 ? "" : verdict.Failing.Count == 1 ? $" It expects: {failing[0]!.Expected}." : " " + string.Join(" ", failing.Select(x => $"\"{x!.Name}\" expects: {x.Expected}."));
+        // In the person's words, and no more of them than can be read in a message: a very long one is cut, and said to be.
+        static string Words(string expected) => expected.Length <= ExpectedShown ? expected : $"{expected[..ExpectedShown]}… (cut: {expected.Length} characters in all)";
+        var expects = failing.Count == 0 ? "" : verdict.Failing.Count == 1 ? $" It expects: {Words(failing[0]!.Expected)}." : " " + string.Join(" ", failing.Select(x => $"\"{x!.Name}\" expects: {Words(x.Expected)}."));
         (e.Outcome, e.Note) = (CheckOutcome.Failed, $"The checks' own commands ended well, and the examples you gave for this run don't hold: {verdict.Why}{expects}");
         (e.Reasons ??= []).Add(e.Note);
     }
