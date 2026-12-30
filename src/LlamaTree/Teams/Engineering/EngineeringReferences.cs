@@ -38,6 +38,13 @@ internal sealed class ScenarioRef
     public DateTime? At { get; set; }
     /// <summary>Who approved it, as the run knew them ("person", or "worker:" and an id). Set by the run.</summary>
     public string? By { get; set; }
+    /// <summary>
+    /// What the scenario was approved to run with: the digest of the scenario and of the profile, driver and fixture
+    /// it runs with (<see cref="AppPinned.IdentityOf"/>, which is <see cref="AppKept.Identity"/>). Part of the
+    /// approval: the same scenario, version and digest approved to run with something else is another approval, given
+    /// by who may give one and kept beside this one, never in its place. Null on a reference kept before this was:
+    /// such an approval is still known, and is not good for running the scenario on.
+    /// </summary>
     public string? Identity { get; set; }
 
     /// <summary>The reference to <paramref name="spec"/>, which must be whole, pinned and approved; else why not, in words.</summary>
@@ -50,6 +57,7 @@ internal sealed class ScenarioRef
         !FactRules.Name(Id) || Version <= 0 ? "The scenario is named with a version of 1 or more."
         : !Canonical.IsDigest(Digest) ? "The scenario is named by its digest as approved."
         : !AppAuthorityRole.All.Contains(Role) || !FactRules.Id(Approval) ? "A scenario is approved by the owner or a test designer, by an approval that is named."
+        : Identity != null && !Canonical.IsDigest(Identity) ? "What a scenario is approved to run with is named by its digest."
         : null;
 }
 
@@ -151,8 +159,15 @@ internal sealed class ParentRef
 /// </summary>
 internal sealed class RunReferences
 {
-    /// <summary>The version of this part of a run that is written, and the newest that is read: a run whose part is newer is left as it is (<see cref="EngineeringStore"/>).</summary>
-    public const int CurrentVersion = 1;
+    /// <summary>
+    /// The version of this part of a run that is written, and the newest that is read: a run whose part is newer is
+    /// left as it is (<see cref="EngineeringStore"/>). 2 since an approval says what its scenario runs with
+    /// (<see cref="ScenarioRef.Identity"/>): a run's file is read by taking the properties that are known and letting
+    /// the rest go, so a LlamaTree of version 1 would read such a run and write it back without the field. Under 2 it
+    /// leaves the run alone instead. A part of version 1 is read as it is, and is written as 1 until this LlamaTree
+    /// changes it, when it becomes 2.
+    /// </summary>
+    public const int CurrentVersion = 2;
     /// <summary>The most of each a run keeps.</summary>
     public const int MaxScenarios = 500, MaxEvidence = 5000, MaxChildren = 200;
 
@@ -302,7 +317,13 @@ internal static class EngineeringReferences
         ];
     }
 
-    private static RunReferences Own(EngineeringRun run) => run.References ??= new RunReferences();
+    /// <summary>The run's references, to be changed: from then on of the version this LlamaTree writes.</summary>
+    private static RunReferences Own(EngineeringRun run)
+    {
+        var own = run.References ??= new RunReferences();
+        own.Version = RunReferences.CurrentVersion;
+        return own;
+    }
 
     // ---------------------------------------------------------------- the linked pull request
 
@@ -347,7 +368,9 @@ internal static class EngineeringReferences
         if (s.Problem is { } problem) return No(InvalidReference, problem);
         var current = Approved(run).FirstOrDefault(a => a.Id == s.Id);
         var voided = current != null && Voided(run, current);
-        var again = current != null && current.Version == s.Version && current.Digest == s.Digest;
+        // The approval that is there is the same scenario, version and digest to run with the same things: with other things it is another approval.
+        var same = current != null && current.Version == s.Version && current.Digest == s.Digest;
+        var again = same && current!.Identity == s.Identity;
         if (again && !voided) return There();
         if (current != null && !again && c.Actor != ReferenceActor.Person)
         {
@@ -359,10 +382,10 @@ internal static class EngineeringReferences
         }
         if ((run.References?.Revision ?? 0) != c.ExpectedRevision) return No(StaleReferences, "What the run refers to has changed since the approver read it. Read it again and approve again; nothing was changed.");
         if (current != null && s.Version < current.Version) return No(StaleScenario, $"Version {current.Version} of {s.Id} is approved for this run. An earlier one doesn't come back.");
-        if (current != null && s.Version == current.Version && !again) return No(ScenarioChanged, $"Version {s.Version} of {s.Id} is approved for this run with other contents. What was changed is another version.");
+        if (current != null && s.Version == current.Version && !same) return No(ScenarioChanged, $"Version {s.Version} of {s.Id} is approved for this run with other contents. What was changed is another version.");
         if (run.References is { Scenarios.Count: >= RunReferences.MaxScenarios }) return No(TooMany, $"A run keeps at most {RunReferences.MaxScenarios} approvals.");
         var own = Own(run);
-        own.Scenarios.Add(new ScenarioRef { Id = s.Id, Version = s.Version, Digest = s.Digest, Required = s.Required, Role = s.Role, Approval = s.Approval, At = now, By = c.Actor });
+        own.Scenarios.Add(new ScenarioRef { Id = s.Id, Version = s.Version, Digest = s.Digest, Required = s.Required, Role = s.Role, Approval = s.Approval, At = now, By = c.Actor, Identity = s.Identity });
         own.Revision++;
         return new EngineeringResult();
     }

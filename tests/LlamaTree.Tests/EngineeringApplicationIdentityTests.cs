@@ -103,7 +103,7 @@ public class EngineeringApplicationIdentityTests
         await using var again = new EngineeringCoordinator(older, Scheduler(), save: null);
         var identity = AppPinned.IdentityOf(Scenario().Digest, Environment('a'));
         Ok(await again.SendAsync(new ApproveScenario("approve-2", ReferenceActor.Person, 1, With(identity))));
-        Assert.Equal((2, RunReferences.CurrentVersion, identity), (RunReferences.CurrentVersion, older.References.Version, EngineeringReferences.Approved(older).Single().Identity));
+        Assert.Equal((2, RunReferences.CurrentVersion, identity), (RunReferences.CurrentVersion, again.Run.References!.Version, EngineeringReferences.Approved(again.Run).Single().Identity));
     }
 
     [Fact]

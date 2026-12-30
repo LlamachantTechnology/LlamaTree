@@ -219,7 +219,21 @@ internal sealed record AppRunRecord(int Revision, IReadOnlyList<ScenarioRef> App
     public static AppRunRecord Of(EngineeringRun run, IReadOnlyDictionary<string, string> identities) =>
         new(run.References?.Revision ?? 0, EngineeringReferences.Approved(run), identities, run.References == null ? [] : [.. run.References.Scenarios]);
 
-    public static AppRunRecord Of(EngineeringRun run) => Of(run, new Dictionary<string, string>());
+    /// <summary>
+    /// What <paramref name="run"/> says now, with what each approval runs with as the run's own references say it
+    /// (<see cref="ScenarioRef.Identity"/>; of two approvals of one version, the later). An approval kept without
+    /// one has none here, and is not run.
+    /// </summary>
+    public static AppRunRecord Of(EngineeringRun run)
+    {
+        var identities = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var reference in run.References?.Scenarios ?? [])
+        {
+            if (reference.Identity is { } identity) identities[Key(reference.Id, reference.Version)] = identity;
+            else identities.Remove(Key(reference.Id, reference.Version));
+        }
+        return Of(run, identities);
+    }
 
     /// <summary>The name an identity is kept under: the scenario and the version.</summary>
     public static string Key(string id, int version) => id + "@" + version.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -1107,6 +1121,8 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
             if (approved.Problem is { } problem) return No<AppApproved>(FactProblem.Invalid, problem);
             var (reference, unreferenced) = ScenarioRef.Of(approved);
             if (reference == null) return No<AppApproved>(FactProblem.Invalid, unreferenced!);
+            // What the run is told says what the scenario runs with, so that the run's own record anchors it.
+            reference.Identity = next.Identity;
             // One approval of a scenario waits for the run at a time; the same one asked again is answered as it was.
             foreach (var other in Waiting().Where(w => w.Approving != null && w.Spec.Id == p.Spec.Id))
             {

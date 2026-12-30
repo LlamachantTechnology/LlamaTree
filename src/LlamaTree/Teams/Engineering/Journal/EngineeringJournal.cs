@@ -71,6 +71,7 @@ internal sealed class EngineeringJournal
     public const int MaxLeaseSeconds = 86400;
     /// <summary>What <see cref="Forget"/> calls a watch.</summary>
     public const string WatchRecord = "watch";
+    /// <summary>The most cursors removed in one change (<see cref="DropCursors"/>).</summary>
     public const int MaxDropped = 100;
 
     private readonly string _folder;
@@ -232,6 +233,9 @@ internal sealed class EngineeringJournal
             $"Neither the engineering journal nor the copy before it can be read, so what was under way isn't known. Nothing is written to it until someone says to start afresh. ({why})", false);
     }
 
+    /// <summary>Whether what was read looks like a loss: read from the copy, or not to be read at all.</summary>
+    private static bool Lost(Loaded loaded) => loaded.FromCopy || loaded.Problem == JournalCode.Damaged;
+
     private const string NotJustNow = "The journal could not be read just now: a window or process is changing it, or has its files open. Nothing is known from this reading; ask again.";
 
     /// <summary>
@@ -243,8 +247,11 @@ internal sealed class EngineeringJournal
     /// them: the file from before a save beside the copy from after it looks exactly like a file put back from an
     /// earlier time, and a file caught between its two names looks like one that is gone. So when what was read
     /// looks like a recovery or like damage, it is read again holding the lock, where no writer is between anything,
-    /// and what that load finds is the answer (a recovery, when it is one: it is then kept by the next change). When
-    /// the lock can't be had, or a file stays unreadable for as long as a reader waits, the answer is
+    /// and what that load finds is the answer (a recovery, when it is one: it is then kept by the next change). While
+    /// the lock can't be had it is also looked at again without it, and a reading that then shows no loss is taken:
+    /// that is the journal before a change or after it. A loss is never reported from a reading without the lock.
+    /// When neither comes about for as long as a change waits for the lock, or a file stays unreadable for as long
+    /// as a reader waits, the answer is
     /// <see cref="JournalCode.Busy"/>: nothing is known from this reading, and nothing is to be done on it.
     /// </remarks>
     public JournalView Read()
@@ -253,11 +260,26 @@ internal sealed class EngineeringJournal
         {
             using var bound = _files.Within(JournalFiles.Wait);
             var loaded = Load();
-            if (loaded.FromCopy || loaded.Problem == JournalCode.Damaged)
+            if (Lost(loaded))
             {
-                using var held = TakeLock();
-                if (held == null) return new JournalView(JournalState.Empty, JournalCode.Busy, NotJustNow);
-                loaded = Load();
+                // Under the lock, when it can be had; and while it can't, looked at again without it: a reading that
+                // is whole and not behind its copy is the journal before a change or after it, whoever holds the lock.
+                // (Waiting for the lock alone, a reader among many could wait out a writer that saves again and again.)
+                _files.MakeFolder(_folder);
+                var (path, started) = (System.IO.Path.Combine(_folder, LockName), Stopwatch.GetTimestamp());
+                while (true)
+                {
+                    using (var held = _files.Lock(path))
+                        if (held != null)
+                        {
+                            loaded = Load();
+                            break;
+                        }
+                    if (Stopwatch.GetElapsedTime(started) >= _lockWait) return new JournalView(JournalState.Empty, JournalCode.Busy, NotJustNow);
+                    Thread.Sleep(15);
+                    loaded = Load();
+                    if (!Lost(loaded)) break;
+                }
             }
             return new JournalView(loaded.State, loaded.Problem, loaded.Why);
         }
@@ -609,8 +631,33 @@ internal sealed class EngineeringJournal
         });
     }
 
+    /// <summary>Removes the cursor called <paramref name="name"/>: see <see cref="DropCursors"/>.</summary>
     public JournalAnswer DropCursor(string name, JournalWrite? how) => DropCursors([name], how);
-    public JournalAnswer DropCursors(IReadOnlyCollection<string> names, JournalWrite? how) => Refuse(JournalCode.Invalid, "Not written yet.");
+
+    /// <summary>
+    /// Removes cursors that are done with (the counters and pages of a link that was unlinked), so that their names
+    /// don't stay for ever and fill the journal: up to <see cref="MaxDropped"/> names in one change, all or none.
+    /// A name that isn't kept is no error; when none of them is, nothing changes.
+    /// </summary>
+    /// <remarks>
+    /// By the person, who needs no lease, or by whoever holds a lease and acts under it
+    /// (<see cref="JournalWrite.Under"/>: checked like any change under a lease); by nobody else
+    /// (<see cref="JournalCode.PersonOnly"/>). Said for a watch (<see cref="JournalWrite.Watch"/>), a holder is
+    /// refused as for any write for a watch the person paused or stopped: what is cleared for such a watch is the
+    /// person's to clear. A name that was removed counts from nothing again: a cursor kept under it later is kept
+    /// whatever number it has, so whoever removes one makes sure nobody still reads under it (the watch is stopped,
+    /// and its writes name the watch).
+    /// </remarks>
+    public JournalAnswer DropCursors(IReadOnlyCollection<string> names, JournalWrite? how)
+    {
+        if (names.Count is 0 or > MaxDropped || names.Any(n => !Plain(n, JournalState.MaxName)))
+            return Refuse(JournalCode.Invalid, $"Between one and {MaxDropped} cursors are removed at a time, each by its name of at most {JournalState.MaxName} characters.");
+        if (how?.Actor != ReferenceActor.Person && how?.Under == null)
+            return Refuse(JournalCode.PersonOnly, "A cursor is removed by the person, or by the holder of a lease acting under it. Nothing was changed.");
+        var gone = names.ToHashSet(StringComparer.Ordinal);
+        return Change(how, "dropCursors", new JsonObject { ["names"] = new JsonArray([.. gone.Order(StringComparer.Ordinal).Select(n => (JsonNode)n)]) }, s =>
+            s.Cursors.Any(c => gone.Contains(c.Name)) ? To(s with { Cursors = [.. s.Cursors.Where(c => !gone.Contains(c.Name))] }, null) : Same(null));
+    }
 
     // ---------------------------------------------------------------- repairs
 
