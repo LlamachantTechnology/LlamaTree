@@ -19,8 +19,19 @@ namespace LlamaTree.Teams.Engineering.Journal;
 /// digests, states and a few words of their own, and never what a host or a program answered. The fields that take
 /// free words are short and of one line for the same reason.
 /// </remarks>
+internal enum SecretKind { Issued, Keyed, Run }
+
 internal static partial class JournalSecrets
 {
+    // Shapes only as yet (fourth review): the rules are the ones of before under these names.
+    public static System.Text.RegularExpressions.Regex IssuedShapes => Shapes();
+    public static bool IsIssued(string? text) => In(text);
+    public static IReadOnlyList<(int Start, int Length)> Armoured(string? text) => [];
+    public static SecretKind? Kind(string? text, bool words = false) => (words ? InWords(text) : In(text)) ? SecretKind.Keyed : null;
+    public const string AccountMark = "(account)";
+    public static string? AccountName(string? name = null) => name ?? Environment.UserName;
+    public static string Unnamed(string text, string? name = null) => text;
+
     [GeneratedRegex("""(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_\-]{10,}|\bbearer\s+[A-Za-z0-9._~+/=\-]{8,}|\bauthorization\s*[:=]|(?:password|passwd|pwd|secret|api[_\-]?key|access[_\-]?key|private[_\-]?key|token)\s*[=:]\s*[^\s&]{4,}|(?:account[_\-]?key|shared[_\-]?access[_\-]?key|client[_\-]?secret|passphrase)\s*[=:]\s*[^\s&;]{4,}|(?<![A-Za-z])(?:sig|pw|pass)\s*[=:]\s*[^\s&;]{4,}|://[^\s/:@]+:[^\s/@]+@|(?-i:(?<![A-Za-z0-9])(?:AKIA[0-9A-Z]{16}(?![A-Za-z0-9])|xox[abprs]-[A-Za-z0-9\-]{10,}|sk-[A-Za-z0-9_\-]{20,}|npm_[A-Za-z0-9]{36}|AIza[0-9A-Za-z_\-]{35}|eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{4,}))""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex Shapes();

@@ -161,7 +161,14 @@ internal static class Journals
     public const string Project = "project1";
     public static readonly DateTime T0 = new(2030, 1, 15, 8, 0, 0, DateTimeKind.Utc);
 
-    public static EngineeringJournal Open(TempFolder temp, TimeProvider? clock = null, JournalFiles? files = null, TimeSpan? wait = null) => new(temp.Path, Project, clock, files, wait);
+    public static EngineeringJournal Open(TempFolder temp, TimeProvider? clock = null, JournalFiles? files = null, TimeSpan? wait = null)
+    {
+        if (clock != null) Clock.Value = clock;
+        return new(temp.Path, Project, clock, files, wait);
+    }
+
+    /// <summary>The clock the test last opened a journal with, if it gave one: what the person acts by where a test doesn't say (<see cref="Acting"/>).</summary>
+    private static readonly AsyncLocal<TimeProvider?> Clock = new();
 
     public static JournalAnswer Ok(JournalAnswer answer)
     {
@@ -269,17 +276,44 @@ internal static class Journals
     /// taken once for the journal's folder, and the fixtures' pull request, which the person has watched. The same
     /// for every window on that folder, as one holder would have it.
     /// </summary>
-    public static JournalWrite Send(EngineeringJournal window) => Senders.GetOrAdd(window.Folder, folder =>
+    public static JournalWrite Send(EngineeringJournal window) => Held(window, JournalLeases.Sender) with { Watch = FactFixtures.Link().Fingerprint };
+
+    /// <summary>What leave to start a driver's go for the run <paramref name="runId"/> is asked with: the lease named for that run, taken once for the journal's folder.</summary>
+    public static JournalWrite Start(EngineeringJournal window, string runId = "run1") => Held(window, JournalLeases.Run(runId));
+
+    /// <summary>The lease repairs' children are started under, taken once for the journal's folder (with the fixtures' pull request watched).</summary>
+    public static JournalLease Repairs(EngineeringJournal window) => Held(window, JournalLeases.Repairs).Under!;
+
+    /// <summary>The lease a watched link's cursors are kept under, taken once for the journal's folder (with the fixtures' pull request watched), for that watch.</summary>
+    public static JournalWrite Reader(EngineeringJournal window) => Held(window, JournalLeases.Watcher) with { Watch = FactFixtures.Link().Fingerprint };
+
+    private static JournalWrite Held(EngineeringJournal window, string name) => Senders.GetOrAdd(window.Folder + "\n" + name, _ =>
     {
         // Through a journal of its own on the same folder, with nothing of the test's in its way (a clock, files made to fail).
+        var folder = window.Folder;
         var journal = new EngineeringJournal(Path.GetDirectoryName(Path.GetDirectoryName(folder)!)!, Path.GetFileName(folder));
-        Ok(journal.Watch(FactFixtures.Link(), WatchState.Watching, PrPolicy.PublishRepairs, how: JournalWrite.ByPerson(Me)));
-        var lease = Ok(journal.Acquire("sender", "sender-1", TimeSpan.FromSeconds(EngineeringJournal.MaxLeaseSeconds))).Lease!;
-        return new JournalWrite(Under: lease, Watch: FactFixtures.Link().Fingerprint);
+        var (link, read) = (FactFixtures.Link(), journal.Read().State);
+        if (read.Watch(link.Fingerprint) == null)
+            Ok(journal.Watch(link, WatchState.Watching, PrPolicy.PublishRepairs, how: AsPerson(JournalActs.Watch, JournalActs.WatchTo(link.Fingerprint, WatchState.Watching, PrPolicy.PublishRepairs), TimeProvider.System)));
+        return new JournalWrite(Under: Ok(journal.Acquire(name, "holder-of-" + name, TimeSpan.FromSeconds(EngineeringJournal.MaxLeaseSeconds))).Lease!);
     });
 
-    /// <summary>The person, acting in the window: what a test has in place of a click.</summary>
+    /// <summary>
+    /// The person as it was before an act was named: one that names no act, which the journal takes for nothing.
+    /// Kept so that what was written against it says so when it runs; a test has the person act with <see cref="Acting"/>.
+    /// </summary>
     public static readonly JournalPerson Me = JournalPerson.AtControls("a test");
+
+    /// <summary>The person, doing one thing in the window now, by <paramref name="clock"/> where the journal has one of its own: what a test has in place of a click.</summary>
+    public static JournalPerson Acting(string act, string? subject = null, TimeProvider? clock = null) => JournalPerson.AtControls("a test", act, subject, clock ?? Clock.Value);
+
+    /// <summary>A change the person makes: <see cref="Acting"/>, as the change is asked for.</summary>
+    public static JournalWrite AsPerson(string act, string? subject = null, TimeProvider? clock = null, string? requestId = null, long? expected = null) =>
+        JournalWrite.ByPerson(Acting(act, subject, clock), requestId, expected);
+
+    /// <summary>The person sets the watch of <paramref name="link"/> to a state under a policy.</summary>
+    public static JournalAnswer Set(EngineeringJournal journal, PrLink link, string state, string policy, string? why = null, TimeProvider? clock = null) =>
+        journal.Watch(link, state, policy, why, AsPerson(JournalActs.Watch, JournalActs.WatchTo(link.Fingerprint, state, policy), clock));
 
     /// <summary>The run kept under <paramref name="id"/>, as LlamaTree finds it when it starts again.</summary>
     public static async Task<EngineeringCoordinator> ReopenAsync(EngineeringStore store, string id, Func<EngineeringRun, Task>? save = null)

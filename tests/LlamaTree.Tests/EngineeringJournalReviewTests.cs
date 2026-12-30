@@ -18,8 +18,6 @@ namespace LlamaTree.Tests;
 public class EngineeringJournalReviewTests(ITestOutputHelper output)
 {
     private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(30);
-    private static readonly JournalWrite Person = JournalWrite.ByPerson(Me);
-
     private static JournalLease Taken(JournalAnswer answer) => Ok(answer).Lease!;
 
     private static RemoteReceipt Seen(ActionIntent push) => new(RemoteWhat.Ref, push.Destination.Ref!, push.Commit!, T0);
@@ -59,7 +57,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         var repo = Path.Combine(temp.Path, "A repository with a long name");
         Directory.CreateDirectory(Path.Combine(repo, ".git"));
         Directory.CreateDirectory(Path.Combine(repo, "src"));
-        return (repo, EngineeringJournal.ProjectKey(repo));
+        return (repo, EngineeringJournal.ProjectKey(repo, repo));
     }
 
     // Each of these two is reported as not run, with the reason, where what it needs can't be had; neither passes without having tried.
@@ -70,7 +68,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         var (repo, key) = Repository(temp);
         var link = Path.Combine(temp.Path, "link");
         Assert.True(TryLink(link, repo));
-        Assert.Equal((key, key), (EngineeringJournal.ProjectKey(link), EngineeringJournal.ProjectKey(Path.Combine(link, "src"))));
+        Assert.Equal((key, key), (EngineeringJournal.ProjectKey(link, repo), EngineeringJournal.ProjectKey(Path.Combine(link, "src"), repo)));
     }
 
     [ShortNameFact]
@@ -78,7 +76,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
     {
         using var temp = new TempFolder();
         var (repo, key) = Repository(temp);
-        Assert.Equal(key, EngineeringJournal.ProjectKey(ShortName(repo)!));
+        Assert.Equal(key, EngineeringJournal.ProjectKey(ShortName(repo)!, repo));
     }
 
     /// <summary>A second way to <paramref name="target"/>: a junction on Windows (which any account can make), a symbolic link elsewhere. False when this account can't make one.</summary>
@@ -146,23 +144,23 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         var repo = Path.Combine(temp.Path, "A repository with a long name");
         Directory.CreateDirectory(Path.Combine(repo, ".git"));
         Directory.CreateDirectory(Path.Combine(repo, "src"));
-        var key = EngineeringJournal.ProjectKey(repo);
+        var key = EngineeringJournal.ProjectKey(repo, repo);
 
         // Reached by a drive letter that stands for it (subst), as a mapped drive does.
         using (var drive = TrySubst(repo, out var root))
         {
             output.WriteLine(drive != null ? "a substituted drive was made and tried" : "no drive letter could be substituted: not tried");
-            if (drive != null) Assert.Equal((key, key), (EngineeringJournal.ProjectKey(root), EngineeringJournal.ProjectKey(root + "src")));
+            if (drive != null) Assert.Equal((key, key), (EngineeringJournal.ProjectKey(root, repo), EngineeringJournal.ProjectKey(root + "src", repo)));
             Assert.True(drive != null || !OperatingSystem.IsWindows(), "subst needs no rights on Windows: a drive should have been had.");
         }
 
         // A folder inside it is the same repository.
-        Assert.Equal(key, EngineeringJournal.ProjectKey(Path.Combine(repo, "src")));
+        Assert.Equal(key, EngineeringJournal.ProjectKey(Path.Combine(repo, "src"), repo));
 
         if (OperatingSystem.IsWindows())
         {
             // The same folder by its device spelling.
-            Assert.Equal(key, EngineeringJournal.ProjectKey(@"\\?\" + repo));
+            Assert.Equal(key, EngineeringJournal.ProjectKey(@"\\?\" + repo, repo));
         }
 
         // A worktree of the repository is the same repository: the same remotes, the same pull requests, one journal.
@@ -172,12 +170,12 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         File.WriteAllText(Path.Combine(admin, "commondir"), "../..\n");
         File.WriteAllText(Path.Combine(admin, "gitdir"), Path.Combine(worktree, ".git") + "\n");   // Git's note that names the worktree back
         File.WriteAllText(Path.Combine(worktree, ".git"), "gitdir: " + admin.Replace('\\', '/') + "\n");
-        Assert.Equal(key, EngineeringJournal.ProjectKey(worktree));
+        Assert.Equal(key, EngineeringJournal.ProjectKey(worktree, repo));
 
         // Another repository is another journal.
         var other = Path.Combine(temp.Path, "other");
         Directory.CreateDirectory(Path.Combine(other, ".git"));
-        Assert.NotEqual(key, EngineeringJournal.ProjectKey(other));
+        Assert.NotEqual(key, EngineeringJournal.ProjectKey(other, other));
         Assert.Matches("^[a-f0-9]{24}$", key);
     }
 
@@ -220,7 +218,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
 
         // A driver's go: the same need is not reserved, and so not run, again.
         Ok(journal.ReserveInvocation(go));
-        Ok(journal.BeginInvocation(go.Reservation, Send(journal)));
+        Ok(journal.BeginInvocation(go.Reservation, Start(journal)));
         Ok(journal.EndInvocation(go.Reservation, InvocationState.Interrupted, why: "The desktop was locked."));
         Ok(journal.Forget(AppInvocation.Record, go.Reservation));
         Refused(JournalCode.Forgotten, journal.ReserveInvocation(go with { Reservation = "reservation-app-2", InvocationId = "invocation-2" }));
@@ -294,7 +292,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Assert.All(more, m => Refused(JournalCode.WrongState, m));
         // Under some other lease it is nobody's to start.
         var elsewhere = Taken(holder.Acquire("something-else", lease.Holder, Ttl));
-        Refused(JournalCode.WrongState, Watching(holder).BeginRepair(repair.IntentId, elsewhere));
+        Refused(JournalCode.Unfenced, Watching(holder).BeginRepair(repair.IntentId, elsewhere));   // (since the fourth review, for its name: only the repairs' lease starts a repair's child)
         Refused(JournalCode.Unknown, Watching(holder).BeginRepair("no-such-intent", lease));
 
         // Everyone can read who was told, and that the child has not been seen yet.
@@ -364,7 +362,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Refused(JournalCode.WrongState, dispatcher.Settle(push.OperationId, DispatchStatus.Failed, token: leave.Token, hostAnswer: "late"));
 
         // The dispatcher alone says the host refused, and only with what the host answered.
-        var second = push with { OperationId = "operation-2" };
+        var second = push with { OperationId = "operation-2", Commit = new string('9', 40) };   // another commit: the same push under a second id is the same operation, and is not kept (since the fourth review)
         Ok(dispatcher.Prepare(second));
         var token = Ok(dispatcher.Dispatching(second.OperationId, Send(dispatcher))).Token;
         Refused(JournalCode.Invalid, dispatcher.Settle(second.OperationId, DispatchStatus.Failed, token: token));
@@ -377,7 +375,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Ok(reader.Settle(second.OperationId, DispatchStatus.Confirmed, Seen(second)));
 
         // Never sent: superseded or denied by anyone, and no receipt makes it confirmed.
-        var third = push with { OperationId = "operation-3" };
+        var third = push with { OperationId = "operation-3", Commit = new string('8', 40) };
         Ok(dispatcher.Prepare(third));
         Refused(JournalCode.WrongState, reader.Settle(third.OperationId, DispatchStatus.Failed, hostAnswer: "x"));
         Refused(JournalCode.WrongState, reader.Settle(third.OperationId, DispatchStatus.Unknown));
@@ -410,7 +408,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         var clock = new JournalClock(T0);
         var journal = Open(temp, clock);
         var link = FactFixtures.Link();
-        Ok(journal.Watch(link, WatchState.Watching, PrPolicy.PublishRepairs, how: Person));   // leave to repair is the person's to give (since the second review)
+        Ok(Set(journal, link, WatchState.Watching, PrPolicy.PublishRepairs));   // leave to repair is the person's to give (since the second review)
         Ok(journal.Cursor("page", 1, "first"));
         // The last change is lost. It may have been the person stopping the watch, or a repair being reserved: the copy can't say.
         var whole = File.ReadAllBytes(journal.Path);
@@ -430,7 +428,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
 
         // Nothing is reserved before the runs were asked what they hold: not even something unrelated.
         Assert.Contains("Reconcile", Refused(JournalCode.Recovering, journal.Reserve(unrelated)).Message);
-        Refused(JournalCode.Recovering, journal.Acknowledge(Me));
+        Refused(JournalCode.Recovering, journal.Acknowledge(Acting(JournalActs.Acknowledge)));
         // Nothing unattended goes on by itself: only the person sets a watch going again.
         Refused(JournalCode.PersonOnly, journal.Watch(link, WatchState.Watching, PrPolicy.PublishRepairs));
         Refused(JournalCode.PersonOnly, journal.Watch(link, WatchState.Watching, PrPolicy.Observe, how: new JournalWrite(ReferenceActor.Host, "resume-1")));
@@ -456,10 +454,10 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         // That it was recovered stays said until the person has seen it.
         Assert.NotNull(journal.Read().State.Recovered);
         Refused(JournalCode.PersonOnly, journal.Acknowledge(null!));
-        Ok(journal.Acknowledge(Me));
+        Ok(journal.Acknowledge(Acting(JournalActs.Acknowledge)));
         Assert.Null(journal.Read().State.Recovered);
-        Assert.True(Ok(journal.Acknowledge(Me)).Replayed);
-        Ok(journal.Watch(link, WatchState.Watching, PrPolicy.Observe, how: Person));
+        Assert.True(Ok(journal.Acknowledge(Acting(JournalActs.Acknowledge))).Replayed);
+        Ok(Set(journal, link, WatchState.Watching, PrPolicy.Observe));
     }
 
     // ---------------------------------------------------------------- 6: an older file beside a newer copy
@@ -488,8 +486,8 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Refused(JournalCode.PersonOnly, Open(temp, clock).Dispatching(push.OperationId, Send(Open(temp, clock))));
         Refused(JournalCode.Recovering, Open(temp, clock).Dispatching(push.OperationId, Send(Open(temp, clock)) with { Watch = null }));
         Refused(JournalCode.PersonOnly, journal.Reconcile([]));   // that no run holds a repair is the person's to say (third review)
-        Ok(journal.Reconcile([], noRepairs: Me));
-        Ok(journal.Acknowledge(Me));
+        Ok(journal.Reconcile([], noRepairs: Acting(JournalActs.Reconcile)));
+        Ok(journal.Acknowledge(Acting(JournalActs.Acknowledge)));
         Refused(JournalCode.WrongState, Open(temp, clock).Dispatching(push.OperationId, Send(Open(temp, clock)) with { Watch = null }));
         Assert.Single(Directory.GetFiles(journal.Folder, EngineeringJournal.FileName + ".corrupt-*"));
     }
@@ -664,11 +662,8 @@ public class EngineeringJournalTempStoreReviewTests
         public override byte[]? Read(string path) => Fail != null ? throw Fail : base.Read(path);
     }
 
-    /// <summary>Files as they are when the data folder is not under the account's own folder.</summary>
-    private sealed class ElsewhereFiles : JournalFiles
-    {
-        protected override bool UnderProfile(string folder) => false;
-    }
+    /// <summary>Files as they are anywhere: a folder is made for this account alone wherever it lies, also under the account's own folder.</summary>
+    private sealed class ElsewhereFiles : JournalFiles;
 
     [Fact]
     public void An_entry_that_cannot_be_read_just_now_is_not_deleted_for_it()

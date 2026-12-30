@@ -136,7 +136,6 @@ public sealed class SubstFactAttribute : FactAttribute
 public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
 {
     private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(30);
-    private static readonly JournalWrite Person = JournalWrite.ByPerson(Me);
     private static readonly JournalWrite Host = new(ReferenceActor.Host, null);
 
     private static JournalLease Taken(JournalAnswer answer) => Ok(answer).Lease!;
@@ -192,7 +191,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Refused(JournalCode.PersonOnly, journal.Forget(EngineeringJournal.WatchRecord, link.Fingerprint, Host));
 
         // The person acts, and from then on it is an ordinary watch: LlamaTree may pause it and go on.
-        Ok(journal.Watch(link, WatchState.Watching, PrPolicy.Observe, how: Person));
+        Ok(Set(journal, link, WatchState.Watching, PrPolicy.Observe));
         Assert.False(journal.Read().State.Watch(link.Fingerprint)!.PersonOnly);
         Ok(journal.Watch(link, WatchState.Paused, PrPolicy.Observe, "GitHub could not be reached.", Host));
         Ok(journal.Watch(link, WatchState.Watching, PrPolicy.Observe, how: Host));
@@ -211,7 +210,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Refused(JournalCode.PersonOnly, journal.Watch(link, WatchState.Paused, PrPolicy.Observe, "Waiting.", Host));
         // Saying again that it is stopped, or why, is anyone's.
         Ok(journal.Watch(link, WatchState.Stopped, PrPolicy.Observe, "The pull request was merged.", Host));
-        Ok(journal.Watch(link, WatchState.Watching, PrPolicy.Observe, how: Person));
+        Ok(Set(journal, link, WatchState.Watching, PrPolicy.Observe));
         Assert.Equal((WatchState.Watching, "person"), (journal.Read().State.Watch(link.Fingerprint)!.State, journal.Read().State.Watch(link.Fingerprint)!.By));
     }
 
@@ -229,7 +228,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Refused(JournalCode.PersonOnly, journal.Watch(link, WatchState.Stopped, PrPolicy.PublishRepairs, "The pull request was closed."));   // not even while stopping it
         Assert.Equal(PrPolicy.Observe, journal.Read().State.Watch(link.Fingerprint)!.Policy);
 
-        Ok(journal.Watch(link, WatchState.Watching, PrPolicy.PublishRepairs, how: Person));
+        Ok(Set(journal, link, WatchState.Watching, PrPolicy.PublishRepairs));
         Ok(journal.Watch(link, WatchState.Watching, PrPolicy.RepairLocally, how: Host));   // less is anyone's
         Refused(JournalCode.PersonOnly, journal.Watch(link, WatchState.Watching, PrPolicy.PublishRepairs, how: Host));   // and back up is not
         Ok(journal.Watch(link, WatchState.Watching, PrPolicy.Off, how: Host));
@@ -250,7 +249,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
 
         // From another window, which holds no lease: the person pauses it.
         var elsewhere = Open(temp);
-        Ok(elsewhere.Watch(link, WatchState.Paused, PrPolicy.Observe, "Paused by the person.", Person));
+        Ok(Set(elsewhere, link, WatchState.Paused, PrPolicy.Observe, "Paused by the person."));
 
         // The holder still has its lease, and every write it makes for this watch is refused, saying whose doing it is.
         Refused(JournalCode.PausedByPerson, journal.Cursor("page", 2, "second", reader));
@@ -261,7 +260,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         // Nor is it for the holder to leave the watch unsaid (third review): a cursor that is the watch's by its name is refused
         // under the lease alone, and so is stopping the watch, which would make the person's pause LlamaTree's stop.
         var counter = "github.watch." + key.Replace(':', '.');
-        Refused(JournalCode.PausedByPerson, journal.Cursor(counter, 1, "v1 1 0 -", reader with { Watch = null }));
+        Refused(JournalCode.Invalid, journal.Cursor(counter, 1, "v1 1 0 -", reader with { Watch = null }));   // (since the fourth review: refused for the name without the watch, before the pause is looked at)
         Refused(JournalCode.PausedByPerson, journal.Watch(link, WatchState.Stopped, PrPolicy.Observe, "The pull request was closed.", reader with { Watch = null }));
         Assert.Equal((WatchState.Paused, ReferenceActor.Person), (journal.Read().State.Watch(key)!.State, journal.Read().State.Watch(key)!.By));
         Assert.Null(journal.Read().State.Cursor(counter));
@@ -269,9 +268,9 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Ok(journal.Renew(lease));
 
         // The person sets it going; the holder writes again. Then the person stops it (unlinks).
-        Ok(elsewhere.Watch(link, WatchState.Watching, PrPolicy.Observe, how: Person));
+        Ok(Set(elsewhere, link, WatchState.Watching, PrPolicy.Observe));
         Ok(journal.Cursor("page", 2, "second", reader));
-        Ok(elsewhere.Watch(link, WatchState.Stopped, PrPolicy.Observe, "The pull request was unlinked.", Person));
+        Ok(Set(elsewhere, link, WatchState.Stopped, PrPolicy.Observe, "The pull request was unlinked."));
         Refused(JournalCode.StoppedByPerson, journal.Cursor("page", 3, "third", reader));
         Refused(JournalCode.StoppedByPerson, journal.Renew(lease, key));
         Refused(JournalCode.StoppedByPerson, journal.Watch(link, WatchState.Watching, PrPolicy.Observe, how: reader));
@@ -292,9 +291,9 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Refused(JournalCode.PersonOnly, journal.DropCursor(counter, Host));
         Refused(JournalCode.PersonOnly, journal.DropCursor(counter, null));
         Refused(JournalCode.LeaseLost, journal.DropCursor(counter, holder with { Under = lease with { Epoch = lease.Epoch + 7 } }));
-        Refused(JournalCode.Invalid, journal.DropCursor("", Person));
-        Refused(JournalCode.Invalid, journal.DropCursors([], Person));
-        Refused(JournalCode.Invalid, journal.DropCursors([.. Enumerable.Range(0, EngineeringJournal.MaxDropped + 1).Select(i => "cursor-" + i)], Person));
+        Refused(JournalCode.Invalid, journal.DropCursor("", AsPerson(JournalActs.DropCursors)));
+        Refused(JournalCode.Invalid, journal.DropCursors([], AsPerson(JournalActs.DropCursors)));
+        Refused(JournalCode.Invalid, journal.DropCursors([.. Enumerable.Range(0, EngineeringJournal.MaxDropped + 1).Select(i => "cursor-" + i)], AsPerson(JournalActs.DropCursors)));
         Assert.Equal(3, journal.Read().State.Cursors.Count);
 
         // The holder removes what it kept for a link that is unlinked: several names in one change, and one that isn't there is no error.
@@ -302,16 +301,16 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Assert.Equal(other, Assert.Single(journal.Read().State.Cursors).Name);
         Assert.True(Ok(journal.DropCursors([counter, page], holder)).Replayed);
         // The person removes one without any lease.
-        Ok(journal.DropCursor(other, Person));
+        Ok(journal.DropCursor(other, AsPerson(JournalActs.DropCursors)));
         Assert.Empty(journal.Read().State.Cursors);
 
         // A name that was removed counts from nothing again.
         Ok(journal.Cursor(counter, 1, "v1 0 0 -", holder));
         // What is done for a watch the person stopped is the person's: its holder removes nothing for it.
         Ok(journal.Watch(link, WatchState.Watching, PrPolicy.Observe, how: holder));
-        Ok(journal.Watch(link, WatchState.Stopped, PrPolicy.Observe, "The pull request was unlinked.", Person));
+        Ok(Set(journal, link, WatchState.Stopped, PrPolicy.Observe, "The pull request was unlinked."));
         Refused(JournalCode.StoppedByPerson, journal.DropCursor(counter, holder with { Watch = link.Fingerprint }));
-        Ok(journal.DropCursor(counter, Person with { Watch = link.Fingerprint }));
+        Ok(journal.DropCursor(counter, AsPerson(JournalActs.DropCursors) with { Watch = link.Fingerprint }));
         Assert.Empty(journal.Read().State.Cursors);
     }
 
@@ -325,7 +324,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         var run = Planned();
         var (first, second) = (Invocation(run), Invocation(run, "reservation-app-2", "invocation-2", go: 2));
         foreach (var go in new[] { first, second }) Ok(journal.ReserveInvocation(go));
-        Ok(journal.BeginInvocation(first.Reservation, Send(journal)));
+        Ok(journal.BeginInvocation(first.Reservation, Start(journal)));
         Ok(journal.EndInvocation(first.Reservation, InvocationState.Interrupted, why: "The desktop was locked."));
         Ok(journal.Forget(AppInvocation.Record, first.Reservation));
         Assert.Equal(run.RunId, Assert.Single(journal.Read().State.Forgotten).Run);
@@ -333,7 +332,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
 
         // While a go of the run is still to end, the run isn't over.
         Refused(JournalCode.WrongState, journal.ForgetRun(run.RunId));
-        Ok(journal.BeginInvocation(second.Reservation, Send(journal)));
+        Ok(journal.BeginInvocation(second.Reservation, Start(journal)));
         Ok(journal.EndInvocation(second.Reservation, InvocationState.Interrupted, why: "The desktop was locked."));
 
         // The run is over, and whoever knows that says so: nothing of its goes is kept, ended or remembered.
@@ -403,9 +402,9 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
 
         // The way out is the person's, with a reason, and it says what is given up.
         Refused(JournalCode.PersonOnly, journal.ClearForgotten(ActionIntent.Record, "Housekeeping.", null!));
-        Refused(JournalCode.Invalid, journal.ClearForgotten(ActionIntent.Record, " ", Me));
-        Refused(JournalCode.Invalid, journal.ClearForgotten("cursor", "Housekeeping.", Me));
-        var cleared = Ok(journal.ClearForgotten(ActionIntent.Record, "Every branch these were pushed to is merged and deleted.", Me));
+        Refused(JournalCode.Invalid, journal.ClearForgotten(ActionIntent.Record, " ", Acting(JournalActs.ClearForgotten, ActionIntent.Record)));
+        Refused(JournalCode.Invalid, journal.ClearForgotten("cursor", "Housekeeping.", Acting(JournalActs.ClearForgotten, "cursor")));
+        var cleared = Ok(journal.ClearForgotten(ActionIntent.Record, "Every branch these were pushed to is merged and deleted.", Acting(JournalActs.ClearForgotten, ActionIntent.Record)));
         Assert.Contains(JournalState.MaxGone.ToString(), cleared.Message);
         Assert.Contains("again", cleared.Message);
         var state = journal.Read().State;
@@ -465,14 +464,14 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
 
         // Only the person gives it up, saying why. It is then neither failed nor confirmed: it is the person's word that nothing more is done.
         Refused(JournalCode.PersonOnly, journal.Abandon(push.OperationId, "It will not arrive.", null!));
-        Refused(JournalCode.Invalid, journal.Abandon(push.OperationId, " ", Me));
-        Refused(JournalCode.Unknown, journal.Abandon("no-such-operation", "It will not arrive.", Me));
-        Ok(journal.Abandon(push.OperationId, "The branch was deleted by hand, so this push will never be seen.", Me));
+        Refused(JournalCode.Invalid, journal.Abandon(push.OperationId, " ", Acting(JournalActs.Abandon, push.OperationId)));
+        Refused(JournalCode.Unknown, journal.Abandon("no-such-operation", "It will not arrive.", Acting(JournalActs.Abandon, "no-such-operation")));
+        Ok(journal.Abandon(push.OperationId, "The branch was deleted by hand, so this push will never be seen.", Acting(JournalActs.Abandon, push.OperationId)));
         var state = journal.Read().State;
         Assert.Equal((JournalStanding.AbandonedByPerson, DispatchStatus.Unknown), (state.StatusOf(push.OperationId), state.Action(push.OperationId)!.Status));
         Assert.Equal("The branch was deleted by hand, so this push will never be seen.", state.Sent.Single().Abandoned);
         Assert.Empty(state.Unfinished());
-        Assert.True(Ok(journal.Abandon(push.OperationId, "The branch was deleted by hand, so this push will never be seen.", Me)).Replayed);
+        Assert.True(Ok(journal.Abandon(push.OperationId, "The branch was deleted by hand, so this push will never be seen.", Acting(JournalActs.Abandon, push.OperationId))).Replayed);
 
         // It is still never sent again, and still not failed on anyone's say-so.
         Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId, Send(journal)));
@@ -490,14 +489,14 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         var push = FactFixtures.PushIntent();
         Ok(journal.Prepare(push));
         // Kept and never noted as sent: nothing on the host depends on it, so it is withdrawn, by anyone, not given up.
-        Refused(JournalCode.WrongState, journal.Abandon(push.OperationId, "It will not arrive.", Me));
+        Refused(JournalCode.WrongState, journal.Abandon(push.OperationId, "It will not arrive.", Acting(JournalActs.Abandon, push.OperationId)));
 
         // Brought back from the copy, a kept and unsent action is unknown, with no dispatcher there ever was a token for.
         Ok(journal.Cursor("page", 1, "first"));
         LoseTheLastChange(journal);
         Assert.Equal(DispatchStatus.Unknown, journal.Read().State.Action(push.OperationId)!.Status);
         Refused(JournalCode.WrongState, journal.Forget(ActionIntent.Record, push.OperationId));   // not settled
-        Ok(journal.Abandon(push.OperationId, "Nothing was pushed: the branch is as it was.", Me));
+        Ok(journal.Abandon(push.OperationId, "Nothing was pushed: the branch is as it was.", Acting(JournalActs.Abandon, push.OperationId)));
         Assert.Equal(JournalStanding.AbandonedByPerson, journal.Read().State.StatusOf(push.OperationId));
         Ok(journal.Forget(ActionIntent.Record, push.OperationId));
         Refused(JournalCode.Forgotten, journal.Prepare(push));
@@ -516,16 +515,16 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         File.WriteAllText(Path.Combine(repo, ".git", "worktrees", "wt", "gitdir"), Path.Combine(worktree, ".git") + "\n");   // Git's note that names the worktree back
         var dotGit = Path.Combine(worktree, ".git");
         File.WriteAllText(dotGit, "gitdir: " + Path.Combine(repo, ".git", "worktrees", "wt").Replace('\\', '/') + "\n");
-        var key = EngineeringJournal.ProjectKey(repo);
-        Assert.Equal(key, EngineeringJournal.ProjectKey(worktree));
-        Assert.True(EngineeringJournal.TryProjectKey(worktree, out var same, out var none));
+        var key = EngineeringJournal.ProjectKey(repo, repo);
+        Assert.Equal(key, EngineeringJournal.ProjectKey(worktree, repo));
+        Assert.True(EngineeringJournal.TryProjectKey(worktree, repo, out var same, out var none));
         Assert.Equal((key, (string?)null), (same, none));
 
         void NoJournal(string folder, string what)
         {
-            var refused = Assert.Throws<JournalUnavailableException>(() => EngineeringJournal.ProjectKey(folder));
+            var refused = Assert.Throws<JournalUnavailableException>(() => EngineeringJournal.ProjectKey(folder, repo));
             Assert.Equal(JournalCode.Unavailable, refused.Code);
-            Assert.False(EngineeringJournal.TryProjectKey(folder, out var no, out var why), what);
+            Assert.False(EngineeringJournal.TryProjectKey(folder, repo, out var no, out var why), what);
             Assert.Null(no);
             Assert.False(string.IsNullOrWhiteSpace(why));
             output.WriteLine($"{what}: {why}");
@@ -558,7 +557,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
                 NoJournal(worktree, "a .git file that can't be read for a moment");
         }
         // Readable again, it is the one journal it always was.
-        Assert.Equal(key, EngineeringJournal.ProjectKey(worktree));
+        Assert.Equal(key, EngineeringJournal.ProjectKey(worktree, repo));
     }
 
     // ---------------------------------------------------------------- 5: what a recovery lets begin
@@ -594,12 +593,12 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Ok(journal.ReserveInvocation(go));
         Ok(journal.Prepare(again));
         Refused(JournalCode.Recovering, Watching(journal).BeginRepair(next.IntentId, lease));
-        Refused(JournalCode.Recovering, journal.BeginInvocation(go.Reservation, Send(journal)));
+        Refused(JournalCode.Recovering, journal.BeginInvocation(go.Reservation, Start(journal)));
         Assert.Contains("Acknowledge", Refused(JournalCode.Recovering, journal.Dispatching(again.OperationId, Send(journal))).Message);
 
-        Ok(journal.Acknowledge(Me));
+        Ok(journal.Acknowledge(Acting(JournalActs.Acknowledge)));
         Ok(Watching(journal).BeginRepair(next.IntentId, lease));
-        Ok(journal.BeginInvocation(go.Reservation, Send(journal)));
+        Ok(journal.BeginInvocation(go.Reservation, Start(journal)));
         Ok(journal.Dispatching(again.OperationId, Send(journal)));
     }
 
@@ -866,7 +865,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
     // ---------------------------------------------------------------- 8: free words
 
     [Theory]
-    [InlineData("0123456789abcdef0123456789abcdef01234567")]
+    [InlineData("token is 0123456789abcdef0123456789abcdef01234567")]   // (a run of hexadecimal by itself is a commit's id or a digest, since the fourth review: a secret only right after a secret's name)
     [InlineData("Basic dXNlcjpwYXNzd29yZDEyMw==")]
     [InlineData("-----BEGIN OPENSSH PRIVATE KEY-----")]
     [InlineData("Cookie: _gh_sess=abc123def456")]
@@ -888,9 +887,9 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
                      journal.Watch(link, WatchState.Paused, PrPolicy.Observe, words),
                      journal.Settle(push.OperationId, DispatchStatus.Failed, token: sent.Token, hostAnswer: secret),
                      journal.EndInvocation("reservation-app-1", InvocationState.Interrupted, why: words),
-                     journal.Abandon(push.OperationId, words, Me),
-                     journal.ClearForgotten(ActionIntent.Record, words, Me),
-                     journal.StartAfresh(words, Me),
+                     journal.Abandon(push.OperationId, words, Acting(JournalActs.Abandon, push.OperationId)),
+                     journal.ClearForgotten(ActionIntent.Record, words, Acting(JournalActs.ClearForgotten, ActionIntent.Record)),
+                     journal.StartAfresh(words, Acting(JournalActs.StartAfresh)),
                  })
         {
             Refused(JournalCode.Sensitive, refused);

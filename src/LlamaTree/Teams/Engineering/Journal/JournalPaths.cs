@@ -18,6 +18,9 @@ namespace LlamaTree.Teams.Engineering.Journal;
 /// </remarks>
 internal static class JournalPaths
 {
+    // A shape only as yet (fourth review).
+    internal static string Listed(string path) => path;
+
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
 

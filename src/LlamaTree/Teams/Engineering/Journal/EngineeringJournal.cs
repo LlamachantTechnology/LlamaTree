@@ -114,7 +114,7 @@ internal sealed class EngineeringJournal
     /// <see cref="SeenFolderName"/> in the data folder: that tells a journal's folder being lost or put back, and
     /// not the whole data folder being; the further from the journal it is kept, the more it tells.
     /// </param>
-    public EngineeringJournal(string dataFolder, string project, TimeProvider? time = null, JournalFiles? files = null, TimeSpan? lockWait = null, string? seenFolder = null)
+    public EngineeringJournal(string dataFolder, string project, TimeProvider? time = null, JournalFiles? files = null, TimeSpan? lockWait = null, string? seenFolder = null, JournalSeal? seal = null)
     {
         if (!FactRules.Name(project) || project.Contains("..")) throw new ArgumentException("A project's journal is named by a key, not by a path.", nameof(project));
         _project = project;
@@ -173,6 +173,27 @@ internal sealed class EngineeringJournal
     }
 
     /// <summary><see cref="ProjectKey"/> as an answer: false, with why in words, when there is no journal to go by now (<see cref="JournalCode.Unavailable"/>).</summary>
+    public static bool TryProjectKey(string repository, string mainCheckout, out string? key, out string? why)
+    {
+        try
+        {
+            (key, why) = (ProjectKey(repository, mainCheckout), null);
+            return true;
+        }
+        catch (JournalUnavailableException ex)
+        {
+            (key, why) = (null, ex.Message);
+            return false;
+        }
+    }
+
+    // Shapes only as yet (fourth review): not answered.
+    public static readonly TimeSpan PersonActFor = TimeSpan.FromMinutes(2);
+    public static readonly TimeSpan AskedFor = TimeSpan.FromMinutes(10);
+    public JournalAnswer EndWatch(string link, string why, JournalPerson by, bool forget = false, long? expected = null) => Refuse(JournalCode.Invalid, "Not answered yet.");
+    public JournalAnswer WatchesKnown(JournalPerson by) => Refuse(JournalCode.Invalid, "Not answered yet.");
+    public JournalAnswer ResetLease(string name, JournalPerson by) => Refuse(JournalCode.Invalid, "Not answered yet.");
+
     public static bool TryProjectKey(string repository, out string? key, out string? why)
     {
         try
@@ -1075,7 +1096,7 @@ internal sealed class EngineeringJournal
     /// refused, and so is an operation that was settled and forgotten (<see cref="JournalCode.Forgotten"/>): it is
     /// never kept, and so never sent, a second time.
     /// </summary>
-    public JournalAnswer Prepare(ActionIntent intent, JournalWrite? how = null)
+    public JournalAnswer Prepare(ActionIntent intent, JournalWrite? how = null, string? link = null)
     {
         if (Secret(intent.ToJson())) return SensitiveAnswer;
         if (intent.Problem is { } problem) return Refuse(JournalCode.Invalid, JournalSecrets.Unquoted(problem, intent.ToJson()));
@@ -1606,4 +1627,16 @@ internal sealed class EngineeringJournal
             }, null);
         }, afresh: true);
     }
+}
+
+/// <summary>The key a journal is to be sealed with. A shape only as yet (fourth review): nothing is sealed.</summary>
+internal sealed class JournalSeal
+{
+    public JournalSeal(byte[] key)
+    {
+        if (key == null || key.Length < 32) throw new ArgumentException("A journal is sealed with a key of at least 32 bytes.", nameof(key));
+        Key = [.. key];
+    }
+
+    internal byte[] Key { get; }
 }

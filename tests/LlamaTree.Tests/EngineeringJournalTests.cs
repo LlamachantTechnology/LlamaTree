@@ -50,7 +50,8 @@ public class EngineeringJournalTests
         Assert.Equal(3, FactFixtures.Whole(JournalState.Read(File.ReadAllText(journal.Path + ".bak"))).Revision);
         Assert.False(File.Exists(journal.Path + ".tmp"));
         // The run format, the record's format and the rules number are their own, and none of them is the journal's.
-        Assert.Equal((4, 4, 24, 1), (EngineeringRun.CurrentSchema, EngineeringRecord.Format, OriginRules.PolicyVersion, EngineeringJournal.Version));
+        // (The journal's is 2 since the fourth review: its file may be sealed with the host's key, which a reader of version 1 would take for damage.)
+        Assert.Equal((4, 4, 24, 2), (EngineeringRun.CurrentSchema, EngineeringRecord.Format, OriginRules.PolicyVersion, EngineeringJournal.Version));
     }
 
     [Fact]
@@ -58,14 +59,14 @@ public class EngineeringJournalTests
     {
         using var temp = new TempFolder();
         var repo = Path.Combine(temp.Path, "Repo");
-        Directory.CreateDirectory(repo);
-        var key = EngineeringJournal.ProjectKey(repo);
+        Directory.CreateDirectory(Path.Combine(repo, ".git"));   // a key is given for a repository's main checkout and what is shown to be of it, and for no other folder (since the fourth review)
+        var key = EngineeringJournal.ProjectKey(repo, repo);
 
         Assert.Matches("^[a-f0-9]{24}$", key);
-        Assert.Equal(key, EngineeringJournal.ProjectKey(repo + Path.DirectorySeparatorChar));
-        Assert.Equal(key, EngineeringJournal.ProjectKey(Path.Combine(repo, "sub", "..")));
-        if (OperatingSystem.IsWindows()) Assert.Equal(key, EngineeringJournal.ProjectKey(repo.ToUpperInvariant()));
-        Assert.NotEqual(key, EngineeringJournal.ProjectKey(Directory.CreateDirectory(Path.Combine(temp.Path, "Other")).FullName));   // (a folder that isn't there has no journal at all, since the second review)
+        Assert.Equal(key, EngineeringJournal.ProjectKey(repo + Path.DirectorySeparatorChar, repo));
+        Assert.Equal(key, EngineeringJournal.ProjectKey(Path.Combine(repo, "sub", ".."), repo));
+        if (OperatingSystem.IsWindows()) Assert.Equal(key, EngineeringJournal.ProjectKey(repo.ToUpperInvariant(), repo));
+        Assert.NotEqual(key, EngineeringJournal.ProjectKey(Directory.CreateDirectory(Path.Combine(temp.Path, "Other", ".git")).Parent!.FullName, Path.Combine(temp.Path, "Other")));   // (a folder that isn't there has no journal at all, since the second review)
         // The key names a folder under the profile's own, and nothing of the repository's path is in it.
         Assert.DoesNotContain("Repo", key, StringComparison.OrdinalIgnoreCase);
     }
@@ -124,7 +125,7 @@ public class EngineeringJournalTests
         Assert.Null(journal.Read().State.Repair(FactFixtures.Intent().IntentId));
 
         // Someone else's request with the same id is their own.
-        Assert.False(Ok(journal.Cursor("page", 2, "second", JournalWrite.ByPerson(Me, "request-1"))).Replayed);
+        Assert.False(Ok(journal.Cursor("page", 2, "second", AsPerson(JournalActs.Cursor, "page", requestId: "request-1"))).Replayed);
         // What was asked is kept as a digest: the journal doesn't hold the request's own words a second time.
         var receipt = journal.Read().State.Receipts[0];
         Assert.Equal(("host", "request-1"), (receipt.Actor, receipt.RequestId));
@@ -390,7 +391,9 @@ public class EngineeringJournalTests
 
         // A length that is no length, or one nobody could wait out, is not a lease.
         Refused(JournalCode.Invalid, Open(temp, clock).Acquire("other", "process-2", TimeSpan.Zero));
-        Refused(JournalCode.Invalid, Open(temp, clock).Acquire("other", "process-2", TimeSpan.FromDays(2)));
+        // One nobody could wait out is cut to the longest there is (since the fourth review: it was refused).
+        Ok(Open(temp, clock).Acquire("other", "process-2", TimeSpan.FromDays(2)));
+        Assert.Equal(EngineeringJournal.MaxLeaseSeconds, Open(temp, clock).Read().State.Lease("other")!.TtlSeconds);
         Refused(JournalCode.Invalid, Open(temp, clock).Acquire("a name\nwith a line in it", "process-2", Ttl));
     }
 
@@ -403,7 +406,7 @@ public class EngineeringJournalTests
         var journal = Open(temp);
         Ok(journal.Cursor("page", 1, "first"));
         Ok(journal.Cursor("page", 2, "second"));   // so that there is a copy before it, which this version could read
-        var newer = """{ "schema": 2, "journal": "llamatree-engineering-journal", "revision": 7, "intents": [ { "shape": "something this version has never heard of" } ] }""";
+        var newer = """{ "schema": 3, "journal": "llamatree-engineering-journal", "revision": 7, "intents": [ { "shape": "something this version has never heard of" } ] }""";
         File.WriteAllText(journal.Path, newer);
         var before = Directory.GetFiles(journal.Folder).Select(Path.GetFileName).Where(f => f != EngineeringJournal.LockName).Order().ToList();
         var backup = File.ReadAllText(journal.Path + ".bak");
@@ -416,7 +419,7 @@ public class EngineeringJournalTests
         foreach (var refused in new[]
                  {
                      journal.Cursor("page", 3, "third"), journal.Reserve(FactFixtures.Intent()), journal.Prepare(FactFixtures.PushIntent()), journal.Acquire("watch", "window-a", Ttl),
-                     journal.Watch(FactFixtures.Link(), WatchState.Watching, PrPolicy.Observe), journal.StartAfresh("try to write over it", Me),
+                     journal.Watch(FactFixtures.Link(), WatchState.Watching, PrPolicy.Observe), journal.StartAfresh("try to write over it", Acting(JournalActs.StartAfresh)),
                  })
             Assert.Contains("newer LlamaTree", Refused(JournalCode.Newer, refused).Message);
         Assert.Equal(newer, File.ReadAllText(journal.Path));
@@ -532,7 +535,7 @@ public class EngineeringJournalTests
         Assert.Equal("not a journal", File.ReadAllText(journal.Path + ".bak"));
 
         // A person says to. Both files are kept under other names, and the new journal says what happened.
-        var afresh = Ok(journal.StartAfresh("Both copies were damaged by a full disk.", Me));
+        var afresh = Ok(journal.StartAfresh("Both copies were damaged by a full disk.", Acting(JournalActs.StartAfresh)));
         var state = journal.Read().State;
         Assert.Equal((afresh.Revision, 0, 0), (state.Revision, state.Actions.Count, state.Repairs.Count));
         Assert.Contains("full disk", state.Recovered);
@@ -648,7 +651,7 @@ public class EngineeringJournalTests
         Refused(JournalCode.Sensitive, journal.Watch(FactFixtures.Link(), WatchState.Paused, PrPolicy.Observe, "The token " + token + " was refused."));
         Refused(JournalCode.Sensitive, journal.Cursor("page", 2, "second", new JournalWrite("host", token)));
         Refused(JournalCode.Sensitive, journal.Acquire("watch", token, Ttl));
-        Refused(JournalCode.Sensitive, journal.StartAfresh("because of " + token, Me));
+        Refused(JournalCode.Sensitive, journal.StartAfresh("because of " + token, Acting(JournalActs.StartAfresh)));
 
         Assert.Equal(1, journal.Read().State.Revision);
         foreach (var file in Directory.GetFiles(journal.Folder)) Assert.DoesNotContain(token, File.ReadAllText(file));

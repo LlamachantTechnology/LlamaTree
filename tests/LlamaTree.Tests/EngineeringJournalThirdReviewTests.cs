@@ -20,7 +20,6 @@ namespace LlamaTree.Tests;
 public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
 {
     private static readonly TimeSpan Ttl = TimeSpan.FromSeconds(30);
-    private static readonly JournalWrite Person = JournalWrite.ByPerson(Me);
     private static readonly JournalWrite Named = new(ReferenceActor.Person, null);   // the word, with nothing of the person's behind it
     private static readonly PrLink Link = FactFixtures.Link();
     private static readonly string Key = Link.Fingerprint;
@@ -31,7 +30,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
     /// <summary>The pull request watched on the person's word, and a lease: what leave to send or to start is asked with.</summary>
     private static (JournalLease Lease, JournalWrite How) Fenced(EngineeringJournal journal, string lease = "watch")
     {
-        Ok(journal.Watch(Link, WatchState.Watching, PrPolicy.PublishRepairs, how: Person));
+        Ok(Set(journal, Link, WatchState.Watching, PrPolicy.PublishRepairs));
         var held = Taken(journal.Acquire(lease, "window-a", Ttl));
         return (held, new JournalWrite(ReferenceActor.Host, Under: held, Watch: Key));
     }
@@ -53,7 +52,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var push = FactFixtures.PushIntent();
         var (_, how) = Fenced(journal);
         Ok(journal.Prepare(push));
-        Assert.NotNull(Ok(journal.Dispatching(push.OperationId, how)).Token);   // it was sent
+        Assert.NotNull(Ok(journal.Dispatching(push.OperationId, Send(journal))).Token);   // it was sent
         File.WriteAllText(journal.Path, "{");
         File.WriteAllText(journal.Path + ".bak", "{");
         Assert.Equal(JournalCode.Damaged, journal.Read().Problem);
@@ -61,7 +60,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         // Starting afresh is the person's act, and nobody else's.
         Refused(JournalCode.PersonOnly, journal.StartAfresh("Both files were damaged.", null!));
         Assert.Equal(JournalCode.Damaged, journal.Read().Problem);
-        Ok(journal.StartAfresh("Both files were damaged.", Me));
+        Ok(journal.StartAfresh("Both files were damaged.", Acting(JournalActs.StartAfresh)));
         var afresh = journal.Read().State;
         Assert.True(afresh.Unreconciled);
         Assert.Equal(afresh.Revision, afresh.AfreshAt);
@@ -70,31 +69,35 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         Refused(JournalCode.PersonOnly, journal.Reconcile([]));
         Refused(JournalCode.PersonOnly, journal.Reconcile([], Named));
         Assert.True(journal.Read().State.Unreconciled);
-        Ok(journal.Reconcile([], noRepairs: Me));
+        Ok(journal.Reconcile([], noRepairs: Acting(JournalActs.Reconcile)));
         Refused(JournalCode.PersonOnly, journal.Acknowledge(null!));
-        Ok(journal.Acknowledge(Me));
+        Ok(journal.Acknowledge(Acting(JournalActs.Acknowledge)));
         (_, how) = Fenced(journal);
+        // The sender's lease, taken anew in the journal that was started afresh: what the host has is said under it (since the fourth review).
+        var send = new JournalWrite(ReferenceActor.Host, Under: Taken(journal.Acquire(JournalLeases.Sender, "window-b", Ttl)), Watch: Key);
 
         // And still the operation that was sent is not kept as new, and nobody is told to send it: the host is asked first.
         Refused(JournalCode.AskHost, journal.Prepare(push));
-        Refused(JournalCode.AskHost, journal.Dispatching(push.OperationId, how));
+        Refused(JournalCode.AskHost, journal.Dispatching(push.OperationId, send));
         // What the host says of another operation says nothing of this one.
-        var other = push with { OperationId = "operation-other" };
-        Ok(journal.HostSaid(other, null));
+        var other = push with { OperationId = "operation-other", Commit = new string('9', 40) };   // another push: the same one under a second id is the same operation
+        Refused(JournalCode.Unfenced, journal.HostSaid(other, null));
+        Refused(JournalCode.Unfenced, journal.HostSaid(other, null, how));   // the watcher's lease is not the sender's
+        Ok(journal.HostSaid(other, null, send));
         Refused(JournalCode.AskHost, journal.Prepare(push));
         Refused(JournalCode.Invalid, journal.HostSaid(push, new RemoteReceipt(RemoteWhat.Ref, push.Destination.Ref!, new string('0', 40), T0)));   // not this push
         // The host has it: it is kept as confirmed by what was read back, and is never sent.
-        Ok(journal.HostSaid(push, Seen(push)));
+        Ok(journal.HostSaid(push, Seen(push), send));
         Assert.Equal(DispatchStatus.Confirmed, journal.Read().State.StatusOf(push.OperationId));
-        Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId, how));
+        Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId, send));
 
         // The host does not have the other: it is kept, once, and sent once.
         Ok(journal.Prepare(other));
         Assert.Empty(journal.Read().State.Asked);
-        Assert.NotNull(Ok(journal.Dispatching(other.OperationId, how)).Token);
-        Refused(JournalCode.WrongState, journal.Dispatching(other.OperationId, how));
+        Assert.NotNull(Ok(journal.Dispatching(other.OperationId, send)).Token);
+        Refused(JournalCode.WrongState, journal.Dispatching(other.OperationId, send));
         // That lasts: an operation nobody asked the host about is not kept, whenever it comes.
-        Refused(JournalCode.AskHost, journal.Prepare(push with { OperationId = "operation-third" }));
+        Refused(JournalCode.AskHost, journal.Prepare(push with { OperationId = "operation-third", Commit = new string('8', 40) }));
         Assert.NotNull(Open(temp).Read().State.AfreshAt);
     }
 
@@ -106,16 +109,16 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var push = FactFixtures.PushIntent();
         var (_, how) = Fenced(journal);
         Ok(journal.Prepare(push));
-        Ok(journal.Dispatching(push.OperationId, how));
+        Ok(journal.Dispatching(push.OperationId, Send(journal)));
         Ok(journal.Settle(push.OperationId, DispatchStatus.Confirmed, Seen(push)));
         Ok(journal.Forget(ActionIntent.Record, push.OperationId));
         Refused(JournalCode.Forgotten, journal.Prepare(push));
 
-        Assert.Contains("host is asked", Ok(journal.ClearForgotten(ActionIntent.Record, "The list was full.", Me)).Message);
+        Assert.Contains("host is asked", Ok(journal.ClearForgotten(ActionIntent.Record, "The list was full.", Acting(JournalActs.ClearForgotten, ActionIntent.Record))).Message);
         Assert.NotNull(journal.Read().State.AfreshAt);
         Refused(JournalCode.AskHost, journal.Prepare(push));
-        Ok(journal.HostSaid(push, Seen(push)));
-        Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId, how));
+        Ok(journal.HostSaid(push, Seen(push), Send(journal)));
+        Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId, Send(journal)));
         // A journal that knows its operations asks nothing of the kind.
         using var other = new TempFolder();
         Ok(Open(other).Prepare(push));
@@ -142,14 +145,14 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
 
         // What only the person does takes the person's own act, and nothing in its place.
         Ok(journal.Prepare(push));
-        Ok(journal.Dispatching(push.OperationId, how));
+        Ok(journal.Dispatching(push.OperationId, Send(journal)));
         Refused(JournalCode.PersonOnly, journal.Abandon(push.OperationId, "It will not arrive.", null!));
         Refused(JournalCode.PersonOnly, journal.ClearForgotten(ActionIntent.Record, "Housekeeping.", null!));
         Refused(JournalCode.PersonOnly, journal.Acknowledge(null!));
-        Ok(journal.Abandon(push.OperationId, "It will not arrive.", Me));
+        Ok(journal.Abandon(push.OperationId, "It will not arrive.", Acting(JournalActs.Abandon, push.OperationId)));
         // And a change the person makes is the person's, with a request id like any other.
-        Ok(journal.Watch(Link, WatchState.Paused, PrPolicy.Observe, "Paused.", JournalWrite.ByPerson(Me, "pause-1")));
-        Assert.True(Ok(journal.Watch(Link, WatchState.Paused, PrPolicy.Observe, "Paused.", JournalWrite.ByPerson(Me, "pause-1"))).Replayed);
+        Ok(journal.Watch(Link, WatchState.Paused, PrPolicy.Observe, "Paused.", AsPerson(JournalActs.Watch, JournalActs.WatchTo(Key, WatchState.Paused, PrPolicy.Observe), requestId: "pause-1")));
+        Assert.True(Ok(journal.Watch(Link, WatchState.Paused, PrPolicy.Observe, "Paused.", AsPerson(JournalActs.Watch, JournalActs.WatchTo(Key, WatchState.Paused, PrPolicy.Observe), requestId: "pause-1"))).Replayed);
         Assert.Equal(ReferenceActor.Person, journal.Read().State.Watch(Key)!.By);
     }
 
@@ -165,31 +168,33 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         Ok(journal.Prepare(push));
         Ok(journal.Reserve(repair));
         Ok(journal.ReserveInvocation(go));
-        var lease = Taken(journal.Acquire("watch", "window-a", Ttl));
+        // Each kind of work has a lease of its own name (since the fourth review): the sender's, the repairs', the run's.
+        var lease = Taken(journal.Acquire(JournalLeases.Sender, "window-a", Ttl));
+        var (repairs, runs) = (Taken(journal.Acquire(JournalLeases.Repairs, "window-a", Ttl)), Taken(journal.Acquire(JournalLeases.Run(go.RunId), "window-a", Ttl)));
 
         // Without the lease, or without the watch, nobody is told to send; and a watch that is not kept is no watch.
         Refused(JournalCode.Unfenced, journal.Dispatching(push.OperationId));
         Refused(JournalCode.Unfenced, journal.Dispatching(push.OperationId, new JournalWrite(ReferenceActor.Host, Watch: Key)));
         Refused(JournalCode.Unfenced, journal.Dispatching(push.OperationId, new JournalWrite(Under: lease)));
         Refused(JournalCode.Unknown, journal.Dispatching(push.OperationId, new JournalWrite(Under: lease, Watch: Key)));
-        Refused(JournalCode.Unknown, journal.BeginRepair(repair.IntentId, lease));
+        Refused(JournalCode.Unknown, journal.BeginRepair(repair.IntentId, repairs));
         Refused(JournalCode.Unfenced, journal.BeginInvocation(go.Reservation));
         Refused(JournalCode.Unfenced, journal.BeginInvocation(go.Reservation, new JournalWrite(ReferenceActor.Host, "begin-1")));
         Assert.Equal((DispatchStatus.Prepared, RepairOutcome.Reserved, InvocationState.Reserved),
             (journal.Read().State.StatusOf(push.OperationId), journal.Read().State.Repair(repair.IntentId)!.Outcome, journal.Read().State.Invocation(go.Reservation)!.State));
 
         // The person has paused the watch: nothing is sent or started for it, however it is asked.
-        Ok(journal.Watch(Link, WatchState.Paused, PrPolicy.PublishRepairs, "Paused by the person.", Person));
+        Ok(Set(journal, Link, WatchState.Paused, PrPolicy.PublishRepairs, "Paused by the person."));
         var how = new JournalWrite(ReferenceActor.Host, Under: lease, Watch: Key);
         Refused(JournalCode.PausedByPerson, journal.Dispatching(push.OperationId, how));
-        Refused(JournalCode.PausedByPerson, journal.BeginRepair(repair.IntentId, lease));   // the repair says which pull request it is of
-        Refused(JournalCode.PausedByPerson, journal.BeginInvocation(go.Reservation, how));
+        Refused(JournalCode.PausedByPerson, journal.BeginRepair(repair.IntentId, repairs));   // the repair says which pull request it is of
+        Refused(JournalCode.PausedByPerson, journal.BeginInvocation(go.Reservation, how with { Under = runs }));
 
         // Watched again, under the lease and for the watch: yes, once each.
-        Ok(journal.Watch(Link, WatchState.Watching, PrPolicy.PublishRepairs, how: Person));
+        Ok(Set(journal, Link, WatchState.Watching, PrPolicy.PublishRepairs));
         Assert.NotNull(Ok(journal.Dispatching(push.OperationId, how)).Token);
-        Ok(journal.BeginRepair(repair.IntentId, lease));
-        Ok(journal.BeginInvocation(go.Reservation, new JournalWrite(Under: lease)));   // a go names no pull request: the lease alone
+        Ok(journal.BeginRepair(repair.IntentId, repairs));
+        Ok(journal.BeginInvocation(go.Reservation, new JournalWrite(Under: runs)));   // a go names no pull request: the lease alone
     }
 
     [Fact]
@@ -201,14 +206,14 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var counter = "github.watch." + Key.Replace(':', '.');
 
         Refused(JournalCode.Unfenced, journal.Cursor("page", 1, "first", new JournalWrite(ReferenceActor.Host, Watch: Key)));   // for the watch, with no lease
-        Refused(JournalCode.Unfenced, journal.Cursor(counter, 1, "v1 1 0 -"));                                               // the name says whose it is
+        Refused(JournalCode.Invalid, journal.Cursor(counter, 1, "v1 1 0 -"));                                                // a name that reads as the watch's, with no watch declared (since the fourth review: Invalid, where it was "needs the lease")
         Ok(journal.Cursor(counter, 1, "v1 1 0 -", how));
         Ok(journal.Cursor("page", 1, "first", how));
 
         // The person pauses it. The holder's writes are refused whether or not they name the watch: the fence is not the caller's to leave out.
-        Ok(journal.Watch(Link, WatchState.Paused, PrPolicy.PublishRepairs, "Paused by the person.", Person));
+        Ok(Set(journal, Link, WatchState.Paused, PrPolicy.PublishRepairs, "Paused by the person."));
         Refused(JournalCode.PausedByPerson, journal.Cursor(counter, 2, "v1 2 0 -", how));
-        Refused(JournalCode.PausedByPerson, journal.Cursor(counter, 2, "v1 2 0 -", new JournalWrite(Under: lease)));
+        Refused(JournalCode.Invalid, journal.Cursor(counter, 2, "v1 2 0 -", new JournalWrite(Under: lease)));   // still refused, and now for leaving the watch unsaid
         Refused(JournalCode.PausedByPerson, journal.DropCursor(counter, new JournalWrite(Under: lease)));
         Assert.Equal(1, journal.Read().State.Cursor(counter)!.Sequence);
         // A cursor that is of no watch is anyone's, as before.
@@ -222,7 +227,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var journal = Open(temp);
         var (lease, _) = Fenced(journal);
         var host = new JournalWrite(ReferenceActor.Host, Under: lease);
-        Ok(journal.Watch(Link, WatchState.Paused, PrPolicy.PublishRepairs, "Paused by the person.", Person));
+        Ok(Set(journal, Link, WatchState.Paused, PrPolicy.PublishRepairs, "Paused by the person."));
 
         // Stopping it would make it a watch that LlamaTree stopped, and no longer one the person paused.
         Refused(JournalCode.PausedByPerson, journal.Watch(Link, WatchState.Stopped, PrPolicy.PublishRepairs, "The pull request was closed.", host));
@@ -231,7 +236,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var kept = journal.Read().State.Watch(Key)!;
         Assert.Equal((WatchState.Paused, PrPolicy.PublishRepairs, ReferenceActor.Person), (kept.State, kept.Policy, kept.By));
 
-        Ok(journal.Watch(Link, WatchState.Stopped, PrPolicy.PublishRepairs, "Unlinked.", Person));
+        Ok(Set(journal, Link, WatchState.Stopped, PrPolicy.PublishRepairs, "Unlinked."));
         Refused(JournalCode.StoppedByPerson, journal.Watch(Link, WatchState.Stopped, PrPolicy.Off, "Unlinked.", host));
         Assert.Equal(PrPolicy.PublishRepairs, journal.Read().State.Watch(Key)!.Policy);
     }
@@ -245,8 +250,8 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         Ok(journal.Cursor("page", 1, "first", how));
 
         // From another window the person unlinks it and forgets it. Nothing is kept of the watch but that it was forgotten.
-        Ok(elsewhere.Watch(Link, WatchState.Stopped, PrPolicy.PublishRepairs, "Unlinked.", Person));
-        Ok(elsewhere.Forget(EngineeringJournal.WatchRecord, Key, Person));
+        Ok(Set(elsewhere, Link, WatchState.Stopped, PrPolicy.PublishRepairs, "Unlinked."));
+        Ok(elsewhere.Forget(EngineeringJournal.WatchRecord, Key, AsPerson(JournalActs.Forget, JournalActs.Forgetting(EngineeringJournal.WatchRecord, Key))));
         Assert.Null(journal.Read().State.Watch(Key));
         Assert.Equal([Key], journal.Read().State.GoneWatches);
 
@@ -256,11 +261,13 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         Refused(JournalCode.ForgottenByPerson, journal.Dispatching("operation-1", how));
         Ok(journal.Renew(lease));   // its lease is its own still
 
-        // Kept anew by anyone but the person, it has no more than a watch that was never kept: leave to observe.
+        // Nobody but the person keeps it anew, with whatever leave (since the fourth review: it was anyone's with leave to observe).
         var host = new JournalWrite(ReferenceActor.Host, Under: lease);
-        Refused(JournalCode.PersonOnly, journal.Watch(Link, WatchState.Watching, PrPolicy.PublishRepairs, how: host));
-        Refused(JournalCode.PersonOnly, journal.Watch(Link, WatchState.Watching, PrPolicy.RepairLocally, how: host));
-        Ok(journal.Watch(Link, WatchState.Watching, PrPolicy.Observe, how: host));
+        Refused(JournalCode.ForgottenByPerson, journal.Watch(Link, WatchState.Watching, PrPolicy.PublishRepairs, how: host));
+        Refused(JournalCode.ForgottenByPerson, journal.Watch(Link, WatchState.Watching, PrPolicy.RepairLocally, how: host));
+        Refused(JournalCode.ForgottenByPerson, journal.Watch(Link, WatchState.Watching, PrPolicy.Observe, how: host));
+        Assert.Equal([Key], journal.Read().State.GoneWatches);
+        Ok(Set(journal, Link, WatchState.Watching, PrPolicy.Observe));
         Assert.Empty(journal.Read().State.GoneWatches);
         Ok(journal.Renew(lease, Key));
     }
@@ -277,27 +284,27 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         // Raising it is the person's alone, by the person's own act; and it takes over nothing else of the watch.
         Refused(JournalCode.PersonOnly, journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, null));
         Refused(JournalCode.PersonOnly, journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, null, how: Named));
-        var raised = Ok(journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, Me));
+        var raised = Ok(journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, Acting(JournalActs.WatchPolicy, JournalActs.PolicyOf(Key, PrPolicy.PublishRepairs))));
         Assert.Equal(stopped with { Policy = PrPolicy.PublishRepairs }, journal.Read().State.Watch(Key));
         Assert.Null(journal.Read().State.Watch(Key)!.By);   // still LlamaTree's stop, and still for its own reason
-        Assert.False(Ok(journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, Me)).Revision > raised.Revision);   // as it is already: nothing written
+        Assert.False(Ok(journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, Acting(JournalActs.WatchPolicy, JournalActs.PolicyOf(Key, PrPolicy.PublishRepairs)))).Revision > raised.Revision);   // as it is already: nothing written
 
         // On a revision that is no longer the journal's: the usual answer, and nothing changed.
-        Refused(JournalCode.StaleRevision, journal.SetWatchPolicy(Key, PrPolicy.Observe, Me, raised.Revision - 1));
+        Refused(JournalCode.StaleRevision, journal.SetWatchPolicy(Key, PrPolicy.Observe, Acting(JournalActs.WatchPolicy, JournalActs.PolicyOf(Key, PrPolicy.Observe)), raised.Revision - 1));
         // Lowering is anyone's, also on a watch the person paused: it moves nothing but what may be done.
-        Ok(journal.Watch(Link, WatchState.Paused, PrPolicy.PublishRepairs, "Paused by the person.", Person));
+        Ok(Set(journal, Link, WatchState.Paused, PrPolicy.PublishRepairs, "Paused by the person."));
         var paused = journal.Read().State.Watch(Key)!;
         Ok(journal.SetWatchPolicy(Key, PrPolicy.RepairLocally, null, journal.Read().State.Revision));
         Assert.Equal(paused with { Policy = PrPolicy.RepairLocally }, journal.Read().State.Watch(Key));
         Refused(JournalCode.PersonOnly, journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, null));
 
         // A policy there is none of; a watch never kept; a watch the person forgot: each is said as what it is.
-        Refused(JournalCode.Invalid, journal.SetWatchPolicy(Key, "anything", Me));
-        Refused(JournalCode.Unknown, journal.SetWatchPolicy("sha256:" + new string('0', 64), PrPolicy.Off, Me));
+        Refused(JournalCode.Invalid, journal.SetWatchPolicy(Key, "anything", Acting(JournalActs.WatchPolicy, JournalActs.PolicyOf(Key, "anything"))));
+        Refused(JournalCode.Unknown, journal.SetWatchPolicy("sha256:" + new string('0', 64), PrPolicy.Off, Acting(JournalActs.WatchPolicy, JournalActs.PolicyOf("sha256:" + new string('0', 64), PrPolicy.Off))));
         Assert.False(journal.Read().State.WatchForgotten(Key));
-        Ok(journal.Watch(Link, WatchState.Stopped, PrPolicy.RepairLocally, "Unlinked.", Person));   // only a stopped watch is forgotten
-        Ok(journal.Forget(EngineeringJournal.WatchRecord, Key, Person));
-        Refused(JournalCode.ForgottenByPerson, journal.SetWatchPolicy(Key, PrPolicy.Off, Me));
+        Ok(Set(journal, Link, WatchState.Stopped, PrPolicy.RepairLocally, "Unlinked."));   // only a stopped watch is forgotten
+        Ok(journal.Forget(EngineeringJournal.WatchRecord, Key, AsPerson(JournalActs.Forget, JournalActs.Forgetting(EngineeringJournal.WatchRecord, Key))));
+        Refused(JournalCode.ForgottenByPerson, journal.SetWatchPolicy(Key, PrPolicy.Off, Acting(JournalActs.WatchPolicy, JournalActs.PolicyOf(Key, PrPolicy.Off))));
         Assert.True(journal.Read().State.WatchForgotten(Key));
         Assert.False(journal.Read().State.WatchForgotten("sha256:" + new string('0', 64)));
     }
@@ -325,7 +332,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         Assert.Equal(swapped, File.ReadAllBytes(b.Path));
 
         // The way out is the person's: both are set aside, not thrown away, and B's journal knows nothing of what was sent.
-        Ok(b.StartAfresh("Another project's journal was in this one's folder.", Me));
+        Ok(b.StartAfresh("Another project's journal was in this one's folder.", Acting(JournalActs.StartAfresh)));
         Assert.Equal(2, Directory.GetFiles(b.Folder, "*.corrupt-*").Length);
         Assert.NotNull(b.Read().State.AfreshAt);
         Assert.Equal("A-two", a.Read().State.Cursor("page")!.Value);
@@ -342,7 +349,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var (main, copy) = (File.ReadAllBytes(journal.Path), File.ReadAllBytes(journal.Path + ".bak"));
         // Since then an action was kept, sent, confirmed and forgotten: two files from before know nothing of it.
         Ok(journal.Prepare(push));
-        Ok(journal.Dispatching(push.OperationId, how));
+        Ok(journal.Dispatching(push.OperationId, Send(journal)));
         Ok(journal.Settle(push.OperationId, DispatchStatus.Confirmed, Seen(push)));
         var last = Ok(journal.Forget(ActionIntent.Record, push.OperationId)).Revision;
         File.WriteAllBytes(journal.Path, main);
@@ -454,16 +461,17 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
     {
         using var temp = new TempFolder();
         var clock = new JournalClock(T0);
-        const string secret = "kept-with-the-hosts-own-data-0001";
+        const string secret = "kept-with-the-hosts-own-data-0001-xyzq";
         var before = Open(temp, clock);
         var old = Taken(before.Acquire("watch", "window-a", TimeSpan.FromHours(24), secret));
         Assert.DoesNotContain(secret, File.ReadAllText(before.Path));   // a digest of it is kept, never the secret
-        Assert.StartsWith("sha256:", before.Read().State.Lease("watch")!.Proof);
+        Assert.StartsWith("s1:", before.Read().State.Lease("watch")!.Proof);   // salted (since the fourth review): no bare digest of the secret
 
         // LlamaTree starts again at once. The name alone is anyone's to say; so is the name with another secret, or the secret under another name.
         var again = Open(temp, clock);
-        Refused(JournalCode.LeaseHeld, again.Acquire("watch", "window-a", TimeSpan.FromHours(24)));
-        Refused(JournalCode.LeaseHeld, again.Acquire("watch", "window-a", TimeSpan.FromHours(24), "some-other-secret-of-a-window"));
+        // (Since the fourth review the answer to no secret, or another, is that this is not the holder: the name is taken only with its secret.)
+        Refused(JournalCode.NotHolder, again.Acquire("watch", "window-a", TimeSpan.FromHours(24)));
+        Refused(JournalCode.NotHolder, again.Acquire("watch", "window-a", TimeSpan.FromHours(24), "some-other-secret-of-a-window-0123456789"));
         Refused(JournalCode.LeaseHeld, again.Acquire("watch", "window-b", TimeSpan.FromHours(24), secret));
         Refused(JournalCode.Invalid, again.Acquire("watch", "window-a", TimeSpan.FromHours(24), "short"));
         // With its secret it is itself again, at once and under a new number: what its earlier start had under way is fenced out.
@@ -509,17 +517,17 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         File.WriteAllText(Path.Combine(admin, "commondir"), "../..\n");
         File.WriteAllText(Path.Combine(admin, "gitdir"), Path.Combine(worktree, ".git") + "\n");
         File.WriteAllText(Path.Combine(worktree, ".git"), "gitdir: " + admin.Replace('\\', '/') + "\n");
-        return (main, worktree, admin, EngineeringJournal.ProjectKey(main));
+        return (main, worktree, admin, EngineeringJournal.ProjectKey(main, main));
     }
 
-    private static string? KeyOf(string folder) => EngineeringJournal.TryProjectKey(folder, out var key, out _) ? key : null;
+    private static string? KeyOf(string folder, string main) => EngineeringJournal.TryProjectKey(folder, main, out var key, out _) ? key : null;
 
     [Fact]
     public void A_worktree_is_its_repositorys_only_while_gits_link_holds_both_ways()
     {
         using var temp = new TempFolder();
         var (main, worktree, admin, key) = WithWorkTree(temp);
-        Assert.Equal(key, KeyOf(worktree));
+        Assert.Equal(key, KeyOf(worktree, main));
 
         // Whatever works in the worktree rewrites its .git file to name some other folder that is there, with a commondir of its own choosing.
         var made = Path.Combine(worktree, "made-up");
@@ -527,7 +535,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         File.WriteAllText(Path.Combine(made, "commondir"), Path.Combine(main, ".git") + "\n");
         File.WriteAllText(Path.Combine(made, "gitdir"), Path.Combine(worktree, ".git") + "\n");
         File.WriteAllText(Path.Combine(worktree, ".git"), "gitdir: " + made.Replace('\\', '/') + "\n");
-        Assert.Null(KeyOf(worktree));   // not one of the repository's own notes of its worktrees
+        Assert.Null(KeyOf(worktree, main));   // not one of the repository's own notes of its worktrees
 
         // Another repository's note, which names another worktree back: this folder is not shown to be that one.
         var (elsewhere, theirs) = (Path.Combine(temp.Path, "Other"), Path.Combine(temp.Path, "Other", ".git", "worktrees", "wt2"));
@@ -535,14 +543,14 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         File.WriteAllText(Path.Combine(theirs, "commondir"), "../..\n");
         File.WriteAllText(Path.Combine(theirs, "gitdir"), Path.Combine(temp.Path, "wt2", ".git") + "\n");
         File.WriteAllText(Path.Combine(worktree, ".git"), "gitdir: " + theirs.Replace('\\', '/') + "\n");
-        Assert.Null(KeyOf(worktree));
-        Assert.NotEqual(key, KeyOf(elsewhere));
+        Assert.Null(KeyOf(worktree, main));
+        Assert.NotEqual(key, KeyOf(elsewhere, elsewhere));
 
         // The repository's note of it gone (pruned), with the .git file as Git wrote it.
         File.WriteAllText(Path.Combine(worktree, ".git"), "gitdir: " + admin.Replace('\\', '/') + "\n");
-        Assert.Equal(key, KeyOf(worktree));
+        Assert.Equal(key, KeyOf(worktree, main));
         File.Delete(Path.Combine(admin, "gitdir"));
-        Assert.False(EngineeringJournal.TryProjectKey(worktree, out _, out var why));
+        Assert.False(EngineeringJournal.TryProjectKey(worktree, main, out _, out var why));
         Assert.Contains("names this worktree back", why);
     }
 
@@ -556,7 +564,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
 
         // A .git folder made in a subfolder: by itself that folder now looks like a repository of its own, with a journal of its own.
         Directory.CreateDirectory(Path.Combine(main, "src", ".git"));
-        Assert.NotEqual(key, KeyOf(deep));
+        Assert.NotEqual(key, KeyOf(deep, Path.Combine(main, "src")));   // (asked with that folder as the main checkout: nobody is given a key for a folder by itself any more)
         // Held to the main checkout the host knows, it has none: never another.
         Assert.Contains("somewhere else", Assert.Throws<JournalUnavailableException>(() => EngineeringJournal.ProjectKey(deep, main)).Message);
         Assert.Equal(key, EngineeringJournal.ProjectKey(main, main));
@@ -586,10 +594,10 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         {
             // Where the system lets the junction be followed, it is the same repository; where it does not (this account's
             // junctions are not trusted, say), the folder's final name can't be had and there is no journal. Never a second one.
-            var told = EngineeringJournal.TryProjectKey(junction, out var through, out var why);
+            var told = EngineeringJournal.TryProjectKey(junction, main, out var through, out var why);
             output.WriteLine(told ? "the junction was followed: the same key" : "the junction was not followed: " + why);
             Assert.True(!told || through == key);
-            Assert.True(told || EngineeringJournal.TryProjectKey(Path.Combine(junction, "src"), out _, out _) == false);
+            Assert.True(told || EngineeringJournal.TryProjectKey(Path.Combine(junction, "src"), main, out _, out _) == false);
         }
         finally
         {
@@ -691,7 +699,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         using var temp = new TempFolder();
         var journal = Open(temp);
         Refused(JournalCode.Sensitive, journal.Cursor("page", 1, secret));
-        Refused(JournalCode.Sensitive, journal.Watch(Link, WatchState.Paused, PrPolicy.Observe, "Because of " + secret, Person));
+        Refused(JournalCode.Sensitive, Set(journal, Link, WatchState.Paused, PrPolicy.Observe, "Because of " + secret));
         Assert.False(File.Exists(journal.Path));
     }
 
@@ -722,17 +730,17 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var push = FactFixtures.PushIntent();
         var (_, how) = Fenced(journal);
         Ok(journal.Prepare(push));
-        Ok(journal.Dispatching(push.OperationId, how));
+        Ok(journal.Dispatching(push.OperationId, Send(journal)));
         Ok(journal.ReserveInvocation(Invocation(Planned())));
 
         foreach (var refused in new[]
                  {
                      journal.Acquire("other", path, Ttl),
-                     journal.Watch(Link, WatchState.Paused, PrPolicy.Observe, "Paused, see " + path, Person),
-                     journal.Abandon(push.OperationId, "See " + path, Me),
-                     journal.ClearForgotten(ActionIntent.Record, "See " + path, Me),
+                     Set(journal, Link, WatchState.Paused, PrPolicy.Observe, "Paused, see " + path),
+                     journal.Abandon(push.OperationId, "See " + path, Acting(JournalActs.Abandon, push.OperationId)),
+                     journal.ClearForgotten(ActionIntent.Record, "See " + path, Acting(JournalActs.ClearForgotten, ActionIntent.Record)),
                      journal.EndInvocation("reservation-app-1", InvocationState.Interrupted, why: "See " + path),
-                     journal.StartAfresh("See " + path, Me),
+                     journal.StartAfresh("See " + path, Acting(JournalActs.StartAfresh)),
                  })
         {
             Refused(JournalCode.Sensitive, refused);
@@ -744,16 +752,19 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
     [Fact]
     public void A_holders_name_does_not_have_the_accounts_name_in_it()
     {
-        Assert.True(JournalSecrets.Personal("window-1@alice-laptop", account: true, name: "alice"));
-        Assert.True(JournalSecrets.Personal("ALICE.window", account: true, name: "alice"));
-        Assert.False(JournalSecrets.Personal("window-1@malice", account: true, name: "alice"));   // as a word, not as letters inside another
-        Assert.False(JournalSecrets.Personal("window-1", account: true, name: "alice"));
-        Assert.False(JournalSecrets.Personal("alice paused it", account: false, name: "alice"));   // a reason is a sentence: see JournalSecrets.Personal
+        // (The name is one of six characters or more since the fourth review: a shorter one is a word any name may have in it.)
+        Assert.True(JournalSecrets.Personal("window-1@alicia-laptop", account: true, name: "alicia"));
+        Assert.True(JournalSecrets.Personal("ALICIA.window", account: true, name: "alicia"));
+        Assert.False(JournalSecrets.Personal("window-1@malicia", account: true, name: "alicia"));   // as a word, not as letters inside another
+        Assert.False(JournalSecrets.Personal("window-1", account: true, name: "alicia"));
+        Assert.False(JournalSecrets.Personal("alicia paused it", account: false, name: "alicia"));   // a reason is a sentence: see JournalSecrets.Personal
 
         using var temp = new TempFolder();
         var journal = Open(temp);
-        if (Environment.UserName.Length < 3) return;
-        Refused(JournalCode.Sensitive, journal.Acquire("watch", "window-of-" + Environment.UserName, Ttl));
-        Assert.False(File.Exists(journal.Path));
+        // A holder's name with the account's in it is not refused any more (a lease must never be one nobody can take): the name is taken out of it.
+        var taken = Taken(journal.Acquire("watch", "window-of-" + Environment.UserName, Ttl));
+        Assert.Equal(JournalSecrets.Unnamed("window-of-" + Environment.UserName), taken.Holder);
+        if (JournalSecrets.AccountName() is { } account) Assert.DoesNotContain(account, File.ReadAllText(journal.Path), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("window-of-" + JournalSecrets.AccountMark, JournalSecrets.Unnamed("window-of-alicia", "alicia"));
     }
 }

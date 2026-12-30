@@ -69,6 +69,12 @@ internal static class JournalCode
     public const string Unfenced = "lease_and_watch_required";
     /// <summary>The files in the journal's folder say they are another project's journal. They are neither read nor written here.</summary>
     public const string OtherProject = "other_project";
+    // Not answered yet (fourth review): shapes only.
+    public const string NotWatching = "not_watching";
+    public const string PolicyForbids = "policy_forbids";
+    public const string PersonActSpent = "person_act_spent";
+    public const string NotHolder = "not_the_holder";
+    public const string Sealed = "sealed_journal";
 }
 
 /// <summary>
@@ -87,6 +93,13 @@ internal sealed class JournalPerson
 {
     private JournalPerson(string surface, DateTime at) => (Surface, At) = (surface, at);
 
+    // A shape only as yet (fourth review): which act it was made for, of what, and which value it is. Nothing is decided by them.
+    public string? Act { get; private init; }
+    public string? Subject { get; private init; }
+    public string Id { get; } = Guid.NewGuid().ToString("N");
+    public static JournalPerson AtControls(string surface, string act, string? subject = null, TimeProvider? time = null) =>
+        new(surface, (time ?? TimeProvider.System).GetUtcNow().UtcDateTime) { Act = act, Subject = subject };
+
     /// <summary>Where the person said it (a control's name).</summary>
     public string Surface { get; }
     public DateTime At { get; }
@@ -94,6 +107,72 @@ internal sealed class JournalPerson
     /// <summary>For the person's own controls only: the handler of a click, a key or a typed command of the person's. Nothing that runs by itself calls this.</summary>
     public static JournalPerson AtControls(string surface) => new(surface, DateTime.UtcNow);
 }
+
+
+/// <summary>
+/// The acts of the person the journal knows, each with how its subject is written. A <see cref="JournalPerson"/> is
+/// made for one of these on one subject, and is taken for that change alone.
+/// </summary>
+internal static class JournalActs
+{
+    /// <summary><see cref="EngineeringJournal.Watch"/>: subject <see cref="WatchTo"/>.</summary>
+    public const string Watch = "watch";
+    /// <summary><see cref="EngineeringJournal.SetWatchPolicy"/>: subject <see cref="PolicyOf"/>.</summary>
+    public const string WatchPolicy = "watchPolicy";
+    /// <summary><see cref="EngineeringJournal.EndWatch"/>: subject <see cref="Ending"/>.</summary>
+    public const string EndWatch = "endWatch";
+    /// <summary><see cref="EngineeringJournal.WatchesKnown"/>: no subject.</summary>
+    public const string WatchesKnown = "watchesKnown";
+    /// <summary><see cref="EngineeringJournal.Cursor"/>: the cursor's name. <see cref="EngineeringJournal.DropCursors"/>: no subject.</summary>
+    public const string Cursor = "cursor", DropCursors = "dropCursors";
+    /// <summary><see cref="EngineeringJournal.Abandon"/>: the operation's id.</summary>
+    public const string Abandon = "abandon";
+    /// <summary><see cref="EngineeringJournal.Forget"/>: subject <see cref="Forgetting"/>. <see cref="EngineeringJournal.ForgetRun"/>: the run's id.</summary>
+    public const string Forget = "forget", ForgetRun = "forgetRun";
+    /// <summary><see cref="EngineeringJournal.ClearForgotten"/>: the kind cleared.</summary>
+    public const string ClearForgotten = "clearForgotten";
+    /// <summary><see cref="EngineeringJournal.Reconcile"/>, <see cref="EngineeringJournal.Acknowledge"/>, <see cref="EngineeringJournal.StartAfresh"/>: no subject.</summary>
+    public const string Reconcile = "reconcile", Acknowledge = "acknowledge", StartAfresh = "afresh";
+    /// <summary><see cref="EngineeringJournal.ResetLease"/>: the lease's name.</summary>
+    public const string ResetLease = "resetLease";
+    /// <summary>The other changes, where the person makes one (<see cref="JournalWrite.ByPerson"/>): each with the id of what it is about (the intent, the operation, the reservation).</summary>
+    public const string Reserve = "reserve", Repair = "repair", Prepare = "prepare", HostSaid = "hostSaid", Dispatching = "dispatching", Settle = "settle",
+        ReserveInvocation = "reserveInvocation", BeginInvocation = "beginInvocation", EndInvocation = "endInvocation";
+
+    /// <summary>The subject of setting a watch (by its link's fingerprint) to a state under a policy.</summary>
+    public static string WatchTo(string link, string state, string policy) => link + " " + state + " " + policy;
+    /// <summary>The subject of allowing a watch a policy.</summary>
+    public static string PolicyOf(string link, string policy) => link + " " + policy;
+    /// <summary>The subject of ending a watch: stopping it, or forgetting it.</summary>
+    public static string Ending(string link, bool forget) => link + (forget ? " forget" : " stop");
+    /// <summary>The subject of forgetting one thing of a kind.</summary>
+    public static string Forgetting(string kind, string id) => kind + " " + id;
+}
+
+/// <summary>
+/// The names of the leases work is done under. The journal gives leave for each kind of work only under the lease
+/// with the name for that work; a lease by any other name is leave for nothing of the kind.
+/// </summary>
+internal static class JournalLeases
+{
+    /// <summary>Reading the watched pull requests of the project: keeping and removing a watched link's cursors.</summary>
+    public const string Watcher = "watch";
+    /// <summary>Sending actions to a host, and saying what a host has of an operation (<see cref="EngineeringJournal.Dispatching"/>, <see cref="EngineeringJournal.HostSaid"/>).</summary>
+    public const string Sender = "send";
+    /// <summary>Starting repairs' child runs (<see cref="EngineeringJournal.BeginRepair"/>).</summary>
+    public const string Repairs = "repairs";
+    /// <summary>Starting the goes of a driver for one run (<see cref="EngineeringJournal.BeginInvocation"/>).</summary>
+    public static string Run(string runId) => "run." + runId;
+}
+
+/// <summary>That the person did something, as it is kept with the change it made: which act on what, where it was said and when, and the revision the change made.</summary>
+internal sealed record PersonAct(string Id, string Act, string? Subject, string Surface, DateTime At, long Revision);
+
+/// <summary>What a lease's name is known again by: a salted digest of the secret it was first taken with. Kept when the lease is gone, so nobody takes the name without the secret.</summary>
+internal sealed record LeaseProof(string Name, string Proof);
+
+/// <summary>Which watched pull request an action is for, as whoever kept the action said (by the link's fingerprint).</summary>
+internal sealed record ActionLink(string OperationId, string Link);
 
 /// <summary>Where an action stands as the journal has it, where that is more than the action's own record says.</summary>
 internal static class JournalStanding
@@ -157,7 +236,7 @@ internal static class WatchState
 internal sealed record WatchEntry(PrLink Link, string State, string Policy, string? Why, string? By = null, bool PersonOnly = false);
 
 /// <summary>Where a reading got to: an opaque value from the host (a validator, a page's cursor) with the number of the reading it came from.</summary>
-internal sealed record CursorEntry(string Name, long Sequence, string Value);
+internal sealed record CursorEntry(string Name, long Sequence, string Value, string? Link = null);
 
 /// <summary>Where one go of a driver at a scenario stands.</summary>
 internal static class InvocationState
@@ -293,6 +372,12 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
     public IReadOnlyList<DispatchNote> Sent { get; init; } = [];
     /// <summary>The journal was brought back from its copy (or started afresh), and nobody has yet said which repairs the runs hold: until then none is reserved.</summary>
     public bool Unreconciled { get; init; }
+    // Shapes only as yet (fourth review): nothing writes or reads these.
+    public long? WatchesLostAt { get; init; }
+    public IReadOnlyList<PersonAct> PersonActs { get; init; } = [];
+    public IReadOnlyList<LeaseProof> LeaseProofs { get; init; } = [];
+    public IReadOnlyList<ActionLink> ActionLinks { get; init; } = [];
+    public int Schema { get; init; } = 1;
 
     public RepairStart? Start(string intentId) => Starts.FirstOrDefault(s => s.IntentId == intentId);
 

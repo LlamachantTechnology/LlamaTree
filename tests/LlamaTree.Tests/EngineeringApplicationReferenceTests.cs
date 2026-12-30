@@ -192,18 +192,18 @@ public class EngineeringApplicationReferenceTests(ITestOutputHelper output)
         Refused(JournalCode.Invalid, journal.ReserveInvocation(wanted with { Reservation = "reservation-app-3", InvocationId = "invocation-3", State = InvocationState.Started }));
 
         Refused(JournalCode.WrongState, journal.EndInvocation(wanted.Reservation, InvocationState.Finished, "app-evidence-1", FactFixtures.Evidence().Fingerprint));   // not before it was started
-        Ok(journal.BeginInvocation(wanted.Reservation, Send(journal)));
+        Ok(journal.BeginInvocation(wanted.Reservation, Start(journal)));
         // Being told once is the only leave to start it: asked again, by anyone, the answer is never "go on".
-        Refused(JournalCode.WrongState, journal.BeginInvocation(wanted.Reservation, Send(journal)));
-        Refused(JournalCode.WrongState, Open(temp).BeginInvocation(wanted.Reservation, Send(journal) with { Actor = "host", RequestId = "begin-1" }));
-        Refused(JournalCode.Unknown, journal.BeginInvocation("reservation-app-2", Send(journal)));
+        Refused(JournalCode.WrongState, journal.BeginInvocation(wanted.Reservation, Start(journal)));
+        Refused(JournalCode.WrongState, Open(temp).BeginInvocation(wanted.Reservation, Start(journal) with { Actor = "host", RequestId = "begin-1" }));
+        Refused(JournalCode.Unknown, journal.BeginInvocation("reservation-app-2", Start(journal)));
         Assert.Equal(JournalNext.MarkInterrupted, journal.Read().State.Unfinished().Single().Next);
 
         Refused(JournalCode.Invalid, journal.EndInvocation(wanted.Reservation, InvocationState.Finished));                              // finished names its evidence
         Refused(JournalCode.Invalid, journal.EndInvocation(wanted.Reservation, InvocationState.Interrupted));                           // interrupted says why
         Ok(journal.EndInvocation(wanted.Reservation, InvocationState.Finished, "app-evidence-1", FactFixtures.Evidence().Fingerprint));
         Refused(JournalCode.WrongState, journal.EndInvocation(wanted.Reservation, InvocationState.Interrupted, why: "It was stopped."));
-        Refused(JournalCode.WrongState, journal.BeginInvocation(wanted.Reservation, Send(journal)));
+        Refused(JournalCode.WrongState, journal.BeginInvocation(wanted.Reservation, Start(journal)));
         Assert.Empty(journal.Read().State.Unfinished());
 
         // Another go at the same need is a reservation of its own, with the next number: asked for, never made by itself.
@@ -236,7 +236,7 @@ public class EngineeringApplicationReferenceTests(ITestOutputHelper output)
         var go = journal.Read().State.Invocation(reserved.Subject!)!;
         if (go.State == InvocationState.Reserved)
         {
-            if (!journal.BeginInvocation(go.Reservation, Send(journal)).Ok) return;
+            if (!journal.BeginInvocation(go.Reservation, Start(journal)).Ok) return;
             var seen = driver.Run(go, run.Run.RunId);
             Ok(journal.EndInvocation(go.Reservation, InvocationState.Finished, seen.EvidenceId, seen.Fingerprint));
             go = journal.Read().State.Invocation(go.Reservation)!;
@@ -354,7 +354,7 @@ public class EngineeringApplicationReferenceTests(ITestOutputHelper output)
             // The driver was started, and LlamaTree closed before it ended.
             var journal = Open(temp);
             Ok(journal.ReserveInvocation(Invocation(before.Run)));
-            Ok(journal.BeginInvocation("reservation-app-1", Send(journal)));
+            Ok(journal.BeginInvocation("reservation-app-1", Start(journal)));
         }
 
         await using var run = await ReopenAsync(store, "run1");
@@ -395,6 +395,62 @@ public class EngineeringApplicationReferenceTests(ITestOutputHelper output)
             await using var held = new EngineeringCoordinator(mine, Scheduler(100), save: store.SaveAsync);
             Assert.Contains("newer LlamaTree", Refused("not_saved", await held.SendAsync(new Restarted())).Message);
             Assert.True(newer == File.ReadAllText(path), what);
+        }
+    }
+
+    [Fact]
+    public async Task A_copy_a_newer_llamatree_wrote_beside_a_run_that_can_be_read_keeps_nobody_from_the_run()
+    {
+        using var temp = new TempFolder();
+        var store = new EngineeringStore(temp.Path);
+        EngineeringRun mine;
+        await using (var before = await RunAsync(store.SaveAsync)) mine = before.Run;
+        var path = store.PathOf("run1");
+        var theirs = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        theirs["references"]!["version"] = RunReferences.CurrentVersion + 1;
+        // Whatever can write the run's folder plants a copy that says it is beyond this LlamaTree. The run itself is whole and readable.
+        File.WriteAllText(path + ".bak", theirs.ToJsonString());
+
+        var (runs, problems) = store.Load();
+        Assert.Empty(problems);
+        Assert.Equal("run1", Assert.Single(runs).RunId);
+        store.Save(mine);   // and it is saved, as ever
+        Assert.Empty(store.Load().Problems);
+        // With the run's own file gone, the copy is what would be read: then it is in the way, as it was.
+        File.WriteAllText(path + ".bak", theirs.ToJsonString());
+        File.Delete(path);
+        Assert.Contains("newer LlamaTree", Assert.Single(store.Load().Problems));
+        Assert.Throws<InvalidOperationException>(() => store.Save(mine));
+    }
+
+    [Theory]
+    [InlineData("\"99\"")]
+    [InlineData("99.0")]
+    [InlineData("99.5")]
+    [InlineData("true")]
+    public async Task The_rules_a_result_was_judged_by_said_any_way_but_as_a_whole_number_are_not_read_past(string said)
+    {
+        foreach (var where in new[] { "evidence", "checks" })
+        {
+            using var temp = new TempFolder();
+            var store = new EngineeringStore(temp.Path);
+            EngineeringRun mine;
+            await using (var before = await RunAsync(store.SaveAsync)) mine = before.Run;
+            var path = store.PathOf("run1");
+            var theirs = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+            if (where == "evidence") theirs["evidence"] = new JsonArray(new JsonObject { ["evidenceId"] = "e1", ["policyVersion"] = 987654321 });
+            else theirs["preflight"] = new JsonObject { ["checks"] = new JsonArray(new JsonObject { ["profileId"] = "p", ["policyVersion"] = 987654321 }) };
+            var text = theirs.ToJsonString().Replace("987654321", said);
+            Assert.Contains("\"policyVersion\":" + said, text);
+            File.WriteAllText(path, text);
+
+            // Read as "nothing said", it would be the rules of before; read as not JSON, the file would be set aside. It is neither: left as it is, and said why.
+            var (runs, problems) = store.Load();
+            Assert.Empty(runs);
+            Assert.Contains("newer LlamaTree", Assert.Single(problems));
+            Assert.Throws<InvalidOperationException>(() => store.Save(mine));
+            Assert.True(text == File.ReadAllText(path), where);
+            Assert.DoesNotContain(Directory.GetFiles(Path.GetDirectoryName(path)!), f => f.Contains("corrupt", StringComparison.OrdinalIgnoreCase));   // nothing was set aside
         }
     }
 }
