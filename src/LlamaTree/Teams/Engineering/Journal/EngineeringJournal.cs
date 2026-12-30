@@ -816,6 +816,9 @@ internal sealed class EngineeringJournal
         });
     }
 
+    /// <summary>A shape only as yet: what a watch may do, changed by itself. Refused.</summary>
+    public JournalAnswer SetWatchPolicy(string watch, string policy, JournalPerson? by, long? expected = null, JournalWrite? how = null) => Refuse(JournalCode.Invalid, "Not built yet.");
+
     /// <summary>
     /// Keeps where a reading got to: the host's own opaque value, with the number of the reading it came from. One
     /// that arrives after a later one is refused (<see cref="JournalCode.Late"/>), so an answer that was slow never

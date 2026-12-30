@@ -265,6 +265,42 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         Ok(journal.Renew(lease, Key));
     }
 
+    [Fact]
+    public void What_a_watch_may_do_is_changed_by_itself_and_its_state_reason_and_whose_doing_stay_as_they_were()
+    {
+        using var temp = new TempFolder();
+        var journal = Open(temp);
+        Ok(journal.Watch(Link, WatchState.Watching, PrPolicy.Observe));
+        Ok(journal.Watch(Link, WatchState.Stopped, PrPolicy.Observe, "The pull request was closed."));   // LlamaTree stopped it
+        var stopped = journal.Read().State.Watch(Key)!;
+
+        // Raising it is the person's alone, by the person's own act; and it takes over nothing else of the watch.
+        Refused(JournalCode.PersonOnly, journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, null));
+        Refused(JournalCode.PersonOnly, journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, null, how: Named));
+        var raised = Ok(journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, Me));
+        Assert.Equal(stopped with { Policy = PrPolicy.PublishRepairs }, journal.Read().State.Watch(Key));
+        Assert.Null(journal.Read().State.Watch(Key)!.By);   // still LlamaTree's stop, and still for its own reason
+        Assert.False(Ok(journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, Me)).Revision > raised.Revision);   // as it is already: nothing written
+
+        // On a revision that is no longer the journal's: the usual answer, and nothing changed.
+        Refused(JournalCode.StaleRevision, journal.SetWatchPolicy(Key, PrPolicy.Observe, Me, raised.Revision - 1));
+        // Lowering is anyone's, also on a watch the person paused: it moves nothing but what may be done.
+        Ok(journal.Watch(Link, WatchState.Paused, PrPolicy.PublishRepairs, "Paused by the person.", Person));
+        var paused = journal.Read().State.Watch(Key)!;
+        Ok(journal.SetWatchPolicy(Key, PrPolicy.RepairLocally, null, journal.Read().State.Revision));
+        Assert.Equal(paused with { Policy = PrPolicy.RepairLocally }, journal.Read().State.Watch(Key));
+        Refused(JournalCode.PersonOnly, journal.SetWatchPolicy(Key, PrPolicy.PublishRepairs, null));
+
+        // A policy there is none of; a watch never kept; a watch the person forgot: each is said as what it is.
+        Refused(JournalCode.Invalid, journal.SetWatchPolicy(Key, "anything", Me));
+        Refused(JournalCode.Unknown, journal.SetWatchPolicy("sha256:" + new string('0', 64), PrPolicy.Off, Me));
+        Assert.False(journal.Read().State.WatchForgotten(Key));
+        Ok(journal.Forget(EngineeringJournal.WatchRecord, Key, Person));
+        Refused(JournalCode.ForgottenByPerson, journal.SetWatchPolicy(Key, PrPolicy.Off, Me));
+        Assert.True(journal.Read().State.WatchForgotten(Key));
+        Assert.False(journal.Read().State.WatchForgotten("sha256:" + new string('0', 64)));
+    }
+
     // ---------------------------------------------------------------- 4: whose journal it is, and a loss that is found
 
     [Fact]

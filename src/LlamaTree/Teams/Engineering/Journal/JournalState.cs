@@ -392,6 +392,14 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
 
     public LeaseEntry? Lease(string name) => Leases.FirstOrDefault(l => l.Name == name);
     public WatchEntry? Watch(string link) => Watches.FirstOrDefault(w => w.Link.Fingerprint == link);
+
+    /// <summary>
+    /// Whether the person forgot this watch (by its link's fingerprint) and nobody has kept it anew since. A window
+    /// that finds no entry for a watch it reads for asks this: true, the person forgot it and it stops for good;
+    /// false, it was never kept here (or was forgotten so long ago that <see cref="MaxGoneWatches"/> later ones
+    /// took its place), which is the journal not knowing the watch and no word of the person's.
+    /// </summary>
+    public bool WatchForgotten(string link) => GoneWatches.Contains(link);
     public CursorEntry? Cursor(string name) => Cursors.FirstOrDefault(c => c.Name == name);
     public RepairIntent? Repair(string intentId) => Repairs.FirstOrDefault(r => r.IntentId == intentId);
     public ActionIntent? Action(string operationId) => Actions.FirstOrDefault(a => a.OperationId == operationId);
