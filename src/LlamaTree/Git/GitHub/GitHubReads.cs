@@ -139,6 +139,12 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                 if (page.Host == at.Host && page.Repository == request.Link.BaseRepositoryId && page.Page > 0 && DigestOf(page.Body) == page.Digest) kept[page.Url] = page;
             try { return await ReadAsync(); }
             catch (MovedException moved) { return End(PrReadOutcome.Moved, moved.Reason, moved.Message); }
+            // Nothing in the reading is meant to throw anything else. A page that was kept and is no longer JSON, or a shape nobody thought of, is an answer that can't be read: none of it is gone by, and what was kept is read afresh next time.
+            catch (Exception ex) when (ex is JsonException or FormatException or InvalidOperationException or ArgumentException or OverflowException or KeyNotFoundException or IndexOutOfRangeException)
+            {
+                reads.Store.Drop(request.Link.Fingerprint);
+                return End(PrReadOutcome.Failed, GitHubStatus.Invalid, "What GitHub answered, or what was kept of it, is not of the shape that is read. None of it is gone by.");
+            }
         }
 
         // ---------------------------------------------------------------- one page
@@ -167,7 +173,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
             ct.ThrowIfCancellationRequested();
             if (!always && Halt() is { } halt) return new(halt, Words(halt));
             resource = Of(resource);
-            if (resource == null) return new(GitHubStatus.NotAllowed, "Nothing was asked: that is not a name, a number or a commit GitHub gives.");
+            if (resource == null) return new(GitHubStatus.NameRefused, "Nothing was asked: a name, a number or a commit in the question is not one LlamaTree puts into an address.");
             var url = next ?? resource.First;
             var have = seen.GetValueOrDefault(url) ?? kept.GetValueOrDefault(url);
             if (have != null && (have.Resource != resource.Name || have.Page != page)) have = null;
@@ -212,6 +218,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                 GitHubStatus.TooLarge => (PrSourceState.Truncated, ByteLimit),
                 GitHubStatus.Redirected => (PrSourceState.Unsupported, "redirected"),
                 GitHubStatus.NotAllowed => (PrSourceState.Unsupported, "notAllowed"),
+                GitHubStatus.NameRefused => (PrSourceState.Unsupported, "nameRefused"),
                 RequestLimit or TimeLimit or ByteLimit => (begun ? PrSourceState.Truncated : PrSourceState.NotRead, got.Status),
                 _ => (PrSourceState.Unsupported, "unread"),
             };
@@ -526,7 +533,7 @@ internal sealed class GitHubReads(GitHubClient client, IGitHubPageStore? store =
                     requests--;   // nothing was sent
                     return (Cut(PrSourceState.Unsupported, "noCredential", "Review threads were not asked for: GitHub answers that only to someone signed in, and no credential is stored. Whether each is resolved is not known."), Unknown());
                 }
-                if (answer.Status == GitHubStatus.NotAllowed) requests--;
+                if (answer.Status is GitHubStatus.NotAllowed or GitHubStatus.NameRefused) requests--;
                 if (answer.Status == GitHubStatus.RateLimited)
                 {
                     limited = true;

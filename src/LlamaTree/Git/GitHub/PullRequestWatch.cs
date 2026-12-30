@@ -38,6 +38,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     private CancellationTokenSource? reading;
     private int life;                       // changes whenever a reading under way is no longer wanted
     private long issued, spent;
+    private int refusals;                   // refusals in a row that didn't say why
     private DateTimeOffset notBefore;       // GitHub said to stop asking until then: nobody asks before, whoever asks
 
     /// <summary>Where the watch stands.</summary>
@@ -93,6 +94,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         PrWatchReason.RateLimited => "GitHub was asked too often. Nothing is asked again until it said.",
         PrWatchReason.Moving => "The pull request kept changing while it was read. What is shown is what was last read whole.",
         PrWatchReason.Late => "A later reading was kept before this one ended.",
+        PrWatchReason.Refused => "GitHub refused and didn't say why: the pull request may no longer be readable, or GitHub was asked too fast. It is asked again later.",
         _ => "GitHub's answer could not be relied on. What is shown is what was last read.",
     };
 
@@ -162,7 +164,13 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         };
     }
 
-    private PrWatchStatus Going() => Set(s => s with { State = PrWatchState.Watching, Reason = null, Why = null, Freshness = Shown(s), Refreshing = false, NextRefreshAt = Max(Now, notBefore), Failures = 0, StoppedAt = null });
+    private PrWatchStatus Going()
+    {
+        lock (gate) refusals = 0;
+        return Going2();
+    }
+
+    private PrWatchStatus Going2() => Set(s => s with { State = PrWatchState.Watching, Reason = null, Why = null, Freshness = Shown(s), Refreshing = false, NextRefreshAt = Max(Now, notBefore), Failures = 0, StoppedAt = null });
 
     private static DateTimeOffset Max(DateTimeOffset a, DateTimeOffset b) => a > b ? a : b;
 
@@ -289,7 +297,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
                 default:
                     return read.Reason switch
                     {
-                        GitHubStatus.Forbidden => Pause(PrWatchReason.AccessLost),
+                        GitHubStatus.Forbidden => Refused(),
                         GitHubStatus.Unauthorized => Pause(PrWatchReason.CredentialRejected),
                         GitHubStatus.RateLimited => Limited(read.ResetAt),
                         GitHubStatus.Offline or GitHubStatus.TimedOut or GitHubStatus.ServerError => Failed(PrWatchReason.Offline),
@@ -308,6 +316,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         (PrOutcome.Unsupported, PrReason.NotOpen) => Stop(not.Candidates.FirstOrDefault()?.State == "merged" ? PrWatchReason.Merged : PrWatchReason.Closed),
         (PrOutcome.Absent, _) => Stop(PrWatchReason.Deleted),
         (PrOutcome.AccessUnknown, PrReason.CredentialRejected) => Pause(PrWatchReason.CredentialRejected),
+        (PrOutcome.AccessUnknown, PrReason.Refused) => Refused(),
         (PrOutcome.AccessUnknown, _) => Pause(PrWatchReason.AccessLost),
         (PrOutcome.RateLimited, _) => Limited(not.ResetAt),
         (PrOutcome.Offline, _) => Failed(PrWatchReason.Offline),
@@ -328,6 +337,17 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     /// <summary>A reading that could not be made: the watch goes on, later each time.</summary>
     private PrWatchStatus Failed(string reason) =>
         Set(s => s with { Reason = reason, Why = Sentence(reason), Freshness = Shown(s), Refreshing = false, Failures = s.Failures + 1, NextRefreshAt = Now + Backoff(s.Failures + 1) });
+
+    /// <summary>
+    /// A 403 that doesn't say whether it is for permission or for asking too fast. One is waited out; as many in a
+    /// row as <see cref="PullRequestWatchOptions.RefusalsBeforePause"/> are taken for access lost, and the watch pauses.
+    /// </summary>
+    private PrWatchStatus Refused()
+    {
+        int now;
+        lock (gate) now = ++refusals;
+        return now >= Math.Max(1, Options.RefusalsBeforePause) ? Pause(PrWatchReason.AccessLost) : Failed(PrWatchReason.Refused);
+    }
 
     /// <summary>A reading that was made and is not shown: the watch goes on as usual.</summary>
     private PrWatchStatus Unshown(string reason) =>
@@ -367,7 +387,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
                 Refreshing = own ? false : s.Refreshing, NextRefreshAt = until ?? now + Options.Interval,
             };
         });
-        if (taken) lock (gate) issued = Math.Max(issued, read.Sequence);
+        if (taken) lock (gate) (issued, refusals) = (Math.Max(issued, read.Sequence), 0);
         return taken;
     }
 

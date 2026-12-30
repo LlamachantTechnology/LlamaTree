@@ -23,34 +23,26 @@ internal sealed record GitHubBody(string Text, string Digest, bool Cut)
     {
         raw ??= "";
         var digest = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
-        var clean = new StringBuilder(Math.Min(raw.Length, max + 1));
-        foreach (var c in raw.ReplaceLineEndings("\n"))
-        {
-            if (clean.Length >= max) break;
-            clean.Append(c == '\n' ? c : GitHubText.Unseen(c) ? ' ' : c);
-        }
-        if (clean.Length > 0 && char.IsHighSurrogate(clean[^1])) clean.Length--;
-        var text = clean.ToString().Trim();
-        return new(text, digest, raw.ReplaceLineEndings("\n").Trim().Length > text.Length);
+        // Line by line through the one function for text that is shown (GitHubJson.Shown), so nothing unseen is in any of them; the ends of the lines are kept.
+        var lines = raw.ReplaceLineEndings("\n").Split('\n');
+        var whole = string.Join("\n", lines.Select(line => GitHubJson.Shown(line.TrimEnd(), int.MaxValue / 2))).Trim('\n');
+        var text = whole.Length <= max ? whole : whole[..(char.IsHighSurrogate(whole[max - 1]) ? max - 1 : max)];
+        return new(text, digest, text.Length < whole.Length);
     }
 }
 
 /// <summary>Someone else's text made fit to keep.</summary>
 internal static class GitHubText
 {
-    /// <summary>Whether <paramref name="c"/> is something that isn't seen and changes how what is seen reads: a control character, a line or paragraph separator, a mark that turns the direction of writing.</summary>
-    public static bool Unseen(char c) => char.IsControl(c) || c is '\u2028' or '\u2029' or (>= '\u202a' and <= '\u202e') or (>= '\u2066' and <= '\u2069') or '\u200b' or '\ufeff';
-
     /// <summary>One line of at most <paramref name="max"/> characters; <paramref name="none"/> when nothing is left.</summary>
     public static string Line(string? text, string none, int max = GitHubJson.MaxTitle)
     {
-        var clean = new string([.. (text ?? "").Take(max * 2).Select(c => Unseen(c) ? ' ' : c)]).Trim();
-        if (clean.Length > max) clean = clean[..(char.IsHighSurrogate(clean[max - 1]) ? max - 1 : max)] + "…";
+        var clean = GitHubJson.Shown(text, max);   // the one function for text of GitHub's that is shown
         return clean.Length > 0 ? clean : none;
     }
 
     /// <summary>A word of GitHub's that is kept as it is when it is a plain one (a path, an event, a slug), else null.</summary>
-    public static string? Plain(string? text, int max = 400) => text is { Length: > 0 } && text.Length <= max && text.All(c => c > ' ' && c != 0x7f && !Unseen(c)) ? text : null;
+    public static string? Plain(string? text, int max = 400) => text is { Length: > 0 } && text.Length <= max && text.All(c => c > ' ' && c != 0x7f) && GitHubJson.Shown(text, max) == text ? text : null;
 }
 
 /// <summary>GitHub's words for how far something has got and how it ended, as the words a snapshot has. One that isn't known is unknown.</summary>
@@ -307,7 +299,7 @@ internal static class GitHubReadsJson
     {
         static string? Full(string? c) => GitIds.Full(c) ? c : null;
         var path = Word(o, "path");
-        return new(Id(o, "id"), IdOrNull(o, "pull_request_review_id"), IdOrNull(o, "in_reply_to_id"), Author(o, "user"), FactRules.Path(path) && !path!.Any(GitHubText.Unseen) ? path : null, Word(o, "side") is "LEFT" or "RIGHT" ? Word(o, "side") : null,
+        return new(Id(o, "id"), IdOrNull(o, "pull_request_review_id"), IdOrNull(o, "in_reply_to_id"), Author(o, "user"), FactRules.Path(path) && GitHubJson.Shown(path, 4000) == path ? path : null, Word(o, "side") is "LEFT" or "RIGHT" ? Word(o, "side") : null,
             Int(o, "line"), Int(o, "original_line"), Full(Word(o, "commit_id")), Full(Word(o, "original_commit_id")), Int(o, "position"), Int(o, "original_position"), Time(o, "updated_at"), GitHubBody.Of(Word(o, "body"), maxBody));
     }
 

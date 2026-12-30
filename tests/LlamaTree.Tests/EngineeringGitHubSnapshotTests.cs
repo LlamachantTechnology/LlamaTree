@@ -727,9 +727,9 @@ public class EngineeringGitHubSnapshotTests
         // A repository whose name has the word in it is not asked about: its threads stay unknown.
         Assert.Equal(GitHubStatus.NotAllowed, (await client.ReviewThreadsAsync("github.com", "up", "mutation-tests", 7)).Status);
         Assert.Equal(GitHubStatus.NotAllowed, (await client.ReviewThreadsAsync("github.com", "Mutation", "repo", 7)).Status);
-        Assert.Equal(GitHubStatus.NotAllowed, (await client.ReviewThreadsAsync("github.com", "up", "repo", 7, "x\"}} mutation{")).Status);
+        Assert.Equal(GitHubStatus.NameRefused, (await client.ReviewThreadsAsync("github.com", "up", "repo", 7, "x\"}} mutation{")).Status);
         Assert.Equal(GitHubStatus.NotAllowed, (await client.ReviewThreadsAsync("ghe.example.com", "up", "repo", 7)).Status);
-        Assert.Equal(GitHubStatus.NotAllowed, (await client.ReviewThreadsAsync("github.com", "up", "repo", 0)).Status);
+        Assert.Equal(GitHubStatus.NameRefused, (await client.ReviewThreadsAsync("github.com", "up", "repo", 0)).Status);
         Assert.Single(scene.GitHub.Seen);
 
         // Without a credential nothing is sent.
@@ -766,7 +766,7 @@ public class EngineeringGitHubSnapshotTests
         Assert.Equal(GitHubStatus.Redirected, (await client.ReadAsync("github.com", reviews)).Status);
         // Nothing is asked for a thing that is not one.
         var before = scene.GitHub.Seen.Count;
-        Assert.Equal(GitHubStatus.NotAllowed, (await client.ReadAsync("github.com", null)).Status);
+        Assert.Equal(GitHubStatus.NameRefused, (await client.ReadAsync("github.com", null)).Status);
         Assert.Equal(GitHubStatus.NotAllowed, (await client.ReadAsync("github.com", reviews, next: "/repos/other/thing/pulls/7/reviews?page=2")).Status);
         Assert.Equal(before, scene.GitHub.Seen.Count);
     }

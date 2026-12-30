@@ -119,7 +119,7 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     /// </summary>
     public async Task<GitHubPage> ReadAsync(string host, GitHubResource? resource, string? next = null, GitHubCondition? unless = null, CancellationToken ct = default)
     {
-        if (resource == null) return new(GitHubStatus.NotAllowed, "Nothing was asked: that is not a name, a number or a commit GitHub gives.", null, null, null, 0, Anonymous);
+        if (resource == null) return new(GitHubStatus.NameRefused, "Nothing was asked: a name, a number or a commit in the question is not one LlamaTree puts into an address.", null, null, null, 0, Anonymous);
         if (next != null && !resource.Continues(next)) return new(GitHubStatus.NotAllowed, "Nothing was asked: the next page GitHub named is not a page of what was being read.", null, null, null, 0, Anonymous);
         return Page(await SendAsync(host, HttpMethod.Get, next ?? resource.First, unless, null, ct), resource);
     }
@@ -139,7 +139,7 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     public async Task<GitHubPage> ReviewThreadsAsync(string host, string owner, string repo, int number, string? after = null, CancellationToken ct = default)
     {
         if (!Named(owner, repo) || number <= 0 || after != null && !(after.Length is > 0 and <= 200 && after.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/' or '=' or '_' or '-' or ':')))
-            return new(GitHubStatus.NotAllowed, "Nothing was asked: that is not a name, a number or a cursor GitHub gives.", null, null, null, 0, Anonymous);
+            return new(GitHubStatus.NameRefused, "Nothing was asked: a name, a number or a cursor in the question is not one LlamaTree sends.", null, null, null, 0, Anonymous);
         var body = new System.Text.Json.Nodes.JsonObject
         {
             ["query"] = ReviewThreadsQuery,
@@ -288,6 +288,8 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
             {
                 try { text = CredentialScrub.Clean(System.Text.Json.Nodes.JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { MaxDepth = 64 }), token)?.ToJsonString() ?? "null"; }
                 catch (JsonException) { return Ended(GitHubStatus.Invalid, "GitHub's answer is not JSON."); }
+                // A name twice in one object, or some other shape nobody thought of: an answer that can't be read, not a failure of the caller's.
+                catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or OverflowException or KeyNotFoundException or IndexOutOfRangeException) { return Ended(GitHubStatus.Invalid, "GitHub's answer is not of the shape that is read."); }
             }
             var links = response.Headers.TryGetValues("Link", out var values) ? values.ToList() : [];
             var more = links.Any(l => l.Contains("rel=\"next\"", StringComparison.OrdinalIgnoreCase));

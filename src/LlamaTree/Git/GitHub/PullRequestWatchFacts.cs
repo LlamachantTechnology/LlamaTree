@@ -25,7 +25,7 @@ internal static class PrWatchReason
     // stopped
     public const string Closed = "closed", Merged = "merged", Deleted = "deleted", Unlinked = "unlinked", Revoked = "revoked", BudgetExhausted = "budgetExhausted", Shutdown = "shutdown", Off = "off";
     // still watching: what the last reading ran into
-    public const string Offline = "offline", RateLimited = "rateLimited", Moving = "moving", Unread = "unread", Late = "late";
+    public const string Offline = "offline", RateLimited = "rateLimited", Moving = "moving", Unread = "unread", Late = "late", Refused = "refused";
 
     public static readonly IReadOnlyList<string> Pauses = [ByPerson, AccessLost, CredentialRejected, IdentityChanged, LocalChanged, NotOwner, Journal, Held];
     public static readonly IReadOnlyList<string> Stops = [Closed, Merged, Deleted, Unlinked, Revoked, BudgetExhausted, Shutdown, Off];
@@ -53,6 +53,11 @@ internal sealed record PullRequestWatchOptions
     public TimeSpan BackoffMax { get; init; } = TimeSpan.FromMinutes(30);
     /// <summary>How much of a wait is added to it at random, at most (0.25: up to a quarter more).</summary>
     public double Jitter { get; init; } = 0.25;
+    /// <summary>
+    /// How many refusals in a row that don't say why (a 403 with no word of a limit: the credential may lack the permission, or GitHub was asked too fast)
+    /// pause the watch for lost access. Until then each is waited out like a failure to reach GitHub.
+    /// </summary>
+    public int RefusalsBeforePause { get; init; } = 3;
     /// <summary>How many times in one refresh a reading is begun again because the pull request moved under it.</summary>
     public int MaxMoves { get; init; } = 3;
     /// <summary>The most requests the watch makes in its life. Once spent, it stops.</summary>

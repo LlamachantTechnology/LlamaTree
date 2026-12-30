@@ -301,15 +301,22 @@ public sealed class EngineeringGitHubWatchTests : IDisposable
     // ---- access ----
 
     [Fact]
-    public async Task A_refusal_that_is_not_a_limit_pauses_the_watch_and_keeps_what_was_seen()
+    public async Task A_refusal_that_does_not_say_why_is_waited_out_and_after_three_in_a_row_pauses_the_watch_and_keeps_what_was_seen()
     {
         var watch = Watch();
         watch.Start();
         var seen = await watch.RefreshAsync();
         scene.Fail($"{R}/pulls/7", HttpStatusCode.Forbidden);
 
+        // One 403 with no word of a limit may be GitHub being asked too fast: it is waited out, like no answer.
         clock.Pass(TimeSpan.FromMinutes(2));
-        var paused = await watch.RefreshAsync();
+        var once = await watch.RefreshAsync();
+        Watching(once, PrWatchReason.Refused);
+        Assert.Equal((PrFreshness.Stale, 1, Now + TimeSpan.FromSeconds(33.75), seen.Snapshot!.Fingerprint), (once.Freshness, once.Failures, once.NextRefreshAt, once.Snapshot!.Fingerprint));
+        Assert.Equal(WatchState.Watching, Kept()!.State);
+        Watching(await watch.RefreshAsync(manual: true), PrWatchReason.Refused);
+        // Three in a row is access lost.
+        var paused = await watch.RefreshAsync(manual: true);
 
         Ended(paused, PrWatchState.Paused, PrWatchReason.AccessLost);
         Assert.Equal((PrFreshness.Stale, seen.Snapshot!.Fingerprint, TimeSpan.FromMinutes(2)), (paused.Freshness, paused.Snapshot!.Fingerprint, paused.Age(Now)));
