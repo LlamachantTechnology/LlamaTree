@@ -392,7 +392,7 @@ public class EngineeringApplicationJudgmentThirdReviewTests
             Assert.True(then.State == AppFact.Passed, $"{what}, then a whole go: {then.State} {then.Explanation}");
             Assert.Equal(what == "disputed" ? 0 : bad.Length, then.Rejected.Count);
             // A pass before it is not gone by until a later go settles it: the bad delivery is the later word of that machine.
-            var late = bad.Select(o => o.Evidence == null ? AppObservation.Read(whole[..(whole.Length / 2)], "go-2", Scenario) : AppObservation.Of(o.Evidence with { InvocationId = "go-2", EvidenceId = o.Evidence.EvidenceId + "-late", Observed = new AppObserved(Started("go-2"), Built(Result, "go-2")) }, "go-2", says: o.Says)).ToArray();
+            var late = bad.Select(o => o.Evidence == null ? AppObservation.Read(whole[..(whole.Length / 2)], "go-2", Scenario) : AppObservation.Of(o.Evidence with { InvocationId = "go-2", EvidenceId = o.Evidence.EvidenceId + "-late", Observed = new AppObserved(Started("go-2"), Built(Result, "go-2")) }, "go-2")).ToArray();
             var before = Only(Raw([Delivered(Seen(Feature, target, "go-1")), .. late]));
             Assert.True(before.State == AppFact.Inconclusive, $"{what}, after a pass: {before.State} {before.Explanation}");
             Assert.Contains(AppReason.Unsuperseded, Codes(before));

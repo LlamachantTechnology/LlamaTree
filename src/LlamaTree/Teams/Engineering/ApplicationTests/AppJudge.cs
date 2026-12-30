@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using LlamaTree.Teams.Engineering.Facts;
@@ -169,8 +171,17 @@ internal static class AppJudge
     /// was not there (<see cref="AppAssertion.Absent"/>, here <paramref name="absent"/>), and each is compared as
     /// what it is: not there holds only where the scenario expects it not to be there (<c>{"absent": true}</c>), and
     /// there as null holds where null is expected (<c>null</c>, <c>{"type": "null"}</c>). Only the evidence's own
-    /// word makes it absent; with nothing said a "null" is a null that was there. Where there is always something
+    /// word makes it absent, and only from a driver that says it tells the two apart (<paramref name="says"/>:
+    /// <see cref="AppSays.Absent"/> in <see cref="AppEvidence.Says"/>). From a driver that doesn't, a "null" is
+    /// neither, and where the scenario tells the two apart it is not compared. Where there is always something
     /// (a status, a count, what a step keeps) nothing was seen, whatever is said of it.</item>
+    /// <item>A text that was too long to keep is there as its beginning, with how long the whole was and its digest
+    /// (<see cref="AppAssertion.Cut"/>, here <paramref name="cut"/>). Where a text is expected exactly (written
+    /// plainly, by "equals", or as what an earlier step kept) it holds exactly when the expected text is as long as
+    /// the whole was (in UTF-16 units), has its digest (SHA-256 of its UTF-8) and begins as what was kept begins;
+    /// it fails when any of the three is not so. Anything else that can be expected of a field is settled by its
+    /// being a text, and is compared with the beginning as with any text. What a step keeps is used whole by later
+    /// steps, and the whole is not there: that is not compared.</item>
     /// </list>
     /// </summary>
     public static string Compare(string driver, string id, string expected, string actual, IReadOnlyDictionary<string, string>? captured = null, bool absent = false, bool says = false, AppCut? cut = null)
@@ -182,6 +193,7 @@ internal static class AppJudge
             var (w, h) = (want.RootElement, have.RootElement);
             static string Is(bool held) => held ? AppCompare.Held : AppCompare.Failed;
             var nothing = h.ValueKind == JsonValueKind.Null;
+            if (cut != null && (h.ValueKind != JsonValueKind.String || id.StartsWith("capture.", StringComparison.Ordinal))) return AppCompare.NotComparable;
             if (id.StartsWith("capture.", StringComparison.Ordinal)) return nothing ? AppCompare.NotObserved : Is(h.ValueKind is JsonValueKind.String or JsonValueKind.Number);
             if (driver == AppDriverName.Browser)
             {
@@ -190,6 +202,9 @@ internal static class AppJudge
                 if (id.StartsWith("absent.", StringComparison.Ordinal)) return Is(found == 0);
                 return Is(found == (w.ValueKind == JsonValueKind.Object && w.TryGetProperty("count", out var count) ? AppExpect.Whole(count) : 1));
             }
+            if (cut != null && Exactly(w, captured) is { } text)
+                return Is(text.Length == cut.Characters && text.StartsWith(h.GetString()!, StringComparison.Ordinal)
+                    && string.Equals("sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text))), cut.Sha256, StringComparison.Ordinal));
             if (!nothing) return Is(AppExpect.Holds(w, h, captured));
             if (driver == AppDriverName.Http && id == "status") return AppCompare.NotObserved;
             var (notThere, isNull) = (AppExpect.Holds(w, null, captured), AppExpect.Holds(w, h, captured));
@@ -199,6 +214,21 @@ internal static class AppJudge
             return Is(absent ? notThere : isNull);
         }
         catch (JsonException) { return AppCompare.NotComparable; }
+    }
+
+    /// <summary>The text <paramref name="expected"/> expects exactly, in the order <see cref="AppExpect.Holds"/> reads it; null where it expects anything else.</summary>
+    private static string? Exactly(JsonElement expected, IReadOnlyDictionary<string, string>? captured)
+    {
+        if (expected.ValueKind == JsonValueKind.String) return expected.GetString();
+        if (expected.ValueKind != JsonValueKind.Object || expected.TryGetProperty("absent", out _)) return null;
+        if (expected.TryGetProperty("equals", out var equals)) return equals.ValueKind == JsonValueKind.String ? equals.GetString() : null;
+        if (!expected.TryGetProperty("captured", out var name) || name.ValueKind != JsonValueKind.String || captured == null || !captured.TryGetValue(name.GetString()!, out var kept)) return null;
+        try
+        {
+            using var value = JsonDocument.Parse(kept);
+            return value.RootElement.ValueKind == JsonValueKind.String ? value.RootElement.GetString() : null;
+        }
+        catch (JsonException) { return null; }
     }
 
     /// <summary>What a scenario in <paramref name="state"/> (an <see cref="AppFact"/>) did, as a verb.</summary>
@@ -255,15 +285,17 @@ internal static class AppJudge
 
     private static string Name(AppAssertion a) => a.Step + "/" + a.Id;
 
-    /// <summary>What a go saw of one thing, as it is shown: a field that was not there is "absent", which is not the "null" of one that is there as null.</summary>
-    private static string Saw(AppAssertion a) => a.Absent ? "absent" : Show(a.Actual);
+    /// <summary>What a go saw of one thing, as it is shown: a field that was not there is "absent", which is not the "null" of one that is there as null, and a text that was cut is its beginning with how long the whole was.</summary>
+    private static string Saw(AppAssertion a) => a.Absent ? "absent"
+        : a.Cut is { } cut ? $"{Show(a.Actual)}, the beginning of a text of {cut.Characters.ToString(CultureInfo.InvariantCulture)} characters ({Shown(cut.Sha256.Length > 19 ? cut.Sha256[..19] : cut.Sha256)})"
+        : Show(a.Actual);
 
     private static string Digest(string? digest) => digest is { Length: > 19 } ? Shown(digest[..19]) : Shown(digest);
 
     // ---------------------------------------------------------------- one go
 
     /// <summary>What one delivery that is of what was asked comes to by itself: a go that is gone by, or why it isn't.</summary>
-    private static (AppAttempt? Attempt, AppRejected? Rejected) Try(AppSpec spec, IReadOnlyList<AppExpected> expected, AppEvidence e, AppHostGo host, bool says, IReadOnlyDictionary<string, string>? tooLong)
+    private static (AppAttempt? Attempt, AppRejected? Rejected) Try(AppSpec spec, IReadOnlyList<AppExpected> expected, AppEvidence e, AppHostGo host)
     {
         (AppAttempt?, AppRejected?) No(string code, string why, IReadOnlyList<AppCompared>? differs = null) => (null, Reject(e.EvidenceId, e.InvocationId, code, why, [], differs));
         var byName = expected.ToDictionary(x => x.Step + "/" + x.Id, StringComparer.Ordinal);
@@ -271,7 +303,7 @@ internal static class AppJudge
         if (unexpected.Count > 0)
         {
             // Still refused. What it saw of the things that are expected is compared all the same, to be shown: nobody has to guess what is behind a refusal.
-            var rest = Try(spec, expected, e with { Assertions = [.. e.Assertions.Where(a => byName.ContainsKey(Name(a)))] }, host, says, tooLong).Attempt;
+            var rest = Try(spec, expected, e with { Assertions = [.. e.Assertions.Where(a => byName.ContainsKey(Name(a)))] }, host).Attempt;
             return No(AppReason.UnexpectedAssertion, $"It reports {Names(unexpected.Select(Shown))}, which the approved scenario doesn't expect. What a driver adds of its own is no evidence, and nothing else it says is gone by.",
                 [.. (rest?.Assertions ?? []).Where(c => c.Result is AppCompare.Failed or AppCompare.Unconfirmed)]);
         }
@@ -300,9 +332,7 @@ internal static class AppJudge
             new(e.EvidenceId, e.InvocationId, e.Fingerprint, outcome, reasons, compared, e.Observed.Process, e.Observed.Build, wrong, host.Sequence, completion, whole);
         if (host.Trouble != null) Why(AppReason.Trouble, Troubled(host.Trouble));
         // A go whose observations are not compared at all: they are kept to be shown, and count for nothing.
-        // What a go saw of one thing, as it is shown: where it was longer than evidence keeps, how long it was and a digest of it.
-        string Seen(string name, AppAssertion a) => tooLong != null && tooLong.TryGetValue(name, out var size) ? $"a value of {size}, longer than evidence keeps" : Saw(a);
-        IReadOnlyList<AppCompared> Kept() => [.. expected.Select(x => seen.TryGetValue(x.Step + "/" + x.Id, out var a) ? new AppCompared(x.Step, x.Id, AppCompare.NotCounted, Show(x.Expected), Seen(x.Step + "/" + x.Id, a), a.Outcome) : new AppCompared(x.Step, x.Id, AppCompare.Missing, Show(x.Expected), null, null))];
+        IReadOnlyList<AppCompared> Kept() => [.. expected.Select(x => seen.TryGetValue(x.Step + "/" + x.Id, out var a) ? new AppCompared(x.Step, x.Id, AppCompare.NotCounted, Show(x.Expected), Saw(a), a.Outcome) : new AppCompared(x.Step, x.Id, AppCompare.Missing, Show(x.Expected), null, null))];
 
         if (e.Completion == AppCompletion.Unavailable)
         {
@@ -356,13 +386,10 @@ internal static class AppJudge
                 continue;
             }
             var result = silent.Contains(x.Step) ? AppCompare.NotObserved
-                : tooLong?.ContainsKey(name) == true ? AppCompare.TooLong
-                : Compare(spec.Driver, x.Id, x.Expected, a.Actual, captured, a.Absent, says);
+                : Compare(spec.Driver, x.Id, x.Expected, a.Actual, captured, a.Absent, Says(e), a.Cut);
             if (result == AppCompare.Held && x.Id.StartsWith("capture.", StringComparison.Ordinal)) captured[x.Id["capture.".Length..]] = a.Actual;
             if (result == AppCompare.NotObserved)
                 Why(AppReason.MissingAssertion, silent.Contains(x.Step) ? $"{name} wasn't seen: the step {x.Step} got no reply." : $"{name} wasn't seen: nothing came back where there is always something.");
-            else if (result == AppCompare.TooLong)
-                Why(AppReason.TooLong, $"What was seen at {name} is {Seen(name, a)}: something was there, and it can't be compared with what is expected ({Show(x.Expected)}).");
             else if (result == AppCompare.NotComparable)
                 Why(AppReason.NotComparable, Compare(spec.Driver, x.Id, x.Expected, a.Actual, captured, a.Absent, true) == AppCompare.NotComparable
                     ? $"What was seen at {name} ({Saw(a)}) can't be compared with what is expected ({Show(x.Expected)}): it is not written as that kind of thing is."
@@ -376,7 +403,7 @@ internal static class AppJudge
                 result = AppCompare.Disputed;
                 Why(AppReason.OutcomeDisagrees, $"The driver says {name} failed, and what it says it saw ({Saw(a)}) is what the approved scenario expects: the two don't agree, so it is neither held nor failed.");
             }
-            compared.Add(new AppCompared(x.Step, x.Id, result, Show(x.Expected), Seen(name, a), a.Outcome));
+            compared.Add(new AppCompared(x.Step, x.Id, result, Show(x.Expected), Saw(a), a.Outcome));
         }
         if (e.Completion == AppCompletion.Incomplete) Why(AppReason.Incomplete, "It ended before its end.");
         if (e.Completion == AppCompletion.Interrupted) Why(AppReason.Interrupted, "It was stopped before its end.");
@@ -493,7 +520,7 @@ internal static class AppJudge
 
         // The same delivery twice is one piece of evidence.
         var whole = new SortedDictionary<string, AppObservation>(StringComparer.Ordinal);
-        foreach (var o in observations.OrderBy(o => o.Says?.Count ?? 0))
+        foreach (var o in observations)
         {
             if (o.Evidence is not { } e)
             {
@@ -513,7 +540,6 @@ internal static class AppJudge
                 rejected.Add(Reject(e.EvidenceId, e.InvocationId, AppReason.TargetUnproven, $"Whoever passed it on doesn't say which go delivered it. Which go that was is the host's to say: the id a delivery carries is its own word, and picks no go of the host's.", []));
             else if (o.Invocation != e.InvocationId)
                 rejected.Add(Reject(e.EvidenceId, e.InvocationId, AppReason.Foreign, $"It says it is of the go {e.InvocationId}, and the go it was delivered by is {o.Invocation}.", []));
-            // Delivered twice, it is taken as from the driver that says more of itself.
             else whole[e.Fingerprint] = o;
         }
 
@@ -553,7 +579,7 @@ internal static class AppJudge
         var from = new Dictionary<string, AppObservation>(StringComparer.Ordinal);
         foreach (var (e, host, o) in applies.Except(twice).OrderBy(a => a.Evidence.InvocationId, StringComparer.Ordinal).ThenBy(a => a.Evidence.EvidenceId, StringComparer.Ordinal))
         {
-            var (attempt, no) = Try(spec, expected, e, host, Says(o), o.TooLong);
+            var (attempt, no) = Try(spec, expected, e, host);
             if (attempt != null)
             {
                 attempts.Add(attempt);
@@ -640,8 +666,8 @@ internal static class AppJudge
         return new Side(state, quality, attempts, kept, reasons, tallies, goes, unclean);
     }
 
-    /// <summary>Whether the driver that delivered <paramref name="o"/> says it tells a field that isn't there from one that is there as null.</summary>
-    private static bool Says(AppObservation o) => o.Says?.Contains(AppSays.Absent, StringComparer.Ordinal) == true;
+    /// <summary>Whether the driver that wrote <paramref name="e"/> says it tells a field that isn't there from one that is there as null: the evidence's own word, and nobody else's.</summary>
+    private static bool Says(AppEvidence e) => e.Says.Contains(AppSays.Absent, StringComparer.Ordinal);
 
     /// <summary>
     /// What there was of <paramref name="x"/> in a go that went whole, in words, where it wasn't seen in a way that
@@ -651,8 +677,7 @@ internal static class AppJudge
     private static string? Unseen(AppSpec spec, AppExpected x, AppCompared c, AppObservation o) => c.Result switch
     {
         AppCompare.NotObserved => "nothing",
-        AppCompare.TooLong => c.Actual,
-        AppCompare.NotComparable when o.Evidence!.Assertions.FirstOrDefault(a => a.Step == x.Step && a.Id == x.Id) is { } a && Compare(spec.Driver, x.Id, x.Expected, a.Actual, null, a.Absent, true) == AppCompare.NotComparable
+        AppCompare.NotComparable when o.Evidence!.Assertions.FirstOrDefault(a => a.Step == x.Step && a.Id == x.Id) is { } a && Compare(spec.Driver, x.Id, x.Expected, a.Actual, null, a.Absent, true, a.Cut) == AppCompare.NotComparable
             => $"{c.Actual}, which is not written as that kind of thing is,",
         _ => null,
     };

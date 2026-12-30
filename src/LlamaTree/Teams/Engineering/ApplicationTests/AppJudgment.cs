@@ -60,8 +60,6 @@ internal static class AppReason
     public const string NotTheHosts = "notTheHosts";
     /// <summary>The host itself saw the application not run as it should in a go (<see cref="AppHostTrouble"/>): what that go shows counts for nothing by itself.</summary>
     public const string Trouble = "applicationTrouble";
-    /// <summary>What was seen at one thing is longer than evidence keeps: it is known to have been there, and can't be compared.</summary>
-    public const string TooLong = "tooLong";
     /// <summary>Something the commit the run started from showed is no longer seen on the result, in go after go that went to its end.</summary>
     public const string NoLongerSeen = "noLongerSeen";
     /// <summary>Go after go was started at it and none went whole: more of the same settles nothing.</summary>
@@ -118,7 +116,6 @@ internal static class AppReason
         Unsuperseded => "A go met another build, left something running or delivered what can't be gone by, and no later whole go came after it.",
         NotTheHosts => "A result is not of a go as the host started it.",
         Trouble => "The host saw the application not run as it should in a go.",
-        TooLong => "Something that was seen is longer than evidence keeps.",
         NoLongerSeen => "Something the commit the run started from showed is no longer seen on the result.",
         NeverWhole => "Go after go was started and none went whole.",
         NotApproved => "The scenario is not approved as it would have to be.",
@@ -170,8 +167,6 @@ internal static class AppCompare
     public const string NotCounted = "notCounted";
     /// <summary>It was not as expected, in a go that didn't go to its end: shown, and no failure of the application.</summary>
     public const string Unconfirmed = "unconfirmed";
-    /// <summary>What was seen is longer than evidence keeps (<see cref="AppObservation.TooLong"/>): there, and not compared.</summary>
-    public const string TooLong = "tooLong";
 }
 
 /// <summary>How one failure, or one thing put right, stands to the commit the run started from.</summary>
@@ -364,57 +359,19 @@ internal sealed record AppAsked(AppPinned Scenario, bool New = false);
 internal sealed record AppObservation(AppEvidence? Evidence, string? Problem = null, string? Why = null, string? Scenario = null, string? Invocation = null)
 {
     /// <summary>Evidence as the go <paramref name="invocation"/> delivered it: which go that was is the caller's to say, always, and never read from the delivery.</summary>
-    public static AppObservation Of(AppEvidence evidence, string invocation, string? scenario = null, IReadOnlyList<string>? says = null) => new(evidence, null, null, scenario, invocation) { Says = says };
-
-    /// <summary>What the driver that delivered it says it is able to say (<see cref="AppSays"/>); null where it says nothing, and then it can say none of it.</summary>
-    public IReadOnlyList<string>? Says { get; init; }
-
-    /// <summary>The things seen ("step/assertion") whose value is longer than evidence keeps, each with how long it was and a digest of it, in words. Said only by <see cref="Read"/>.</summary>
-    public IReadOnlyDictionary<string, string>? TooLong { get; init; }
+    public static AppObservation Of(AppEvidence evidence, string invocation, string? scenario = null) => new(evidence, null, null, scenario, invocation);
 
     /// <summary>
     /// What was delivered as <paramref name="delivered"/>, read strictly (<see cref="AppEvidence.Read"/>): something
     /// cut short, with anything after its end, of a version there is none of, with a property or an id twice, or with
-    /// a property a verdict would be written in, is no evidence, and is kept as that with why.
+    /// a property a verdict would be written in, is no evidence, and is kept as that with why. So is one with a value
+    /// longer than a record keeps that isn't said to be cut (<see cref="AppAssertion.Cut"/>): it is read in no other way.
     /// </summary>
-    public static AppObservation Read(string? delivered, string invocation, string? scenario = null, IReadOnlyList<string>? says = null)
+    public static AppObservation Read(string? delivered, string invocation, string? scenario = null)
     {
         var read = AppEvidence.Read(delivered);
-        if (read.Value is { } evidence) return Of(evidence, invocation, scenario, says);
-        // Refused only for a value longer than a record keeps: the delivery is read without it, and that is said for the thing it was seen at.
-        var (shorter, cut) = Shortened(delivered);
-        if (cut.Count > 0 && AppEvidence.Read(shorter).Value is { } rest) return Of(rest, invocation, scenario, says) with { TooLong = cut };
-        return new AppObservation(null, read.Problem ?? FactProblem.Invalid, read.Why ?? "The application evidence can't be read.", scenario, invocation) { Says = says };
-    }
-
-    /// <summary>
-    /// What was delivered with every thing seen whose value is longer than a record keeps
-    /// (<see cref="FactObject.MaxText"/>, as it is kept) put down as how long it was and a digest of it, and which
-    /// things those were. Nothing else of it is touched: whatever else is wrong with it is still wrong with it.
-    /// </summary>
-    private static (string Text, IReadOnlyDictionary<string, string> Cut) Shortened(string? delivered)
-    {
-        var cut = new SortedDictionary<string, string>(StringComparer.Ordinal);
-        if (delivered == null || delivered.Length > FactObject.MaxBytes) return ("", cut);
-        try
-        {
-            if (JsonNode.Parse(delivered) is not JsonObject root || root["assertions"] is not JsonArray seen) return ("", cut);
-            foreach (var item in seen)
-            {
-                if (item is not JsonObject one || one["actual"] is not { } actual || one["step"] is not JsonValue step || one["id"] is not JsonValue id) continue;
-                var kept = Canonical.Text(actual);
-                if (kept.Length <= FactObject.MaxText) continue;
-                var digest = Canonical.Digest("appActual", actual);
-                var length = kept.Length.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                cut[step.GetValue<string>() + "/" + id.GetValue<string>()] = $"{length} characters, {digest[..19]}";
-                one["actual"] = new JsonObject { ["tooLong"] = new JsonObject { ["characters"] = kept.Length, ["sha256"] = digest } };
-            }
-            return (root.ToJsonString(), cut);
-        }
-        catch (Exception e) when (e is System.Text.Json.JsonException or ArgumentException or InvalidOperationException or FormatException)
-        {
-            return ("", new SortedDictionary<string, string>(StringComparer.Ordinal));
-        }
+        return read.Value is { } evidence ? Of(evidence, invocation, scenario)
+            : new AppObservation(null, read.Problem ?? FactProblem.Invalid, read.Why ?? "The application evidence can't be read.", scenario, invocation);
     }
 }
 
