@@ -88,6 +88,21 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     /// <summary>How many requests the watch has made in its life, over restarts, as it counts them.</summary>
     public long Requests => Interlocked.Read(ref spent);
 
+    /// <summary>
+    /// What became, in the journal, of the ids of the last reading that was shown: the review threads, the comments (review comments
+    /// and the conversation's; a review's own id is not one a reply or a go names, and is not given) and the workflow runs it read,
+    /// which leave to reply, resolve or run again is asked against. Null until a reading was shown under the lease.
+    /// </summary>
+    /// <remarks>
+    /// After each reading that is shown, once per kind, under the watcher's lease, the set replacing the kind's earlier one. A kind
+    /// whose source the reading did not read whole is not replaced (<see cref="PrWatchSubjects.NotReplaced"/>): a cut list has not all
+    /// the ids, and what an earlier whole reading had is still on the pull request for all that is known. At most
+    /// <see cref="WatchSubjects.Max"/> of a kind are given, the newest as GitHub lists them (comments: the newest of the review
+    /// comments and of the conversation, half each where both have more); what is left out is counted in
+    /// <see cref="PrWatchSubjects.LeftOut"/> and has no leave until a reading has it among the newest.
+    /// </remarks>
+    public PrWatchSubjects? Handed { get; private set; }
+
     /// <summary>Told every time <see cref="Status"/> changes, also in the middle of a reading. A listener that throws is passed over: it stops nothing.</summary>
     public event Action<PrWatchStatus>? Changed;
 

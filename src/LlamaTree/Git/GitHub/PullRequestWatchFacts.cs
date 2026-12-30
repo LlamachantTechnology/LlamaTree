@@ -27,6 +27,18 @@ internal static class PrWatchReason
     /// this pull request's watch: it keeps the watch held, nothing is read for it, and only the person sets it going.
     /// </summary>
     public const string WatchesLost = "watchesLost";
+    /// <summary>
+    /// The project's journal began from nothing and the person has not yet said that pull requests are to be watched on this project
+    /// (<see cref="WatchHeld.FirstKeep"/>): the journal keeps the watch held, nothing is read for it, and one act of the person's sets it
+    /// going (<see cref="PullRequestWatch.Resume(PrPersonAct)"/> for this one; <see cref="EngineeringJournal.WatchesKnown"/> for those
+    /// first kept afterwards).
+    /// </summary>
+    public const string FirstKeep = "firstKeep";
+    /// <summary>
+    /// The watcher's lease was taken with another secret than this window shows (<see cref="JournalCode.OtherSecret"/>): the journal
+    /// is read well, and nothing is read from GitHub here. <see cref="PrWatchStatus.Why"/> is what the journal itself said.
+    /// </summary>
+    public const string OtherSecret = "otherSecret";
     /// <summary>GitHub said not to ask again for longer than a watch waits (<see cref="PullRequestWatchOptions.MaxLimitWait"/>). The person sets it going again.</summary>
     public const string WaitTooLong = "waitTooLong";
     /// <summary>
@@ -154,6 +166,23 @@ internal sealed record PullRequestWatchOptions
 /// <param name="NextRefreshAt">When the next reading is due; null while none is (paused, stopped, not started).</param>
 /// <param name="Failures">How many readings in a row could not reach GitHub.</param>
 /// <param name="StoppedAt">When reading stopped or paused.</param>
+/// <summary>How many ids of one kind a reading had that the journal was not given: it keeps the newest <see cref="WatchSubjects.Max"/> of a kind.</summary>
+/// <param name="AtLeast">That many, or more where the reading itself kept only its newest <see cref="GitHubSubjects.Max"/>.</param>
+internal sealed record PrSubjectsLeftOut(string Kind, int AtLeast);
+
+/// <summary>
+/// What became of the ids of one whole reading in the journal (<see cref="EngineeringJournal.SetSubjects"/>), kind by kind
+/// (<see cref="WatchSubjectKind"/>).
+/// </summary>
+/// <param name="Kept">The kinds whose set the journal now has from this reading.</param>
+/// <param name="NotReplaced">
+/// The kinds left as the journal had them: the reading did not read their source whole, so its ids are not all there are and
+/// putting them in the place of an earlier whole set would take leave away from what is still there; or the journal refused.
+/// </param>
+/// <param name="LeftOut">Of the kinds kept, those with more ids than the journal takes, and how many were left out (the oldest).</param>
+/// <param name="Refused">The journal's code where it refused a kind; null when it refused none.</param>
+internal sealed record PrWatchSubjects(IReadOnlyList<string> Kept, IReadOnlyList<string> NotReplaced, IReadOnlyList<PrSubjectsLeftOut> LeftOut, string? Refused);
+
 internal sealed record PrWatchStatus(string State, string? Reason, string? Why, string Freshness, bool Refreshing, PrSnapshot? Snapshot, PrObservation? Observation, DateTimeOffset? ObservedAt, long Sequence,
     DateTimeOffset? NextRefreshAt, int Failures, DateTimeOffset? StoppedAt)
 {
@@ -299,6 +328,8 @@ internal sealed class PullRequestWatchOwner
     public TimeSpan Ttl { get; }
     /// <summary>The lease as held; null while it isn't.</summary>
     public JournalLease? Lease { get; private set; }
+    /// <summary>What the journal said when it last gave no lease (<see cref="Take"/>), in its own words; null when it gave one, or said nothing.</summary>
+    public string? Said { get; private set; }
 
     /// <summary>
     /// Takes the lease, or says it is alive when it is held already. Null when it is this window's; else the journal's code for why

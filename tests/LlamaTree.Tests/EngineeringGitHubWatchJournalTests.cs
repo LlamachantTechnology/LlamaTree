@@ -128,8 +128,9 @@ public sealed partial class EngineeringGitHubWatchTests
         Assert.Null(ended.Snapshot);
         var cursors = Journal().Read().State.Cursors;
         Assert.DoesNotContain(cursors, c => c.Name.StartsWith("github.pages."));
-        // Unlinked, nothing of it is named any more. Paused, the journal keeps nothing for the watch, its counting too: what was asked stays counted in the window.
-        Assert.Empty(cursors);
+        // Unlinked, nothing of it is named any more. Paused, the journal keeps nothing of the reading, and the count of what was asked it does keep.
+        if (unlink) Assert.Empty(cursors);
+        else Assert.StartsWith($"v2 {scene.GitHub.Seen.Count} ", Assert.Single(cursors).Value);
         Assert.Equal(scene.GitHub.Seen.Count, reader.Requests);
         if (timeToRenew) Assert.Equal(asked, scene.GitHub.Seen.Count);
         // The lease is the reading window's still: it reads the project's other pull requests.
@@ -183,8 +184,9 @@ public sealed partial class EngineeringGitHubWatchTests
     public async Task A_cursor_that_names_nothing_from_before_cursors_could_be_removed_is_read_as_nothing()
     {
         var journal = Journal();
-        Journals.Ok(journal.Cursor(JournalPageStore.CursorName(Link.Fingerprint), 5, "v1 none none"));
-        Journals.Ok(journal.Cursor("github.watch." + Link.Fingerprint.Replace(':', '.'), 3, "v1 0 0 -"));
+        // Kept by the person: since the journal's seventh round nobody else keeps a cursor under no lease.
+        Journals.Ok(journal.Cursor(JournalPageStore.CursorName(Link.Fingerprint), 5, "v1 none none", Journals.AsPerson(JournalActs.Cursor, JournalPageStore.CursorName(Link.Fingerprint), clock)));
+        Journals.Ok(journal.Cursor("github.watch." + Link.Fingerprint.Replace(':', '.'), 3, "v1 0 0 -", Journals.AsPerson(JournalActs.Cursor, "github.watch." + Link.Fingerprint.Replace(':', '.'), clock)));
 
         var watch = Watch();
         Watching(watch.Start());
@@ -195,8 +197,8 @@ public sealed partial class EngineeringGitHubWatchTests
         Assert.Empty(scene.Conditional.Where(p => !p.EndsWith("/pulls/7")));
     }
 
-    // The journal keeps nothing for a watch the person paused, its counting too. Paused in the window that reads, the count is written
-    // just before the pause; paused from another, a restart gives back what the reading the pause cut short had asked, and no more.
+    // The journal keeps nothing of a reading for a watch the person paused, but the count of what was asked it does keep (since its
+    // seventh round): paused in the window that reads or from another, a restart has all that the reading the pause cut short asked.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -225,8 +227,7 @@ public sealed partial class EngineeringGitHubWatchTests
         var next = Watch(new PullRequestWatchOptions { MaxRequests = asked }, window: "window-3");
         Ended(next.Start(), PrWatchState.Paused, PrWatchReason.ByPerson);
         Watching(ResumeBy(next));
-        Assert.Equal(pausedHere ? asked : whole, next.Requests);
-        if (!pausedHere) return;
+        Assert.Equal(asked, next.Requests);
         Ended(await next.RefreshAsync(manual: true).WaitAsync(Soon), PrWatchState.Stopped, PrWatchReason.BudgetExhausted);
         Assert.Equal(asked, scene.GitHub.Seen.Count);
     }

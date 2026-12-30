@@ -74,13 +74,18 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
         options ??= new();
         if (manualEvery is { } every) options = options with { ManualEvery = every };
         var client = new GitHubClient(scene.GitHub, signedIn ?? credentials, clock);
-        var kept = journal ? Journals.Open(data, clock) : null;
+        var kept = journal ? Opening() : null;
         owner = kept == null ? null : new PullRequestWatchOwner(kept, window);
         IGitHubPageStore store = kept == null ? new MemoryPageStore() : new JournalPageStore(kept, new EngineeringTempStore(data.Path, clock), owner);
         return new PullRequestWatch(Link, new LinkedPullRequest(new PullRequestLinker(client), new PrLocal(repo.Root, "main", "repo-identity-1", "run1")), new GitHubReads(client, store, reading, kept == null ? null : GitHubHostSecret.Kept(data.Path)), options, owner, clock, () => 0.5);
     }
 
-    private WatchEntry? Kept() => Journals.Open(data, clock).Read().State.Watch(Link.Fingerprint);
+    private WatchEntry? Kept() => Opening().Read().State.Watch(Link.Fingerprint);
+
+    /// <summary>Set by a test of a project whose journal is new: nobody has said in it yet that the watches are as the person wants them.</summary>
+    private bool unbegun;
+
+    private EngineeringJournal Opening() => unbegun ? Journals.Unbegun(data, clock) : Journals.Open(data, clock);
 
     private static void Watching(PrWatchStatus status, string? reason = null)
     {

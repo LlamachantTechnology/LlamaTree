@@ -41,8 +41,9 @@ public sealed partial class EngineeringGitHubWatchTests
             Ended(await first.RefreshAsync(manual: true).WaitAsync(Soon), PrWatchState.Paused, PrWatchReason.ByPerson);
             scene.Before = null;
             Assert.Equal(scene.GitHub.Seen.Count, first.Requests);
-            // While the person's pause stands the journal keeps nothing for the watch: it has what was written before.
-            Assert.StartsWith($"v2 {written} ", Counter());
+            // While the person's pause stands the journal keeps nothing of a reading for the watch, but what was asked it counts (since its seventh round).
+            Assert.True(scene.GitHub.Seen.Count > written);
+            Assert.StartsWith($"v2 {scene.GitHub.Seen.Count} ", Counter());
             if (cut == 3) break;
 
             // The person sets it going again in the other window, and this one takes that up: what it asked meanwhile is written at once.
@@ -55,12 +56,12 @@ public sealed partial class EngineeringGitHubWatchTests
         first.Shutdown();
         owner!.Release();
 
-        // A window that ends while the pause stands loses what the one reading that pause cut short had asked, and nothing else.
+        // A window that ends while the pause stands loses nothing of what it asked: the reading that pause cut short is counted too.
         var next = Watch(window: "window-3");
         next.Start();
         ResumeBy(next);
-        Assert.Equal(written, next.Requests);
-        Assert.InRange(asked - next.Requests, 1, whole);
+        Assert.Equal(asked, next.Requests);
+        Assert.True(asked > written && whole > 0);
     }
 
     [Fact]

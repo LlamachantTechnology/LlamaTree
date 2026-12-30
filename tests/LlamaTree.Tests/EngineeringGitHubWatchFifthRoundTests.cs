@@ -181,8 +181,13 @@ public sealed partial class EngineeringGitHubWatchTests
 
         var watch = Watch(window: "window-2");
         var status = watch.Start();
-        Ended(status, PrWatchState.Paused, PrWatchReason.Journal);
-        Assert.Equal(JournalCode.NotHolder, status.NotKept);
+        // Said for what it is, in the journal's own words: the journal is read well, and its lease is held under another secret.
+        Ended(status, PrWatchState.Paused, PrWatchReason.OtherSecret);
+        Assert.Equal((JournalCode.OtherSecret, "held_under_another_secret"), (status.NotKept, status.NotKept));
+        Assert.Contains("secret", status.Why);
+        Assert.DoesNotContain("can't be read", status.Why);
+        Assert.StartsWith(new PullRequestWatchOwner(Journals.Open(data, clock), "window-2") is var asked && asked.Take() == JournalCode.OtherSecret ? asked.Said! : "no words", status.Why!);
+        Assert.DoesNotContain(PrWatchReason.OtherSecret, PrWatchReason.PersonOnly);
         clock.Pass(TimeSpan.FromMinutes(30));
         await watch.RefreshAsync(manual: true).WaitAsync(Soon);
         Assert.Empty(scene.GitHub.Seen);
