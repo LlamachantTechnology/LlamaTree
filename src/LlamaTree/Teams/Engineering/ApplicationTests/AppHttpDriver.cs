@@ -550,6 +550,10 @@ internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = nu
             : !Spec.Pinned ? "The scenario is not pinned and approved: nothing says what it runs with, so it is not driven."
             : Spec.DriverVersion != Version || pinned.Driver.Version != Version ? $"The scenario was approved for another version of the HTTP driver than this one ({Version.ToString(CultureInfo.InvariantCulture)})."
             : AppActions.Problem(Spec) is { } refused ? "The scenario is not one its driver can be given: " + AppText.Shown(refused.Why, MaxGiven)
+            // The two below are defence in depth, and with the rules as they are nothing reaches them: the scenario's own rules (AppActions.Problem,
+            // above, which approval goes by too) refuse a name a record can't write and a step that keeps a value with no status, and a scenario
+            // changed after it was approved is refused there as that. They stay so that what the driver promises (every delivery can be written
+            // down, and "answered" is read from a status) does not rest on another file's rule staying as it is. No test reaches them.
             : Declared().FirstOrDefault(x => !FactRules.Name(x.Step) || !FactRules.Name(x.Id)) is { } unnamed
                 ? $"The evidence record can't name what the scenario expects as {AppText.Shown(unnamed.Step + "/" + unnamed.Id, 500)} "
                     + $"({(unnamed.Step.Length + 0).ToString(CultureInfo.InvariantCulture)} and {unnamed.Id.Length.ToString(CultureInfo.InvariantCulture)} characters): a step and each thing expected of it are named in at most 200 letters, digits, \".\", \"_\" and \"-\". No go of this scenario could be written down, so nothing was sent."

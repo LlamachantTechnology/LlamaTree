@@ -130,21 +130,19 @@ public class EngineeringApplicationHttpLimitsTests
     }
 
     [Fact]
-    public async Task A_scenario_whose_field_the_evidence_record_cannot_name_is_not_driven_and_the_name_is_said()
+    public void A_scenario_whose_field_the_evidence_record_cannot_name_is_refused_when_it_is_approved()
     {
-        // A scenario may name a field in 400 characters; a record names what was seen in 200.
+        // A scenario may name a field in 400 characters; a record names what was seen in 200. It is not approved, so no go of it is asked for and no
+        // driver is given it. (The driver has a check of its own for it, which nothing reaches any more: see AppHttpDriver, where it says why it stays.)
         var path = string.Join(".", "abcdefgh".Select(c => new string(c, 30)));
-        var pinned = Look(new JsonObject { ["count"] = 1, [path] = new JsonObject { ["absent"] = true } });
-        await using var app = new LoopbackApp(_ => Answer.Json(200, """{"count":1}"""));
-
-        var go = await DriveAsync(pinned, app.Origin);
-
         Assert.Equal(247, path.Length);
-        Assert.Equal((AppCompletion.Unavailable, 0, 0), (go.Completion, app.Connections, go.Exchanges.Count));
-        Assert.Contains("look/json." + path, go.Why);
-        Assert.Contains("nothing was sent", go.Why);
-        // What can be written down of it is, as not looked at; the one that can't is named above and is not in the record.
-        Assert.Equal([("look/status", NotObserved), ("look/json.count", NotObserved)], Outcomes(go));
+
+        var refused = Assert.ThrowsAny<Exception>(() => Look(new JsonObject { ["count"] = 1, [path] = new JsonObject { ["absent"] = true } }));
+
+        Assert.Contains(AppRefused.InvalidExpectation, refused.Message);
+        Assert.Contains("252", refused.Message);   // as it is reported: "json." and the field
+        // One of 200 characters as it is reported ("json." and the field) is approved.
+        Assert.NotNull(Look(new JsonObject { [path[..195]] = new JsonObject { ["absent"] = true } }));
     }
 
     // ---------------------------------------------------------------- read whole, and more than a record keeps
@@ -314,17 +312,24 @@ public class EngineeringApplicationHttpLimitsTests
     }
 
     [Fact]
-    public async Task A_step_that_keeps_something_and_expects_no_status_is_not_driven()
+    public async Task A_step_that_keeps_something_and_expects_no_status_is_refused_when_it_is_approved_and_a_scenario_changed_afterwards_is_not_driven()
     {
+        // The first line of defence: a step that keeps a value and expects no status is not approved.
         var keeps = new JsonObject { ["id"] = "book", ["action"] = "postJson", ["path"] = "/bookings", ["body"] = new JsonObject { ["start"] = Start, ["end"] = End }, ["capture"] = new JsonObject { ["id"] = "id" } };
-        // A step may expect nothing at all, and so no status; where it expects anything, the scenario's own rules ask for one already.
-        var pinned = Pinned("booking.silent", keeps, Get("one", "/bookings/{id}", 200));
+        var refused = Assert.ThrowsAny<Exception>(() => Pinned("booking.silent", keeps, Get("one", "/bookings/{id}", 200)));
+        Assert.Contains(AppRefused.InvalidExpectation, refused.Message);
+        Assert.Contains("expects no status", refused.Message);
+
+        // The only other way to such a scenario is to change one after it was approved, and that is seen as that before anything else is looked at:
+        // the driver sends nothing. (Its own check for a step with no status is behind this, and nothing reaches it: see AppHttpDriver.)
+        var approved = Adjacent();
+        var pinned = approved with { Spec = approved.Spec with { Steps = [.. approved.Spec.Steps.Select(s => s.Id == "book" ? s with { Expect = null } : s)] } };
         await using var app = new FakeBookings().Start();
 
         var go = await DriveAsync(pinned, app.Origin);
 
-        Assert.Equal((AppCompletion.Unavailable, 0), (go.Completion, app.Connections));
-        Assert.Contains("The step book keeps something of its reply and expects no status", go.Why);
+        Assert.Equal((AppCompletion.Unavailable, 0, 0), (go.Completion, app.Connections, go.Exchanges.Count));
+        Assert.Contains("something was changed after it was approved", go.Why);
         Assert.All(go.Assertions, a => Assert.Equal(NotObserved, a.Outcome));
     }
 
