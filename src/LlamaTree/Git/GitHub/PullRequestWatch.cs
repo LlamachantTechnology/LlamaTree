@@ -242,6 +242,9 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         });
     }
 
+    /// <summary>The reason a watch the journal keeps held is shown with.</summary>
+    internal static string HeldAs(WatchEntry kept) => PrWatchReason.Held;
+
     private static bool Fence(string? code) => code is JournalCode.PausedByPerson or JournalCode.StoppedByPerson or JournalCode.ForgottenByPerson or JournalCode.PersonOnly;
 
     private string CounterName => "github.watch." + Link.Fingerprint.Replace(':', '.');

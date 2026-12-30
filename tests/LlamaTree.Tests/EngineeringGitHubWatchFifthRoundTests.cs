@@ -32,7 +32,7 @@ public sealed partial class EngineeringGitHubWatchTests
         var held = next.Start();
         Ended(held, PrWatchState.Paused, PrWatchReason.WatchesLost);
         Assert.Contains("lost", held.Why);
-        Assert.Equal((WatchState.Held, true), (Kept()!.State, Kept()!.PersonOnly));
+        Assert.Equal((WatchState.Held, true, WatchHeld.LostJournal), (Kept()!.State, Kept()!.PersonOnly, Kept()!.Held));
         clock.Pass(TimeSpan.FromMinutes(2));
         Ended(await next.RefreshAsync(manual: true).WaitAsync(Soon), PrWatchState.Paused, PrWatchReason.WatchesLost);
         Ended(next.Resume(), PrWatchState.Paused, PrWatchReason.WatchesLost);
@@ -42,7 +42,7 @@ public sealed partial class EngineeringGitHubWatchTests
 
         // Only the person sets it going.
         Watching(ResumeBy(next));
-        Assert.Equal((WatchState.Watching, false), (Kept()!.State, Kept()!.PersonOnly));
+        Assert.Equal((WatchState.Watching, false, (string?)null), (Kept()!.State, Kept()!.PersonOnly, Kept()!.Held));
         Assert.NotNull((await next.RefreshAsync(manual: true).WaitAsync(Soon)).Snapshot);
         Assert.True(scene.GitHub.Seen.Count > asked);
     }
@@ -116,29 +116,61 @@ public sealed partial class EngineeringGitHubWatchTests
         Assert.Throws<ArgumentException>(() => watch.Asks("merge"));
         var ask = watch.Asks(PrActs.Pause);
         Assert.Throws<ArgumentException>(() => PrPersonAct.ByThePerson(Journals.Acting(JournalActs.Watch, JournalActs.WatchTo(Link.Fingerprint, WatchState.Watching, PrPolicy.Observe), clock), ask));
-        Assert.Equal((JournalActs.Watch, JournalActs.WatchTo(Link.Fingerprint, WatchState.Paused, PrPolicy.Observe)), (ask.Act, ask.Subject));
+        Assert.Equal((JournalActs.SetState, JournalActs.StateOf(Link.Fingerprint, WatchState.Paused)), (ask.Act, ask.Subject));
         Assert.Equal((JournalActs.EndWatch, JournalActs.Ending(Link.Fingerprint, true)), (watch.Asks(PrActs.Forget).Act, watch.Asks(PrActs.Forget).Subject));
         Assert.Equal(JournalActs.PolicyOf(Link.Fingerprint, PrPolicy.Off), watch.Asks(PrActs.Policy, PrPolicy.Off).Subject);
     }
 
     [Fact]
-    public void A_pause_made_for_what_the_journal_no_longer_keeps_is_not_written_and_not_tried_again()
+    public void A_pause_and_a_resume_are_kept_whatever_another_window_made_of_the_policy_meanwhile_and_leave_it_as_it_is()
     {
         var watch = Watch();
         Watching(watch.Start());
+        // Since the journal's SetWatchState: the click names the link and the state, not the policy.
         var pause = Did(watch, PrActs.Pause);
+        Assert.Equal((JournalActs.SetState, JournalActs.StateOf(Link.Fingerprint, WatchState.Paused), (string?)null), (pause.Ask.Act, pause.Ask.Subject, pause.Ask.Policy));
         // In another window the person allows the watch more, between the click here and its writing.
         PolicyBy(Watch(window: "window-2"), PrPolicy.RepairLocally);
 
         var paused = watch.Pause(pause);
 
         Ended(paused, PrWatchState.Paused, PrWatchReason.ByPerson);
-        Assert.Equal(JournalCode.StaleRevision, paused.NotKept);
-        Assert.Equal((WatchState.Watching, PrPolicy.RepairLocally), (Kept()!.State, Kept()!.Policy));
-        // The person pauses again, and that is kept, with what the watch may do left as the person set it.
-        Assert.Null(PauseBy(watch).NotKept);
+        Assert.Null(paused.NotKept);
         Assert.Equal((WatchState.Paused, PrPolicy.RepairLocally, ReferenceActor.Person), (Kept()!.State, Kept()!.Policy, Kept()!.By));
+
+        var resume = Did(watch, PrActs.Resume);
+        Assert.Equal((JournalActs.SetState, JournalActs.StateOf(Link.Fingerprint, WatchState.Watching), (string?)null), (resume.Ask.Act, resume.Ask.Subject, resume.Ask.Policy));
+        PolicyBy(Watch(window: "window-2"), PrPolicy.Observe);
+        Watching(watch.Resume(resume));
+        Assert.Equal((WatchState.Watching, PrPolicy.Observe), (Kept()!.State, Kept()!.Policy));
+        // Linking again is still a whole keep, of the policy the journal has.
+        Assert.Equal((JournalActs.Watch, JournalActs.WatchTo(Link.Fingerprint, WatchState.Watching, PrPolicy.Observe)), (watch.Asks(PrActs.Relink).Act, watch.Asks(PrActs.Relink).Subject));
     }
+
+    [Fact]
+    public void Forgetting_a_watch_the_journal_never_kept_is_remembered_and_shown_as_forgotten()
+    {
+        // A window that does not hold the lease keeps nothing by itself.
+        Assert.Null(new PullRequestWatchOwner(Journals.Open(data, clock), "window-1").Take());
+        var watch = Watch(window: "window-2");
+        watch.Start();
+        Assert.Null(Kept());
+
+        var ended = UnlinkBy(watch, forget: true);
+
+        Ended(ended, PrWatchState.Stopped, PrWatchReason.Forgotten);
+        Assert.Null(ended.NotKept);
+        Assert.True(Journals.Open(data, clock).Read().State.WatchForgotten(Link.Fingerprint));
+        Ended(Watch(window: "window-1").Start(), PrWatchState.Stopped, PrWatchReason.Forgotten);
+    }
+
+    [Theory]
+    [InlineData(WatchHeld.LostJournal, false, PrWatchReason.WatchesLost)]
+    [InlineData(WatchHeld.Recovered, true, PrWatchReason.Held)]
+    [InlineData(null, true, PrWatchReason.WatchesLost)]
+    [InlineData(null, false, PrWatchReason.Held)]
+    public void Why_a_watch_is_held_is_what_the_journal_says_and_only_an_older_entry_is_told_by_its_mark(string? held, bool personOnly, string reason) =>
+        Assert.Equal(reason, PullRequestWatch.HeldAs(new WatchEntry(Link, WatchState.Held, PrPolicy.Observe, "held", null, personOnly, held)));
 
     [Fact]
     public async Task A_window_that_does_not_show_the_secret_the_leases_name_was_taken_with_reads_nothing_and_says_why()
