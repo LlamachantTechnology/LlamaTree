@@ -311,4 +311,101 @@ internal static unsafe class AppSessionNative
             return (perl, ["-e", "use POSIX qw(setsid); setsid() or exit 126; exec { $ARGV[0] } @ARGV or exit 127;"]);
         return null;
     }
+
+    // ---------------------------------------------------------------- what kind of thing a name in a folder is
+
+    // Linux: statx, whose answer is laid out the same on every kind of processor (the kind of thing and its marks are 16 bits at byte 28, the count of names 32 bits at byte 16).
+    [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
+    private static extern int StatX(int folder, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, byte[] answer);
+
+    // macOS: lstat, with 64-bit file numbers (the only kind on Apple's own processors, and by this name on Intel's). The kind of thing is 16 bits at byte 4.
+    [DllImport("libc", EntryPoint = "lstat", SetLastError = true)]
+    private static extern int LStatArm([MarshalAs(UnmanagedType.LPUTF8Str)] string path, byte[] answer);
+
+    [DllImport("libc", EntryPoint = "lstat$INODE64", SetLastError = true)]
+    private static extern int LStatIntel([MarshalAs(UnmanagedType.LPUTF8Str)] string path, byte[] answer);
+
+    private const int HereFolder = -100, NotThroughALink = 0x100;
+
+    /// <summary>The kind of thing <paramref name="path"/> names, as the system keeps it (the S_IFMT bits), asked without opening it and without following a link; null where it won't say.</summary>
+    private static int? Kind(string path)
+    {
+        try
+        {
+            var answer = new byte[512];
+            if (OperatingSystem.IsLinux()) return StatX(HereFolder, path, NotThroughALink, 0x1, answer) == 0 ? BitConverter.ToUInt16(answer, 28) & 0xF000 : null;
+            if (OperatingSystem.IsMacOS())
+                return (RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? LStatArm(path, answer) : LStatIntel(path, answer)) == 0 ? BitConverter.ToUInt16(answer, 4) & 0xF000 : null;
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException) { }
+        return null;
+    }
+
+    /// <summary>
+    /// What <paramref name="path"/> is, in words, when it is something that must not be opened as a file: a pipe
+    /// with a name (opening one nobody writes to waits for ever), a socket, a device. Null for a file. Asked
+    /// without opening it. On Windows a folder holds none of those; what it can hold is a name the system keeps
+    /// for a device ("nul", "aux.txt"), which opened by that name is the device. On Linux and macOS the system is
+    /// asked what kind of thing it is, and where it won't say (a system too old to be asked this way), that is
+    /// said, and the thing is not opened: written from the documentation, and not run where this was written.
+    /// </summary>
+    public static string? Special(string path)
+    {
+        if (OperatingSystem.IsWindows()) return AppCommand.Device(Path.GetFileName(path)) ? "a name Windows keeps for a device" : null;
+        return Kind(path) switch
+        {
+            0x8000 => null,
+            0x1000 => "a pipe with a name",
+            0xC000 => "a socket",
+            0x2000 or 0x6000 => "a device",
+            null => "something this system would not say the kind of",
+            _ => "something that is not a file",
+        };
+    }
+
+    // ---------------------------------------------------------------- removing a name without touching the file's marks
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, byte[] information);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, int kind, ref uint information, uint size);
+
+    private const uint Delete = 0x00010000, ReadAttributes = 0x80, ShareAll = 7, OpenExisting = 3, AsItIs = 0x02000000 | 0x00200000;   // backup semantics, and a link opened as the link
+
+    /// <summary>How many names the file at <paramref name="path"/> has (1 for an ordinary file; more when it is hard-linked elsewhere), on Windows; null where that can't be told.</summary>
+    public static int? Names(string path)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        try
+        {
+            using var file = CreateFileW(path, ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, AsItIs, IntPtr.Zero);
+            if (file.IsInvalid) return null;
+            var information = new byte[52];   // BY_HANDLE_FILE_INFORMATION: the count of names is 32 bits at byte 40
+            return GetFileInformationByHandle(file, information) ? BitConverter.ToInt32(information, 40) : null;
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException) { return null; }
+    }
+
+    /// <summary>
+    /// Removes the name <paramref name="path"/> on Windows though the file is marked read only, without changing
+    /// the mark: the mark belongs to the file, which may have another name somewhere else, and that name's file
+    /// is to stay exactly as it was. Whether it was removed; false where this Windows or this disk can't do it
+    /// (before Windows 10 1809, or not NTFS), and elsewhere.
+    /// </summary>
+    public static bool RemoveName(string path)
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        try
+        {
+            using var file = CreateFileW(path, Delete, ShareAll, IntPtr.Zero, OpenExisting, AsItIs, IntPtr.Zero);
+            if (file.IsInvalid) return false;
+            var how = 0x1u | 0x2u | 0x10u;   // FILE_DISPOSITION_INFO_EX: delete, as POSIX does it, though read only
+            return SetFileInformationByHandle(file, 21, ref how, 4);
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException) { return false; }
+    }
 }

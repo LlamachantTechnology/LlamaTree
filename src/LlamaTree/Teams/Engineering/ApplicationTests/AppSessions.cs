@@ -419,7 +419,9 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
 
     /// <summary>
     /// Removes <paramref name="folder"/> and everything in it, trying again for <paramref name="within"/> while something holds it. Whether it is gone. A link in it is removed as a
-    /// link: nothing it points at is touched. The same when the folder itself is a link: the link is removed, and nothing is listed, marked or removed where it leads.
+    /// link: nothing it points at is listed, marked or removed. The same when the folder itself is a link. Nothing is marked beforehand: a file's marks (read only, hidden) are changed
+    /// only when removing that very file has just failed for them, and never on a file that has another name somewhere else (a hard link), whose marks are that other name's too. Such a
+    /// file's name here is removed without touching the marks where Windows can do that (10 1809 and later, on NTFS); where it can't, the name stays, and the folder is not gone.
     /// </summary>
     internal bool Remove(string folder, TimeSpan within)
     {
@@ -430,9 +432,7 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
             {
                 if (!Directory.Exists(folder)) return true;
                 if (IsLink(folder)) { Directory.Delete(folder); return true; }
-                foreach (var f in Directory.EnumerateFiles(folder, "*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }))
-                    try { File.SetAttributes(f, FileAttributes.Normal); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-                Directory.Delete(folder, recursive: true);
+                RemoveTree(folder);
                 return true;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -440,5 +440,33 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
                 if (watch.Elapsed >= within) return false;
                 Thread.Sleep(100);
             }
+    }
+
+    private static void RemoveTree(string folder)
+    {
+        foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos())
+        {
+            if (entry is not DirectoryInfo inner) RemoveFile(entry.FullName);
+            else if (inner.Attributes.HasFlag(FileAttributes.ReparsePoint) || inner.LinkTarget != null) inner.Delete();   // the link, and nothing behind it
+            else RemoveTree(inner.FullName);
+        }
+        try { Directory.Delete(folder); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && OperatingSystem.IsWindows() && File.GetAttributes(folder).HasFlag(FileAttributes.ReadOnly))
+        {
+            // A folder has one name: its mark is its own.
+            File.SetAttributes(folder, File.GetAttributes(folder) & ~FileAttributes.ReadOnly);
+            Directory.Delete(folder);
+        }
+    }
+
+    private static void RemoveFile(string file)
+    {
+        try { File.Delete(file); return; }
+        catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows()) { /* marked read only, perhaps: looked at below, now that removing it has failed */ }
+        if (AppSessionNative.RemoveName(file)) return;
+        if (AppSessionNative.Names(file) != 1)
+            throw new UnauthorizedAccessException($"{file} couldn't be removed as it is, and it has another name somewhere else, or how many names it has can't be told: its marks are not changed to remove it.");
+        File.SetAttributes(file, FileAttributes.Normal);
+        File.Delete(file);
     }
 }

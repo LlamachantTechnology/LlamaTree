@@ -181,7 +181,11 @@ internal sealed record AppSessionRequest(string Repo, string Commit, AppPinned P
 /// </remarks>
 internal sealed class AppAttendance
 {
-    /// <summary>How long a person's word is good for after they gave it.</summary>
+    /// <summary>
+    /// How long a person's word is good for after they gave it. The word is looked at as the session begins to be prepared, so this bounds the time from the click to
+    /// the beginning of preparing, and not to the application's start: the wait for what the session needs, the copy, the build and the start all come after, each
+    /// with its own limit, and can together take far longer.
+    /// </summary>
     public static readonly TimeSpan Life = TimeSpan.FromMinutes(2);
 
     private readonly string? invocation, commit, identity;
@@ -436,6 +440,9 @@ internal sealed record AppSessionReported(string Url, int Port, int Pid, string 
 /// there is written with "absent: true". A missing field reported as a present null is another observation, and
 /// is judged as one.
 /// </remarks>
+/// <param name="ProcessId">Which process the application is, for a driver that drives a window (a profile of kind <see cref="AppKind.Desktop"/>), which finds the window by it. Null for a driver of a service or of a page (<see cref="AppKind.Api"/>, <see cref="AppKind.Browser"/>): those are given where the application answers and have no use for its process.</param>
+/// <param name="StartedAt">When that process was started, with <paramref name="ProcessId"/> and null where it is.</param>
+/// <param name="Owns">Whether a process is the application's or one it started; says no to everything where <paramref name="ProcessId"/> is null.</param>
 /// <param name="StopWithin">How long the driver has to end once its token is cancelled. One that doesn't is left behind: the session is put away without it and set aside.</param>
 internal sealed record AppBound(Uri? Origin, string InvocationId, int? ProcessId, DateTime? StartedAt, string DriverFolder, IReadOnlyDictionary<string, string> Environment, Func<int, bool> Owns, Action<string> Done)
 {
@@ -474,42 +481,54 @@ internal sealed record AppBuildManifest(string Entry, IReadOnlyList<AppBuiltFile
     /// What it costs: every file of the copy is read and hashed, each time. A session lists its copy five times for
     /// one go (after the build, as the start has its turn, when the application is ready, before the driver and
     /// after it), so a go costs five readings of everything that was built, at most <see cref="MaxFiles"/> files a
-    /// time. It stops when <paramref name="ct"/> says so (looked at before each file, and thrown as that), and gives
+    /// time. It stops when <paramref name="ct"/> says so (thrown as that), and gives
     /// up, with why, when it has taken <paramref name="within"/> by <paramref name="clock"/>: the session gives it
-    /// the limit of the part it belongs to. One file is read to its end once begun.
+    /// the limit of the part it belongs to. Both count in the middle of a file too (<see cref="Listed"/>).
     /// </remarks>
     public static AppBuildManifest? Of(string copy, string entry, out string? why, CancellationToken ct, TimeSpan? within = null, Func<TimeSpan, TimeSpan>? clock = null) =>
         Of(copy, entry, out why, out _, ct, within, clock);
 
     public static AppBuildManifest? Of(string copy, string entry, out string? why) => Of(copy, entry, out why, out _, CancellationToken.None);
 
-    /// <param name="reason">Why nothing is listed where that says nothing of what was built, as an <see cref="AppSessionReason"/>: it took too long (<see cref="AppSessionReason.ListTimeout"/>), there are more files than are listed (<see cref="AppSessionReason.TooManyFiles"/>), or something there is not a file, a folder or a link (<see cref="AppSessionReason.SpecialFile"/>). Null otherwise.</param>
-    internal static AppBuildManifest? Listed(string copy, string entry, out string? why, out string? reason, CancellationToken ct, TimeSpan? within = null, Func<TimeSpan, TimeSpan>? clock = null)
-    {
-        var listed = Of(copy, entry, out why, out bool late, ct, within, clock);
-        reason = late ? AppSessionReason.ListTimeout : null;
-        return listed;
-    }
-
     /// <param name="late">Whether nothing is listed only because it took too long: which says nothing of the copy.</param>
     internal static AppBuildManifest? Of(string copy, string entry, out string? why, out bool late, CancellationToken ct, TimeSpan? within = null, Func<TimeSpan, TimeSpan>? clock = null)
     {
-        (why, late) = (null, false);
+        var listed = Listed(copy, entry, out why, out var reason, ct, within, clock);
+        late = reason == AppSessionReason.ListTimeout;
+        return listed;
+    }
+
+    /// <summary>
+    /// <see cref="Of(string, string, out string?, CancellationToken, TimeSpan?, Func{TimeSpan, TimeSpan}?)"/>, saying
+    /// also why nothing is listed where that is nothing a build did wrong.
+    /// </summary>
+    /// <remarks>
+    /// The limit and the stop are looked at before each file and again as each piece of a file is read (a megabyte
+    /// at a time), so one very large file is given up or stopped in the middle like the listing between two files.
+    /// Only a file, a folder or a link is ever opened or gone into: a pipe with a name, a socket or a device in the
+    /// copy is refused as soon as it is seen (opening a pipe nobody writes to would wait for ever), and on Windows a
+    /// name the system keeps for a device, which opened by that name is the device.
+    /// </remarks>
+    /// <param name="reason">Why nothing is listed where that says nothing of what was built, as an <see cref="AppSessionReason"/>: it took too long (<see cref="AppSessionReason.ListTimeout"/>), there are more files than are listed (<see cref="AppSessionReason.TooManyFiles"/>), or something there is not a file, a folder or a link (<see cref="AppSessionReason.SpecialFile"/>). Null otherwise.</param>
+    internal static AppBuildManifest? Listed(string copy, string entry, out string? why, out string? reason, CancellationToken ct, TimeSpan? within = null, Func<TimeSpan, TimeSpan>? clock = null)
+    {
+        (why, reason) = (null, null);
         var watch = Stopwatch.StartNew();
+        bool Late() => within is { } limit && (clock?.Invoke(watch.Elapsed) ?? watch.Elapsed) >= limit;
         try
         {
             if (!File.Exists(Path.Combine([copy, .. entry.Split('/')]))) { why = $"{entry} isn't in the copy."; return null; }
             var files = new List<AppBuiltFile>();
             var folders = new Stack<string>();
+            var buffer = new byte[1 << 20];
             folders.Push(copy);
             while (folders.Count > 0)
                 foreach (var e in new DirectoryInfo(folders.Pop()).EnumerateFileSystemInfos())
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (within is { } limit && (clock?.Invoke(watch.Elapsed) ?? watch.Elapsed) >= limit)
-                    { (why, late) = ($"the copy was not listed in time: {files.Count} files in {limit.TotalSeconds:N0} s, and there are more", true); return null; }
+                    if (Late()) { (why, reason) = ($"the copy was not listed in time: {files.Count} files in {within!.Value.TotalSeconds:N0} s, and there are more", AppSessionReason.ListTimeout); return null; }
                     var name = Path.GetRelativePath(copy, e.FullName).Replace('\\', '/');
-                    if (files.Count >= MaxFiles) { why = $"More than {MaxFiles} files are in the copy: too many to list, so what was started can't be said to be what was built."; return null; }
+                    if (files.Count >= MaxFiles) { (why, reason) = ($"More than {MaxFiles} files are in the copy: too many to list, so what was started can't be said to be what was built.", AppSessionReason.TooManyFiles); return null; }
                     if (e.Attributes.HasFlag(FileAttributes.ReparsePoint) || e.LinkTarget != null)
                     {
                         FileSystemInfo? final = null;
@@ -520,8 +539,31 @@ internal sealed record AppBuildManifest(string Entry, IReadOnlyList<AppBuiltFile
                         files.Add(new AppBuiltFile(name, "link:" + e.LinkTarget, 0));
                     }
                     else if (e is DirectoryInfo) folders.Push(e.FullName);
-                    else if (OriginPaths.HashOf(e.FullName) is { } hash) files.Add(new AppBuiltFile(name, "sha256:" + hash, ((FileInfo)e).Length));
-                    else { why = $"{name} couldn't be read."; return null; }
+                    else if (AppSessionNative.Special(e.FullName) is { } kind)
+                    {
+                        (why, reason) = ($"{name} is {kind}, and not a file, a folder or a link. It is not opened, so the copy isn't listed, and nothing is started from a copy that isn't.", AppSessionReason.SpecialFile);
+                        return null;
+                    }
+                    else
+                    {
+                        // Read a piece at a time, so that the limit and a stop count in the middle of a large file too.
+                        string? hash = null;
+                        try
+                        {
+                            using var stream = new FileStream(e.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.SequentialScan);
+                            using var sha = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+                            for (int read; (read = stream.Read(buffer, 0, buffer.Length)) > 0;)
+                            {
+                                sha.AppendData(buffer, 0, read);
+                                ct.ThrowIfCancellationRequested();
+                                if (Late()) { (why, reason) = ($"the copy was not listed in time: {files.Count} files in {within!.Value.TotalSeconds:N0} s, and {name} was still being read", AppSessionReason.ListTimeout); return null; }
+                            }
+                            hash = Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { /* said below */ }
+                        if (hash == null) { why = $"{name} couldn't be read."; return null; }
+                        files.Add(new AppBuiltFile(name, "sha256:" + hash, ((FileInfo)e).Length));
+                    }
                 }
             return new AppBuildManifest(entry, [.. files.OrderBy(f => f.Path, StringComparer.Ordinal)]);
         }
@@ -586,7 +628,7 @@ internal sealed record AppSessionReport(string SessionId, string InvocationId, s
     public string? Purpose { get; init; }
     /// <summary>The journal's reservation it was made under; null for a diagnostic go, which had none.</summary>
     public string? Reservation { get; init; }
-    /// <summary>Where the person said they asked for it (<see cref="AppAttendance.Surface"/>); null when nobody did.</summary>
+    /// <summary>Where the person said they asked for it (<see cref="AppAttendance.Surface"/>), when their word was taken for this go; null when nobody did, and when the session ended before the word was looked at or the word was not taken.</summary>
     public string? Attended { get; init; }
     /// <summary>What the journal answered when it was told the go ended, where it refused or couldn't be told; null when it took it, or was not to be told. The go's state in the journal is then not what this report says.</summary>
     public string? Journal { get; init; }
@@ -678,7 +720,7 @@ internal sealed partial class AppSession : IAsyncDisposable
     private AppGoObserved? go, notWhole;
     private bool unresponsive;
     private HttpClient? http;
-    private bool begun, cleaned, abandoned, driven, exercised, joined, driverLeft, deaf, putAwayWhole;
+    private bool begun, cleaned, abandoned, driven, exercised, joined, driverLeft, deaf, putAwayWhole, attended;
     private long sequence;
     private int leftSteps, leftSeen;
     private string? empty;
@@ -783,7 +825,10 @@ internal sealed partial class AppSession : IAsyncDisposable
     /// "..". An argument that names a file of more arguments ("@file", "-rsp:file") is refused whatever is in the
     /// file: nobody approved its contents, and nothing here reads them. One that holds something to be filled in
     /// later ("$(Name)", "%NAME%") is refused too: what it comes to is decided by the builder or the system, from
-    /// what the candidate's own files or the environment say, and is nothing the approval saw.
+    /// what the candidate's own files or the environment say, and is nothing the approval saw. Every argument is
+    /// looked at as the builder will see it, with every quote in it taken away first, wherever it stands; and one
+    /// in which a character is written as a percent sign and two hexadecimal digits ("%2e", "%5C", "%3A"), which
+    /// MSBuild turns back into the character, is refused outright.
     /// </summary>
     /// <remarks>
     /// <para>A whole argument that begins with "/" is a path on every system, so a switch written "/p:…" is refused as one; the profile writes it "-p:…".</para>
@@ -799,10 +844,17 @@ internal sealed partial class AppSession : IAsyncDisposable
     {
         bool Within(string full) => OriginPaths.Inside(full, root) || also != null && OriginPaths.Inside(full, also);
         static bool Separates(char c) => c is '=' or ':' or ';' or ',';
-        foreach (var argument in filled.Arguments)
+        foreach (var written in filled.Arguments)
         {
+            // Looked at as the builder will see it: a quote, around the whole, around a part or in the middle of a name, is taken away by whatever reads the argument
+            // (the builder's own reading of a switch and of a property's value), so every test below is of the argument without any.
+            var argument = written.Replace("\"", "").Replace("'", "");
             if (argument.StartsWith('@') || argument.TrimStart('-', '/').StartsWith("rsp:", StringComparison.OrdinalIgnoreCase) && argument.Length > 0 && argument[0] is '-' or '/')
                 return (AppSessionReason.ResponseFile, $"{what} names {argument}, a file of more arguments. Nobody approved what is in it, so nothing is started with it: the profile says every argument itself.");
+            // A percent sign and two hexadecimal digits is a character written another way, which MSBuild turns back into the character after anything here has looked:
+            // "%2e%2e" is "..", "%5C" a separator, "%3A" a drive's colon. No argument of a build or a start needs one, so one is refused outright.
+            if (Escaped().IsMatch(argument))
+                return (AppSessionReason.Expansion, $"{what} holds {written}, in which a character is written as a percent sign and two digits (%2e, %5C, %3A …). The builder turns that back into the character after the argument was looked at, so what it names is not what was looked at, and nothing is started with it: the profile writes the character itself.");
             if (argument.Contains("$(", StringComparison.Ordinal) || Expanded().IsMatch(argument))
                 return (AppSessionReason.Expansion, $"{what} holds {argument}, part of which is filled in later by the builder or the system ($(…) or %…%), from whatever they then hold. Nobody approved what it comes to, so nothing is started with it: the profile says every path itself.");
             var texts = new List<string> { argument };
@@ -815,7 +867,7 @@ internal sealed partial class AppSession : IAsyncDisposable
                 if (argument[i] == ':' && i >= 1 && char.IsAsciiLetter(argument[i - 1]) && (i == 1 || Separates(argument[i - 2]) || argument[i - 2] is '"' or '\'')) continue;
                 texts.Add(argument[(i + 1)..]);
             }
-            foreach (var text in texts.Select(t => t.Trim('"', '\'')))
+            foreach (var text in texts)
             {
                 if (text.Length == 0) continue;
                 try
@@ -835,6 +887,9 @@ internal sealed partial class AppSession : IAsyncDisposable
         }
         return null;
     }
+
+    [GeneratedRegex("%[0-9A-Fa-f]{2}")]
+    private static partial Regex Escaped();
 
     [GeneratedRegex("%[A-Za-z_][A-Za-z0-9_()]*%")]
     private static partial Regex Expanded();
@@ -886,14 +941,36 @@ internal sealed partial class AppSession : IAsyncDisposable
     /// </summary>
     private string? Aside(int? port = null)
     {
+        // A file among what is set aside that can't be read set something aside, and what can't be told: it may be anything this session needs. Until a person has looked, nothing is prepared.
+        var all = host.Store.Quarantined();
+        if (all.FirstOrDefault(q => q.Resource == AppSessionStore.UnreadableAside) is { } unread)
+            return $"{unread.Why} What they set aside may be something this session needs, so nothing is prepared or started until a person has looked and put that right.";
         if (buildOnly) return null;
         var mine = wanted.Append(ScenarioKey).ToHashSet(StringComparer.Ordinal);
         if (request.Port > 0) mine.Add("port:" + request.Port);
         if (port is { } taken) mine.Add("port:" + taken);
-        return host.Store.Quarantined().FirstOrDefault(q => mine.Contains(q.Resource)) is { } aside
+        return all.FirstOrDefault(q => mine.Contains(q.Resource)) is { } aside
             ? $"\"{aside.Resource}\" was set aside after an earlier session ({aside.SessionId}): {aside.Why} Nothing that needs it is started until someone has looked and released it."
             : null;
     }
+
+    /// <summary>
+    /// Git asked something of the repository, as the copy's own commands are asked (<see cref="PullRequestHeads.GitAsync"/>, with the host's options): every object read as it is,
+    /// never as a replace ref or a graft would have it, with no hook, no prompt and no fetch. Everything the session reads of the commit is read this way: its id, its
+    /// tree, the list of its files, where its links lead, what its attributes ask.
+    /// </summary>
+    private Task<GitResult> ReadGitAsync(IEnumerable<string> args, CancellationToken ct, IReadOnlyDictionary<string, string?>? environment = null, string? stdin = null, int? max = null) =>
+        PullRequestHeads.GitAsync(host.Git, request.Repo, args, ct, max: max, environment: environment, stdin: stdin);
+
+    /// <summary>
+    /// Why nothing is copied out of this repository, or vouched for from it; null when it may be: it has an object that stands in for another (a ref under refs/replace, a
+    /// grafts file with something in it), or that can't be told. The session's own git reads every object as it is; a repository that is set up to show other files than
+    /// a commit holds is one whose commits are not, to anything else that reads it, what was built here.
+    /// </summary>
+    private async Task<string?> StandInAsync(CancellationToken ct) =>
+        await PullRequestCombinations.StandInsAsync(host.Git, request.Repo, ct) is not { } said ? null
+            : $"{(said.IndexOf(',') is > 0 and var comma ? said[..comma] : said)}, so a commit's id can show other files than the commit holds, or whether it does can't be told. "
+              + "Nothing is copied out or started from it, and no go in it is vouched for, until that is taken away (git replace -d, or the file info/grafts in its folder).";
 
     /// <summary>Git for the copy: with no hooks, no attributes file of the person's, no prompt and no fetch (<see cref="PullRequestHeads.GitAsync"/>), and with nothing changing a file's bytes on its way out.</summary>
     private Task<GitResult> CopyGitAsync(IEnumerable<string> args, CancellationToken ct, IReadOnlyDictionary<string, string?>? environment = null, string? stdin = null, int? max = null, TimeSpan? timeout = null) =>
@@ -990,6 +1067,7 @@ internal sealed partial class AppSession : IAsyncDisposable
             // The person's word, where there is one: for this very go, given just now, and good once.
             if (request.Attended is { } word && word.Take(request.InvocationId, request.Commit, held.Identity, age => Elapsed("attendance", age)) is { } notTheirs)
             { Refuse(AppSessionReason.NotAttended, notTheirs); return; }
+            attended = request.Attended != null;   // the word was taken: only from here on does a report say a person asked
             var profile = held.Profile;
 
             // The journal's leave, for a build made once as for a go: a candidate's build is run only under the reservation made for it, and only a person's own look needs none.
@@ -1011,6 +1089,8 @@ internal sealed partial class AppSession : IAsyncDisposable
             if (Aside() is { } aside) { Refuse(AppSessionReason.Quarantined, aside); return; }
 
             if (!GitIds.Full(request.Commit)) { Refuse(AppSessionReason.CommitUnknown, "The commit is named by its whole id: a branch or a short name can come to mean another commit."); return; }
+            // Before anything of the repository is read for a copy: one where an object stands in for another is not copied from at all.
+            if (await StandInAsync(token) is { } standIn) { Refuse(AppSessionReason.StandIn, standIn); return; }
             var paths = new List<string>();
             if (!buildOnly && request.Build is { } from)
             {
@@ -1024,14 +1104,14 @@ internal sealed partial class AppSession : IAsyncDisposable
             else
             {
                 // The commit, by its whole id, and its tree.
-                var named = await GitService.RunAsync(request.Repo, ["rev-parse", "--verify", "-q", "--end-of-options", request.Commit + "^{commit}"], ct: token);
-                var treeOf = named.Ok && named.Text.Trim() == request.Commit ? await GitService.RunAsync(request.Repo, ["rev-parse", "--verify", "-q", "--end-of-options", request.Commit + "^{tree}"], ct: token) : null;
+                var named = await ReadGitAsync(["rev-parse", "--verify", "-q", "--end-of-options", request.Commit + "^{commit}"], token);
+                var treeOf = named.Ok && named.Text.Trim() == request.Commit ? await ReadGitAsync(["rev-parse", "--verify", "-q", "--end-of-options", request.Commit + "^{tree}"], token) : null;
                 if (treeOf is not { Ok: true } || treeOf.Text.Trim() is not { Length: >= 40 } found)
                 { Refuse(AppSessionReason.CommitUnknown, "That commit isn't in the repository, or Git couldn't read it."); return; }
                 tree = found;
 
                 // What the commit would bring that isn't its own files: another repository's, or a link out of the copy.
-                var listed = await GitService.RunAsync(request.Repo, ["ls-tree", "-r", "-z", "--full-tree", tree], maxOutputBytes: 64 << 20, ct: token);
+                var listed = await ReadGitAsync(["ls-tree", "-r", "-z", "--full-tree", tree], token, max: 64 << 20);
                 if (!listed.Ok || listed.Truncated) { End(AppSessionOutcome.Unavailable, AppSessionReason.CopyFailed, "Git couldn't list the commit's files" + (listed.Truncated ? ": there are too many." : ": " + listed.Error.Trim())); return; }
                 var links = new Dictionary<string, string>(StringComparer.Ordinal);
                 foreach (var line in listed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries))
@@ -1046,7 +1126,7 @@ internal sealed partial class AppSession : IAsyncDisposable
                     { Refuse(AppSessionReason.UnapprovedDependency, $"{path} is another repository the commit points to (a submodule). Its files are not the commit's, nobody approved them, and nothing is fetched for a build here."); return; }
                     if (meta[0] != "120000") continue;
                     if (links.Count >= 500) { Refuse(AppSessionReason.EscapingPath, "The commit holds more than 500 links: too many to follow each to where it leads."); return; }
-                    var target = await GitService.RunAsync(request.Repo, ["cat-file", "blob", meta[2]], maxOutputBytes: 8192, ct: token);
+                    var target = await ReadGitAsync(["cat-file", "blob", meta[2]], token, max: 8192);
                     if (!target.Ok || target.Truncated) { Refuse(AppSessionReason.EscapingPath, $"{path} is a link whose target couldn't be read, so where it leads isn't known."); return; }
                     links[path] = target.Text;
                     committedLinks[path] = target.Text;
@@ -1088,6 +1168,15 @@ internal sealed partial class AppSession : IAsyncDisposable
                 return;
             }
 
+            // And the journal's leave, asked again now that the wait is over, before anything of the commit is written out: it may have been a long wait.
+            if (Leave() is { } noLonger)
+            {
+                lease.Dispose();
+                lease = null;
+                Refuse(AppSessionReason.NotReserved, noLonger);
+                return;
+            }
+
             folders = made;
             foreach (var folder in new[] { made.Copy, made.Store, made.Home, made.Temp, made.Driver, made.Packages }) if (!joined || folder != made.Copy) Directory.CreateDirectory(folder);
             host.Store.Write(Record(AppSessionRecorded.Prepared));
@@ -1110,7 +1199,7 @@ internal sealed partial class AppSession : IAsyncDisposable
             // here; a commit that asks for one is refused all the same, and said as that, because its files as the commit holds them are then not what it means to be built from.
             if (paths.Count > 0)
             {
-                var attributes = await GitService.RunAsync(request.Repo, ["check-attr", "--cached", "-z", "--stdin", "filter"], stdin: string.Join('\0', paths) + "\0", environment: env, maxOutputBytes: 64 << 20, ct: token);
+                var attributes = await ReadGitAsync(["check-attr", "--cached", "-z", "--stdin", "filter"], token, env, string.Join('\0', paths) + "\0", 64 << 20);
                 if (!attributes.Ok || attributes.Truncated) { End(AppSessionOutcome.Unavailable, AppSessionReason.CopyFailed, "Git couldn't say whether the commit asks for its files to be passed through a filter: " + attributes.Error.Trim()); return; }
                 var said = attributes.Text.Split('\0');
                 for (var i = 0; i + 2 < said.Length; i += 3)
@@ -1207,6 +1296,8 @@ internal sealed partial class AppSession : IAsyncDisposable
                 try
                 {
                     linked.Token.ThrowIfCancellationRequested();
+                    // The journal's leave, asked again with the start of the builder in hand: the commit's build runs as the person, and is not run for a go that has no leave now.
+                    if (Leave() is { } noLeave) { End(AppSessionOutcome.Refused, AppSessionReason.NotReserved, noLeave); return this; }
                     var started = AppSessionProcess.Start(command, folders.Copy, environment, Limits.KeepHead, Limits.KeepTail, out var problem, out var because, e => host.Environments?.Invoke(AppSessionRole.Builder, e));
                     if (started == null) { End(because == AppSessionReason.ExecutableChanged ? AppSessionOutcome.Refused : AppSessionOutcome.Unavailable, because!, problem!); return this; }
                     host.Created?.Invoke(this, AppSessionRole.Builder, started.Pid);
@@ -1239,13 +1330,16 @@ internal sealed partial class AppSession : IAsyncDisposable
                     return this;
                 }
             }
-            var manifest = AppBuildManifest.Of(folders!.Copy, entry!, out var unread, out var late, linked.Token, Limits.Build, really => Elapsed("list", really));
+            var manifest = AppBuildManifest.Listed(folders!.Copy, entry!, out var unread, out var unlisted, linked.Token, Limits.Build, really => Elapsed("list", really));
+            var late = unlisted == AppSessionReason.ListTimeout;
             built = new AppSessionBuild(request.Commit, tree!, command, program, identity, exit, watch.ElapsedMilliseconds, manifest)
             {
                 ExecutableDigest = command?.Digest,
                 Inputs = Canonical.Digest("appBuildInputs", new JsonObject { ["commit"] = request.Commit, ["tree"] = tree, ["profile"] = pinned.Profile.Digest, ["program"] = command?.Digest }),
             };
             if (late) { End(AppSessionOutcome.Inconclusive, AppSessionReason.ListTimeout, $"What was built couldn't be listed: {unread}. Nothing is started from a build that wasn't listed whole; run it again, or give the build longer."); return this; }
+            // More files than are listed, or something in the copy that is no file: the copy can't be listed, which is nothing the build did wrong and is not said as a build that failed.
+            if (unlisted != null) { End(AppSessionOutcome.Unavailable, unlisted, $"What was built can't be listed, so nothing is started from it: {unread}"); return this; }
             if (manifest == null) { End(command != null ? AppSessionOutcome.BuildFailed : AppSessionOutcome.Refused, AppSessionReason.TargetMissing, $"What the profile starts was not there after the build, or the copy couldn't be listed: {unread}"); return this; }
             observed = observed with { Build = manifest.Digest };
             Reach(AppSessionStage.Built);
@@ -1298,12 +1392,8 @@ internal sealed partial class AppSession : IAsyncDisposable
                     begun = true;
                 }
                 host.BeforeStart?.Invoke(this);
-                // What is about to be started is still what was built: looked at with the start in hand, as the last thing before the process is made, so nothing that
-                // waited for its turn, asked the journal or was asked anything stands between the look and the start. (Between the look and the system making the process
-                // there is still a moment, as there is for the program's own file: see what the report says was not looked at.)
-                using (var held = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping.Token))
-                    if (Held("as it was about to be started", Limits.Startup, held.Token) is { } not) { End(not.Outcome, not.Reason, not.Why); return this; }
-                // Where this go comes among the host's: counted as its application is started.
+                // Where this go comes among the host's: counted now, before the last look, because counting can wait (for another window that is counting) and nothing that waits
+                // is to stand between that look and the process. A go that is counted and then not started leaves a number nobody has.
                 try { sequence = host.Store.NextGo(); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -1312,6 +1402,11 @@ internal sealed partial class AppSession : IAsyncDisposable
                     return this;
                 }
                 var environment = AppSessionEnvironment.For(AppSessionRole.Application, folders, host.Parent);
+                // What is about to be started is still what was built: looked at with the start in hand, as the last thing before the process is made, so nothing that
+                // waited for its turn, asked the journal or was asked anything stands between the look and the start. (Between the look and the system making the process
+                // there is still a moment, as there is for the program's own file: see what the report says was not looked at.)
+                using (var held = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping.Token))
+                    if (Held("as it was about to be started", Limits.Startup, held.Token) is { } not) { End(not.Outcome, not.Reason, not.Why); return this; }
                 var started = AppSessionProcess.Start(command, folders.Copy, environment, Limits.KeepHead, Limits.KeepTail, out var problem, out var because, e => host.Environments?.Invoke(AppSessionRole.Application, e));
                 if (started == null) { End(because == AppSessionReason.ExecutableChanged ? AppSessionOutcome.Refused : AppSessionOutcome.Unavailable, because!, problem!); return this; }
                 host.Created?.Invoke(this, AppSessionRole.Application, started.Pid);
@@ -1464,12 +1559,19 @@ internal sealed partial class AppSession : IAsyncDisposable
                     var there = request.Port > 0 ? AppSessionNative.Listener(request.Port, _ => false, []) : null;
                     if (there is { State: AppListener.Foreign })
                         End(AppSessionOutcome.StartupFailed, AppSessionReason.WrongListener, $"The application ended with {app.ExitCode} before it was ready, and port {request.Port} is listened on by process {string.Join(", ", there.Processes)}, which this session didn't start. Whatever answers there is not this application. It wrote: {app.Error.End()}");
+                    // The port it was given can't be had, and nothing is seen to listen on it: something holds it without listening, or the system keeps it back. Tried by the host
+                    // itself, now. That is the port's doing, and is not said as the application having failed to start.
+                    else if (request.Port > 0 && !AppSessionNative.Free(request.Port))
+                        End(AppSessionOutcome.Unavailable, AppSessionReason.PortUnavailable, $"The application ended with {app.ExitCode} before it was ready, and port {request.Port}, which it was given, can't be had on this computer now, though nothing is seen to listen on it. Nothing is said of the application by that: give the go another port. It wrote: {app.Error.End()}");
                     else End(AppSessionOutcome.StartupFailed, AppSessionReason.EarlyExit, $"The application ended with {app.ExitCode} before it was ready. It wrote: {app.Error.End()} {app.Output.End(200)}".TrimEnd());
                     return this;
                 }
                 if (Elapsed("startup", watch) >= Limits.Startup)
                 {
-                    End(AppSessionOutcome.StartupFailed, AppSessionReason.StartupTimeout, $"The application was not ready within {Limits.Startup.TotalSeconds:N1} s{(last != null ? $" ({last})" : reported == null && listens ? ": it never said where it listens" : "")}.");
+                    // It never said who it is, and this computer wouldn't say which process listens on its port: with neither, nothing is known of the application, and nothing is said against it.
+                    if (readiness is { Listener: AppListener.Unknown, Echoed: false })
+                        End(AppSessionOutcome.Inconclusive, AppSessionReason.ListenerUnknown, $"The application was not seen to be ready within {Limits.Startup.TotalSeconds:N1} s{(last != null ? $" ({last})" : "")}, and this computer wouldn't say which process listens on port {readiness.Port}. With neither an answer nor a listener that can be named, nothing is known of it.");
+                    else End(AppSessionOutcome.StartupFailed, AppSessionReason.StartupTimeout, $"The application was not ready within {Limits.Startup.TotalSeconds:N1} s{(last != null ? $" ({last})" : reported == null && listens ? ": it never said where it listens" : "")}.");
                     return this;
                 }
                 if (listens && reported == null)
@@ -1498,10 +1600,12 @@ internal sealed partial class AppSession : IAsyncDisposable
                     else End(not.Outcome, not.Reason, not.Why);
                     return this;
                 }
+                // It has said who it is. Whether that was within its time is settled here, before the host lists the copy: the time that takes is the host's own, with a limit of
+                // its own, and is not counted against the application.
+                var inTime = Elapsed("startup", watch) < Limits.Startup;
+                if (!inTime) { last = "it said who it is only as its time was up"; continue; }
                 // And the copy, once, now that it answers: still what was built.
                 if (Held("as the application started", Limits.Startup, token) is { } changed) { End(changed.Outcome, changed.Reason, changed.Why); return this; }
-                // Ready only within its time: one that said who it is just as the time was up goes round once more, and is said to be out of time.
-                if (Elapsed("startup", watch) >= Limits.Startup) { last = "it said who it is only as its time was up"; continue; }
                 readiness ??= new AppSessionReadiness(null, null, null, AppListener.NotApplicable, [], false, "notObservable");
                 observed = observed with
                 {
@@ -1540,15 +1644,18 @@ internal sealed partial class AppSession : IAsyncDisposable
         try
         {
             if (await IdentifyAsync("before it was driven", linked.Token) is { } before) { ended = true; End(before.Outcome, before.Reason, before.Why); return this; }
-            var bound = new AppBound(reported == null ? null : new Uri(new Uri(reported.Url).GetLeftPart(UriPartial.Authority) + "/"), request.InvocationId, app!.Pid, app.StartedAt, folders!.Driver,
-                AppSessionEnvironment.For(AppSessionRole.Driver, folders, host.Parent), pid => !Deaf && app.Owns(pid), Done) { StopWithin = Limits.DriverStop };
+            // Which process the application is, is told only to a driver that drives a window, which finds its window by that. A driver of a service or a page is given where
+            // it answers and has no use for the process; with it, it could end the application itself.
+            var byProcess = pinned!.Profile.Kind == AppKind.Desktop;
+            var bound = new AppBound(reported == null ? null : new Uri(new Uri(reported.Url).GetLeftPart(UriPartial.Authority) + "/"), request.InvocationId, byProcess ? app!.Pid : null, byProcess ? app!.StartedAt : null, folders!.Driver,
+                AppSessionEnvironment.For(AppSessionRole.Driver, folders, host.Parent), pid => byProcess && !Deaf && app!.Owns(pid), Done) { StopWithin = Limits.DriverStop };
             var told = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var whenTold = limit.Token.Register(() => told.TrySetResult());
             driven = true;
             limit.CancelAfter(Limits.Interaction);
             var sinceDriven = Stopwatch.StartNew();
             var driving = Task.Run(() => driver(bound, limit.Token), CancellationToken.None);
-            var first = await Task.WhenAny(driving, app.Exited, told.Task);
+            var first = await Task.WhenAny(driving, app!.Exited, told.Task);
             var exited = first == app.Exited;
             if (first != driving)
             {
@@ -1559,8 +1666,18 @@ internal sealed partial class AppSession : IAsyncDisposable
                 : linked.IsCancellationRequested ? (AppSessionOutcome.Interrupted, AppSessionReason.Cancelled, "Stopped while the application was being driven.")
                 : first != driving || limit.IsCancellationRequested || Elapsed("interaction", sinceDriven) >= Limits.Interaction ? (AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, $"The driver was stopped after {Limits.Interaction.TotalSeconds:N0} s without finishing.") : null;
             // A driver out of time: the application is asked who it is once more, so that the host can say whether it had stopped answering (what it then says of the go, see Trouble).
-            if (stopped?.Reason == AppSessionReason.InteractionTimeout && reported != null && !app.HasExited)
-                unresponsive = (await ChallengeAsync(new Uri(reported.Url), reported.Pid, CancellationToken.None)).Result == NotYet;
+            if (stopped?.Reason == AppSessionReason.InteractionTimeout && reported != null)
+            {
+                // Three askings, a second apart, with the process still running at each: only an application that answers none of them is said to have stopped answering.
+                // One that was slow for a moment answers the next, and nothing is said of it.
+                var unanswered = 0;
+                for (; unanswered < 3 && !app.HasExited; unanswered++)
+                {
+                    if (unanswered > 0) await Task.Delay(1000, linked.Token);
+                    if ((await ChallengeAsync(new Uri(reported.Url), reported.Pid, linked.Token)).Result != NotYet) break;
+                }
+                unresponsive = unanswered == 3 && !app.HasExited;
+            }
             if (!driving.IsCompleted)
             {
                 // Told to stop, and it took no notice: nobody waits for it any longer. Whatever it throws one day is looked at here and dropped.
@@ -1580,6 +1697,8 @@ internal sealed partial class AppSession : IAsyncDisposable
             if (stopped is { } how) { End(how.Outcome, how.Reason, how.Why); return this; }
             if (failed != null) { End(AppSessionOutcome.Incomplete, AppSessionReason.DriverFailed, $"The driver itself failed ({failed.GetType().Name}): {failed.Message}"); return this; }
             if (await IdentifyAsync("after it was driven", linked.Token) is { } after) { End(after.Outcome, after.Reason, after.Why); return this; }
+            // And the repository, once more: a stand-in that came while the go was under way was not there when the copy was written, and nobody saw when it came.
+            if (await StandInAsync(linked.Token) is { } standIn) { End(AppSessionOutcome.UnprovenTarget, AppSessionReason.StandIn, "As the go ended: " + standIn); return this; }
             AppGoObserved? vouched = null;
             try
             {
@@ -1652,14 +1771,15 @@ internal sealed partial class AppSession : IAsyncDisposable
     /// What the host itself saw of the application in a go that did not end whole (an <see cref="AppHostTrouble"/>),
     /// from how the session ended. The first three become a finding against the candidate, so each is given only on what the host itself observed, never on a driver's word.
     /// <list type="bullet">
-    /// <item><see cref="AppHostTrouble.Ended"/>: <see cref="AppSessionReason.ExitedDuringExercise"/> (the process ended while its driver was at it, or was found ended just before or after).</item>
+    /// <item><see cref="AppHostTrouble.Ended"/>: <see cref="AppSessionReason.ExitedDuringExercise"/> where no driver had been started: the process was found ended after it was ready and before its driver began, so nothing but the application and the system had a hand in it.</item>
+    /// <item><see cref="AppHostTrouble.EndedUnderDriver"/>: <see cref="AppSessionReason.ExitedDuringExercise"/> from the moment the driver was started: the process ended while its driver was running, or was found ended when the driver had. The driver runs as the person and can end the application whether or not it is told which process it is, so this is not said as the application having ended by itself. (The host can't see a driver end at the very moment the application does, so an end found just after the driver did is said this way too.)</item>
     /// <item><see cref="AppHostTrouble.NotReady"/>: a <see cref="AppSessionOutcome.StartupFailed"/> session whose reason is
     /// <see cref="AppSessionReason.EarlyExit"/>, <see cref="AppSessionReason.StartupTimeout"/> or <see cref="AppSessionReason.Redirected"/>
     /// (it ended first, never said who it is in its time, or answered only with redirects).</item>
-    /// <item><see cref="AppHostTrouble.Unresponsive"/>: <see cref="AppSessionReason.InteractionTimeout"/> where the application, still running and asked who it is as the driver's time ran out, did not answer: the host's own asking, at the limit, came to no answer in time, a refused connection or a status other than 200.</item>
+    /// <item><see cref="AppHostTrouble.Unresponsive"/>: <see cref="AppSessionReason.InteractionTimeout"/> where the application, still running and asked who it is as the driver's time ran out and twice more, a second apart, answered none of the three (one unanswered asking is a slow moment, and is <see cref="OtherTrouble"/>): the host's own asking, at the limit, came to no answer in time, a refused connection or a status other than 200.</item>
     /// <item><see cref="OtherTrouble"/>: everything else. An application that listens where other computers can reach it, a driver out of time with the application answering, a driver that failed, a stop, a listener that is not the session's or a port something else
     /// holds (<see cref="AppSessionReason.WrongListener"/>, also where the application ended first), a copy or a shared build that changed, a process that is not the one started,
-    /// a listing out of time, a port set aside.</item>
+    /// a listing out of time, a port set aside, a port that can't be had though nothing is seen to listen on it (<see cref="AppSessionReason.PortUnavailable"/>), an application that never said who it is on a computer that won't say who listens (<see cref="AppSessionReason.ListenerUnknown"/>), a copy with more files than are listed.</item>
     /// </list>
     /// </summary>
     private string Trouble()
@@ -1667,7 +1787,7 @@ internal sealed partial class AppSession : IAsyncDisposable
         lock (gate)
             return reason switch
             {
-                AppSessionReason.ExitedDuringExercise => AppHostTrouble.Ended,
+                AppSessionReason.ExitedDuringExercise => driven ? AppHostTrouble.EndedUnderDriver : AppHostTrouble.Ended,
                 AppSessionReason.EarlyExit or AppSessionReason.StartupTimeout or AppSessionReason.Redirected => AppHostTrouble.NotReady,
                 AppSessionReason.InteractionTimeout when unresponsive => AppHostTrouble.Unresponsive,
                 _ => OtherTrouble,
@@ -1711,7 +1831,7 @@ internal sealed partial class AppSession : IAsyncDisposable
                 built, launched, readiness, leased, [.. quarantined], app?.Output.ToString() ?? "", app?.Error.ToString() ?? "", (app?.Output.Dropped ?? 0) + (app?.Error.Dropped ?? 0),
                 builder == null ? "" : builder.Output + builder.Error.ToString(), (builder?.Output.Dropped ?? 0) + (builder?.Error.Dropped ?? 0), app?.ExitCode, new Dictionary<string, long>(timings), folders?.Root ?? "")
             {
-                Purpose = request.Purpose, Reservation = request.Reservation, Attended = request.Attended?.Surface, Journal = journalSaid, Unverified = Unverified(), Go = outcome == null && exercised ? go : null, NotWhole = outcome != null ? notWhole : null,
+                Purpose = request.Purpose, Reservation = request.Reservation, Attended = attended ? request.Attended?.Surface : null, Journal = journalSaid, Unverified = Unverified(), Go = outcome == null && exercised ? go : null, NotWhole = outcome != null ? notWhole : null,
             };
         }
     }

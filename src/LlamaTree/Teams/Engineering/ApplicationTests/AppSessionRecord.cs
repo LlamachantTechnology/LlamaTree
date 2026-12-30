@@ -109,7 +109,13 @@ internal sealed record AppQuarantine(string Resource, string SessionId, string W
 /// </summary>
 /// <remarks>
 /// The same account can still write in <see cref="Host"/> if it goes looking: a folder of its own is not a sandbox.
-/// So nothing is done on the word of what is found there alone (<see cref="AppSessions.RecoverAsync"/>).
+/// So nothing is done on the word of what is found there alone (<see cref="AppSessions.RecoverAsync"/>). And it
+/// can read there: the folder and the key are kept for this account alone, by a list of their own that the host
+/// sets and checks (<see cref="AppOwnOnly"/>, <see cref="Key"/>), which keeps other accounts and groups out and
+/// does nothing against code that runs as this account, as the build and the application do. Such code can read
+/// the key and give a go the host never ran the host's check value. That is a stated limit of a host that runs
+/// what it tests as the person: only running it as another account, or keeping the key where this account's
+/// processes can't read it, closes it.
 /// </remarks>
 internal sealed class AppSessionStore(string folder, string hostFolder)
 {
@@ -153,24 +159,45 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
     internal static string Check(byte[] key, string kind, string text) => Convert.ToHexStringLower(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(kind + "\n" + text)));
 
     /// <summary>
-    /// This installation's key: made once, at random, and kept in the host's own folder. It is given to no process
-    /// and put in no environment. Throws when the folder can't be made or the key can't be read or written.
+    /// This installation's key: made once, at random, and kept in the host's own folder for this account alone
+    /// (<see cref="AppOwnOnly"/>): the folder and the file each by a list of their own that names nobody else,
+    /// wherever the folder lies. It is given to no process and put in no environment. A file that is there already
+    /// is the key only when nobody but this account (and the system and its administrators, whom nothing keeps
+    /// out) may read it: one that others may read is not taken, is not replaced by itself, and then there is no
+    /// key, so nothing is kept and nothing vouched for until a person has looked. The same holds for a file of
+    /// the right length that was there before the host ever made one. Throws when the folder can't be made, the
+    /// key can't be read or written, or it is not the host's alone (<see cref="IOException"/>, saying which).
     /// </summary>
+    /// <remarks>
+    /// What this does not keep out: code that runs as the same account. The build and the application run as the
+    /// person, are told nothing of this folder, and can still go looking for it and read the key; with it a go
+    /// the host never ran can be given the host's check value. Only a host that runs them as another account, or
+    /// keeps the key where a process of this account can't read it, closes that. So the check value tells a report
+    /// that was passed along and altered from one that wasn't, and what another account on this computer wrote
+    /// from what the host wrote; it is not proof against the candidate's own code.
+    /// </remarks>
     internal byte[] Key()
     {
         lock (gate)
         {
             if (key != null) return key;
-            Files.MakeFolder(Host);
+            AppOwnOnly.MakeFolder(Host);
             var path = Path.Combine(Host, "sessions.key");
             for (var attempt = 0; ; attempt++)
             {
                 try
                 {
-                    if (File.Exists(path) && File.ReadAllBytes(path) is { Length: 32 } kept) return key = kept;
-                    if (File.Exists(path)) throw new IOException($"{path} is not this installation's key: it is not 32 bytes. It is not replaced by itself, because everything kept under it would stop counting.");
+                    if (File.Exists(path))
+                    {
+                        if (AppOwnOnly.Others(path) is { } others)
+                            throw new IOException($"{path} is not taken for this installation's key: {others}. A key others can read vouches for nothing. It is not replaced by itself, because everything kept under it would stop counting: look at who made it, and remove it or keep it for this account alone.");
+                        if (File.ReadAllBytes(path) is { Length: 32 } kept) return key = kept;
+                        throw new IOException($"{path} is not this installation's key: it is not 32 bytes. It is not replaced by itself, because everything kept under it would stop counting.");
+                    }
                     var made = RandomNumberGenerator.GetBytes(32);
-                    using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None)) file.Write(made);
+                    AppOwnOnly.WriteNew(path, made);
+                    // The count of goes begins with the key: from then on an installation with a key and no count has lost its count.
+                    Counted(count => { if (!File.Exists(count)) WriteCount(count, 0); return 0; });
                     return key = made;
                 }
                 catch (IOException) when (attempt < 5) { Thread.Sleep(20); }   // another window is writing it this moment: read what it wrote
@@ -178,40 +205,90 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
         }
     }
 
-    /// <summary>
-    /// The host's count of the goes it has started, one more each time: a later go has a greater number, in this
-    /// window, in another window of the same installation and after a restart. Kept in the host's own folder and
-    /// read and written with the file held by nobody else. A count that can't be read as a number is begun again
-    /// from the clock, which is past any count. Throws when the file can't be had or written.
-    /// </summary>
-    internal long NextGo()
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> Given = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+    private string CountFile => Path.Combine(Host, "goes.count");
+
+    /// <summary>Does <paramref name="with"/> the count's file while no other window of the installation has its turn: the turn is a file beside it, held by one at a time.</summary>
+    private long Counted(Func<string, long> with)
     {
-        lock (gate)
+        AppOwnOnly.MakeFolder(Host);
+        for (var attempt = 0; ; attempt++)
         {
-            Files.MakeFolder(Host);
-            var path = Path.Combine(Host, "goes.count");
-            for (var attempt = 0; ; attempt++)
-            {
-                try
-                {
-                    using var file = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-                    var kept = new byte[Math.Min(file.Length, 32)];
-                    file.ReadExactly(kept);
-                    var next = file.Length == 0 ? 1
-                        : long.TryParse(Encoding.ASCII.GetString(kept), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var count) && count < long.MaxValue ? count + 1
-                        : DateTime.UtcNow.Ticks;
-                    file.SetLength(0);
-                    file.Write(Encoding.ASCII.GetBytes(next.ToString(System.Globalization.CultureInfo.InvariantCulture)));
-                    file.Flush(flushToDisk: true);
-                    return next;
-                }
-                catch (IOException) when (attempt < 100) { Thread.Sleep(20); }   // another window is counting this moment
-            }
+            FileStream turn;
+            try { turn = new FileStream(CountFile + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) when (attempt < 500) { Thread.Sleep(10); continue; }   // another window is counting this moment
+            using (turn) return with(CountFile);
         }
     }
 
-    private static void WriteWhole(string path, string text)
+    /// <summary>Writes the count whole under another name, has it on the disk, and moves it into place: at no moment is the count's file there and empty or half written.</summary>
+    private static void WriteCount(string path, long count)
     {
+        var next = path + "." + Guid.NewGuid().ToString("N")[..8] + ".new";
+        try
+        {
+            using (var file = new FileStream(next, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                file.Write(Encoding.ASCII.GetBytes(count.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                file.Flush(flushToDisk: true);
+            }
+            File.Move(next, path, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(next); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            throw;
+        }
+    }
+
+    /// <summary>Whether this installation has been used before: it has a key, a record, or something set aside.</summary>
+    private bool Used()
+    {
+        if (File.Exists(Path.Combine(Host, "sessions.key"))) return true;
+        foreach (var folder in new[] { Kept, Aside })
+            if (Directory.Exists(folder) && Directory.EnumerateFileSystemEntries(folder).Any()) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// The host's count of the goes it has started, one more each time: a later go has a greater number, in this
+    /// window, in another window of the same installation and after a restart. Kept in the host's own folder, read
+    /// and written by one window at a time, and written whole under another name and moved into place, so a
+    /// LlamaTree that ends while counting leaves the count as it was or as it is to be, never empty. It never goes
+    /// backwards by itself: a count that can't be read as a number, or that is empty or gone on an installation
+    /// that has been used (it has a key, a record or something set aside; the count is made with the key), is
+    /// begun again from the clock, which is past any count; only an installation with nothing in it begins at
+    /// one. And no window gives a number that is not greater than the last it gave. Throws when the file can't be
+    /// had or written.
+    /// </summary>
+    /// <remarks>
+    /// What stays open: a count lost twice, with this computer's clock set back in between past the first loss,
+    /// begins again below what was given before, in a LlamaTree started since (one still running remembers).
+    /// </remarks>
+    internal long NextGo()
+    {
+        lock (gate)
+            return Counted(path =>
+            {
+                long? kept = null;
+                var there = File.Exists(path);
+                if (there)
+                {
+                    var text = new FileInfo(path).Length <= 32 ? File.ReadAllText(path, Encoding.ASCII) : "";
+                    if (long.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var count) && count < long.MaxValue) kept = count;
+                }
+                var next = kept is { } before ? before + 1 : there || Used() ? DateTime.UtcNow.Ticks : 1;
+                if (Given.TryGetValue(path, out var last) && next <= last) next = last + 1;
+                WriteCount(path, next);
+                Given[path] = next;
+                return next;
+            });
+    }
+
+    private void WriteWhole(string path, string text)
+    {
+        AppOwnOnly.MakeFolder(Host);   // this account's alone, by a list of its own; what is made under it takes who may use it from there
         Files.MakeFolder(Path.GetDirectoryName(path)!);
         var next = path + "." + Guid.NewGuid().ToString("N")[..8] + ".new";
         File.WriteAllText(next, text, new UTF8Encoding(false));
@@ -221,7 +298,7 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
     /// <summary>Keeps <paramref name="record"/>, with the host's check value on it.</summary>
     public void Write(AppSessionRecord record)
     {
-        var mine = Key();
+        var mine = Key();   // which makes the host's folder this account's alone before anything is kept in it
         WriteWhole(RecordOf(record.SessionId), record.ToText(mine));
     }
 
@@ -302,5 +379,96 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
         if (!File.Exists(path)) return false;
         File.Delete(path);
         return true;
+    }
+}
+
+/// <summary>
+/// Keeping a folder or a file of the host's for this account alone, said to the system outright and not left to
+/// where the folder happens to lie. On Windows a folder under the account's own is usually kept from other people
+/// by what it inherits, and not always: what it inherits is whatever was set above it (on some computers a group
+/// that other programs run as may read there). So the host's folder and its key each carry a list of their own,
+/// with nothing inherited, that names this account and nobody else. On macOS and Linux it is the mode: the folder
+/// for its owner alone (0700), the file too (0600).
+/// </summary>
+internal static class AppOwnOnly
+{
+    private const UnixFileMode Folder = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, Kept = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+    /// <summary>The folder, made if it isn't there, and this account's alone from now on, whatever it was: what is made in it afterwards takes that from it.</summary>
+    public static void MakeFolder(string folder)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            if (!Directory.Exists(folder)) Directory.CreateDirectory(folder, Folder);
+            else if (File.GetUnixFileMode(folder) != Folder) File.SetUnixFileMode(folder, Folder);
+            return;
+        }
+        var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
+        var info = new DirectoryInfo(folder);
+        if (info.Exists)
+        {
+            var now = info.GetAccessControl();
+            var rules = now.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Cast<System.Security.AccessControl.FileSystemAccessRule>().ToList();
+            if (now.AreAccessRulesProtected && rules.Count > 0 && rules.All(r => r.IdentityReference.Equals(me) && r.AccessControlType == System.Security.AccessControl.AccessControlType.Allow)) return;
+        }
+        var mine = new System.Security.AccessControl.DirectorySecurity();
+        mine.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        mine.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(me, System.Security.AccessControl.FileSystemRights.FullControl,
+            System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit, System.Security.AccessControl.PropagationFlags.None,
+            System.Security.AccessControl.AccessControlType.Allow));
+        if (info.Exists) info.SetAccessControl(mine);
+        else
+        {
+            if (info.Parent is { Exists: false } above) above.Create();
+            System.IO.FileSystemAclExtensions.Create(info, mine);
+        }
+    }
+
+    /// <summary>Makes <paramref name="file"/>, which must not be there, holding <paramref name="bytes"/>, this account's alone from the moment it exists.</summary>
+    public static void WriteNew(string file, byte[] bytes)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            using var made = new FileStream(file, new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, UnixCreateMode = Kept });
+            made.Write(bytes);
+            made.Flush(flushToDisk: true);
+            return;
+        }
+        var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
+        var mine = new System.Security.AccessControl.FileSecurity();
+        mine.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        mine.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(me, System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+        using var stream = System.IO.FileSystemAclExtensions.Create(new FileInfo(file), FileMode.CreateNew, System.Security.AccessControl.FileSystemRights.Write | System.Security.AccessControl.FileSystemRights.Read,
+            FileShare.None, 4096, FileOptions.None, mine);
+        stream.Write(bytes);
+        stream.Flush(flushToDisk: true);
+    }
+
+    /// <summary>
+    /// Who else than this account may read <paramref name="file"/>, in words; null when nobody may. The system
+    /// itself and this computer's administrators are not counted: nothing a file says keeps them out. Everyone
+    /// else who is allowed to read it counts, whether the file says so itself or takes it from the folder above.
+    /// On macOS and Linux: anything its mode gives its group or everyone.
+    /// </summary>
+    public static string? Others(string file)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            var mode = File.GetUnixFileMode(file);
+            return (mode & ~Kept) == 0 ? null : $"its mode ({mode}) lets others than its owner use it";
+        }
+        var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
+        var (system, administrators) = (new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null), new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null));
+        const System.Security.AccessControl.FileSystemRights reads = System.Security.AccessControl.FileSystemRights.ReadData;
+        var others = new FileInfo(file).GetAccessControl().GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)).Cast<System.Security.AccessControl.FileSystemAccessRule>()
+            .Where(r => r.AccessControlType == System.Security.AccessControl.AccessControlType.Allow && (r.FileSystemRights & reads) != 0 && !r.IdentityReference.Equals(me) && !r.IdentityReference.Equals(system) && !r.IdentityReference.Equals(administrators))
+            .Select(r => Named(r.IdentityReference)).Distinct(StringComparer.Ordinal).ToList();
+        return others.Count == 0 ? null : $"{string.Join(", ", others)} may read it";
+    }
+
+    private static string Named(System.Security.Principal.IdentityReference who)
+    {
+        try { return OperatingSystem.IsWindows() ? who.Translate(typeof(System.Security.Principal.NTAccount)).Value : who.Value; }
+        catch (Exception ex) when (ex is System.Security.Principal.IdentityNotMappedException or SystemException) { return who.Value; }
     }
 }
