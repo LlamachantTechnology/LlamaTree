@@ -126,7 +126,7 @@ public class EngineeringApplicationSpecSecondReviewTests
         const System.Reflection.BindingFlags all = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
         Assert.All(typeof(AppRunRecord).GetConstructors(all), c => Assert.True(c.IsPrivate, c.ToString()));
         Assert.All(typeof(AppRunRecord).GetProperties(all).Where(p => p.Name != "EqualityContract"), p => Assert.True(p.SetMethod == null || p.SetMethod.IsPrivate, p.Name));
-        Assert.Equal(["Approved", "History", "Identities", "Revision", "Run", "Stage"], typeof(AppRunRecord).GetProperties(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public).Select(p => p.Name).Order());
+        Assert.Equal(["Approved", "History", "Identities", "Revision", "Run", "RunVersion", "Stage"], typeof(AppRunRecord).GetProperties(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public).Select(p => p.Name).Order());
         var byHand = AppRunRecord.None;
         Assert.Equal((AppStage.Implementation, null), (byHand.Stage, byHand.Run));
         Assert.Equal((AppStage.Planning, RunId), (AppRunRecord.Of(Team()).Stage, AppRunRecord.Of(Team()).Run));
@@ -139,8 +139,9 @@ public class EngineeringApplicationSpecSecondReviewTests
         Assert.Equal(["sha256:" + new string('1', 64)], read.Identities.Values);
 
         // So nothing is defined on one person's word with a record made by hand, by anyone.
-        Assert.Equal(AppRefused.SameReviewer, Refused(store.Define(Owner, Booking(), "approval-1", trusted, byHand)));
-        Assert.Equal(AppRefused.SameReviewer, Refused(store.Define(Designer, Booking(), "approval-1", trusted, AppRunRecord.None)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Define(Owner, Booking(), "approval-1", trusted, byHand)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Define(Designer, Booking(), "approval-1", trusted, AppRunRecord.None)));
+        Assert.Contains("read from no run", store.Define(Owner, Booking(), "approval-1", trusted, byHand).Why);
         Assert.Empty(store.Proposals(Owner));
         // And a record read from no run is nothing a change is written against, shown against or kept by, whoever asks.
         Assert.Equal(AppRefused.NotAllowed, Refused(store.Propose(Owner, Booking(), "A reason.", null, record: byHand)));
@@ -156,7 +157,7 @@ public class EngineeringApplicationSpecSecondReviewTests
         Assert.Equal(AppRefused.NotAllowed, Refused(store.Approve(Designer, own.Id, shown, "approval-1", trusted, byHand)));   // a record read from no run approves nothing at all
 #pragma warning disable CS0618   // the call that still says a stage: what it says is not gone by
         Assert.Equal(AppRefused.SameReviewer, Refused(store.Define(Designer, Booking(), "approval-1", trusted, AppStage.Planning, place.Run.Now)));
-        Assert.Equal(AppRefused.SameReviewer, Refused(store.Define(Owner, Booking(), "approval-1", trusted, AppStage.Planning, byHand)));
+        Assert.Equal(AppRefused.NotAllowed, Refused(store.Define(Owner, Booking(), "approval-1", trusted, AppStage.Planning, byHand)));   // nor does a record read from no run define anything
 #pragma warning restore CS0618
         Assert.Null(Assert.Single(store.Proposals(Owner)).Approving);
         // Someone else approves it, and what is kept says the stage the run was at.
@@ -479,7 +480,7 @@ public class EngineeringApplicationSpecSecondReviewTests
         foreach (var exe in new[] { @"C:\tools\python.exe", @"C:\tools\node.exe", "/usr/bin/python3", "/usr/bin/node" })
             foreach (var args in new[]
                      {
-                         new[] { "--eval=1" }, ["--eval", "1"], ["--EVAL=1"], ["--print=1"], ["-e1"], ["-c1"], ["-ic", "x"], ["-i"], ["-m", "http.server"], ["-mhttp.server"], ["-r", "x"], ["-r./x"],
+                         new[] { "--eval=1" }, ["--eval", "1"], ["--EVAL=1"], ["--print=1"], ["-e1"], ["-c1"], ["-ic", "x"], ["-i"], ["-m", "pdb", "{copy}/x.py"], ["-mtimeit"], ["-r", "x"], ["-r./x"],
                          ["-"], ["--require", "x"], ["--require=x"], ["--import", "x"], ["--import=x"], ["--loader=x"], ["-u", "-c", "1", "{copy}/server.py"], ["-W", "ignore", "-e", "1", "{copy}/server.js"],
                      })
                 Assert.Equal((exe, string.Join(" ", args), AppRefused.Shell), (exe, string.Join(" ", args), P(exe, args)));
@@ -493,13 +494,16 @@ public class EngineeringApplicationSpecSecondReviewTests
         // For any program: a file of more arguments, a command run through a build, and a ".." part wherever it stands in an argument.
         foreach (var (args, code) in new[]
                  {
-                     (new[] { "@build.rsp" }, AppRefused.Shell), (["@..\\rsp"], AppRefused.Shell), (["build", "@{copy}/x.rsp"], AppRefused.Shell),
+                     (new[] { "@build.rsp" }, AppRefused.Shell), (["@..\\rsp"], AppRefused.LaunchTarget), (["build", "@{copy}/x.rsp"], AppRefused.Shell),
                      (["build", "-t:Exec", "-p:Command=calc"], AppRefused.Shell), (["msbuild", "/t:exec"], AppRefused.Shell), (["build", "-p:Command=calc"], AppRefused.Shell), (["build", "-property:command=calc"], AppRefused.Shell),
                      (["-I../outside"], AppRefused.LaunchTarget), (["-o..\\out"], AppRefused.LaunchTarget), (["\"..\\y\""], AppRefused.LaunchTarget), (["x ..\\y"], AppRefused.LaunchTarget), (["--dir=../outside"], AppRefused.LaunchTarget),
                      (["{copy}/../x"], AppRefused.LaunchTarget), (["{copy}/a/.."], AppRefused.LaunchTarget),
                  })
             Assert.Equal((string.Join(" ", args), code), (string.Join(" ", args), P(@"C:\tools\dotnet.exe", args)));
-        Assert.Equal("accepted", P(@"C:\tools\dotnet.exe", "build", "{copy}/Booking.slnx", "-p:Configuration=Release", "-t:Build", "--version=1..2", "a...b"));
+        Assert.Equal("accepted", P(@"C:\tools\dotnet.exe", "build", "{copy}/Booking.slnx", "-p:Configuration=Release", "-t:Build", "-p:Version=1..2"));
+        Assert.Equal("accepted", P(@"C:\tools\app.exe", "--version=1..2", "a...b", "Please wait.."));
+        // A module run as the program is one that serves or runs the copy, by its name; one that runs code from its arguments or stops at a prompt is none.
+        Assert.Equal("accepted", P(@"C:\tools\python.exe", "-m", "http.server", "{port}"));
 
         // A program's name: written in look-alike characters, written with its extension twice, or the name of a device.
         foreach (var (exe, code) in new[]
@@ -605,8 +609,18 @@ public class EngineeringApplicationSpecSecondReviewTests
         Assert.Contains("steps.a.label", said.Why);
         Assert.Contains("U+202E", said.Why);
         Assert.DoesNotContain("\u202E", said.Why, StringComparison.Ordinal);
-        // A space that only looks like the ordinary one, a break of a line that is not the ordinary one, and a control character: refused nowhere by this, and written out wherever the text is shown.
-        foreach (var blank in new[] { "\u00A0", "\u2003", "\u2009", "\u202F", "\u205F", "\u3000", "\u1680", "\u2028", "\u2029", "\u001B", "\b" })
+        // A control character is refused wherever it stands, a value that is sent among them (only a tab and the two ends of a line are text there), and written out where it is shown.
+        foreach (var control in new[] { "\u001B", "\b", "\u007F", "\u0001", "\u001F" })
+        {
+            var number = ((int)control[0]).ToString("X4");
+            Assert.Equal((number, "U+" + number), (number, AppText.Hidden("a" + control + "b")));
+            Assert.Equal((number, "U+" + number), (number, AppText.Hidden("a" + control + "b", sent: true)));
+            Assert.Equal((number, "a\\u" + number + "b"), (number, AppText.Shown("a" + control + "b")));
+            Assert.Equal((number, true, true), (number, Code(Labelled("Na" + control + "me", "x")) != null, AppActions.Read(Booking(n => Step(n)["body"]!["note"] = "a" + control + "b")).Value == null));
+        }
+        Assert.Equal((null, null, null), (AppText.Hidden("a\tb\r\nc", sent: true), AppActions.Read(Booking(n => Step(n)["body"]!["note"] = "a\tb\r\nc")).Code, AppActions.Read(Booking(n => Step(n)["body"]!["note"] = "a\tb\r\nc")).Why));
+        // A space that only looks like the ordinary one, and a break of a line that is not the ordinary one: refused nowhere by this, and written out wherever the text is shown.
+        foreach (var blank in new[] { "\u00A0", "\u2003", "\u2009", "\u202F", "\u205F", "\u3000", "\u1680", "\u2028", "\u2029" })
         {
             var number = ((int)blank[0]).ToString("X4");
             Assert.Equal((number, null), (number, AppText.Hidden("a" + blank + "b")));

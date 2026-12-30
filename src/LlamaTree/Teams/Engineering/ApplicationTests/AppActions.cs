@@ -287,6 +287,14 @@ internal static partial class AppSecrets
     public static bool Named(string? name) => name != null && Words().Matches(name).Any(w => Secret.Contains(w.Value.ToLowerInvariant()));
 
     /// <summary>What stands where a value is not shown: the first characters of a digest of it, by which two values are told apart.</summary>
+    // SHAPE ONLY (tests first): a view that masks as before, by a digest of the value, with nothing numbered and nothing of its own.
+    public sealed class View
+    {
+        public string Mask(string? text) => Masked(JsonValue.Create(text));
+        public string? Shown(string? json) => AppSecrets.Shown(json);
+        public string Shown(AppSpec spec) => AppSecrets.Shown(spec);
+    }
+
     public static string Masked(JsonNode? value) => $"(not shown: {Canonical.Digest("appMasked", value?.DeepClone())["sha256:".Length..][..8]})";
 
     /// <summary>

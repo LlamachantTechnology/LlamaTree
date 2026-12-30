@@ -342,7 +342,7 @@ public class EngineeringApplicationSpecStoreTests
         Assert.Equal(AppRefused.SameReviewer, Refused(store.Define(Owner, page, "approval-2", trusted, Recorded())));
         Assert.Empty(store.Proposals(Owner));
         var added = Ok(store.Propose(Designer, page, "The page says booked when the service refused.", null));
-        Assert.Equal(AppRefused.SameReviewer, Refused(store.Approve(Designer, added.Id, Shown(store, added, Recorded()), "approval-2", trusted, Recorded())));
+        Assert.Equal(AppRefused.SameReviewer, Refused(store.Approve(AppActor.Of(run.Run, "worker:designer"), added.Id, Shown(store, added, Recorded()), "approval-2", trusted, Recorded())));
         Assert.Equal(AppStage.Implementation, Ok(store.Approve(Owner, added.Id, Shown(store, added, Recorded()), "approval-2", trusted, Recorded())).Kept.Stage);
         Assert.Equal(AppRefused.NotAllowed, Refused(store.Define(Writer, Window().ToJsonString(), "approval-3", trusted, Recorded())));
     }

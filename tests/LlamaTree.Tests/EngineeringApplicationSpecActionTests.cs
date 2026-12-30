@@ -294,16 +294,9 @@ public class EngineeringApplicationSpecActionTests
             (n => Step(n, 1)["expect"]!["script"] = "return true", AppRefused.Script),
             (n => Step(n, 1)["expect"]!["json"]!["count"] = new JsonObject { ["xpath"] = "count(//booking)" }, AppRefused.InspectorExpression),
             (n => Step(n, 1)["expect"]!["json"]!["count"] = new JsonObject { ["eval"] = "x > 0" }, AppRefused.InspectorExpression),
-            // something to be filled in later that nothing declared
-            (n => Step(n, 0)["body"]!["start"] = "{{start}}", AppRefused.UndeclaredSubstitution),
-            (n => Step(n, 0)["body"]!["start"] = "${START}", AppRefused.UndeclaredSubstitution),
-            (n => Step(n, 0)["body"]!["start"] = "%START%", AppRefused.UndeclaredSubstitution),
-            (n => Step(n, 0)["body"]!["start"] = "$(date)", AppRefused.UndeclaredSubstitution),
-            (n => Step(n, 0)["body"]!["${KEY}"] = 1, AppRefused.UndeclaredSubstitution),
-            (n => Step(n, 0)["body"]!["nested"] = new JsonArray(new JsonObject { ["deep"] = "{{x}}" }), AppRefused.UndeclaredSubstitution),
-            (n => Step(n, 0)["expect"]!["json"]!["code"] = "{{code}}", AppRefused.UndeclaredSubstitution),
-            (n => Step(n, 0)["expect"]!["json"]!["code"] = "%CODE%", AppRefused.UndeclaredSubstitution),
-            (n => Step(n, 1)["path"] = "/bookings/${id}", AppRefused.UndeclaredSubstitution));
+            // something to be filled in later that nothing declared, where something is filled in: a path
+            (n => Step(n, 1)["path"] = "/bookings/${id}", AppRefused.UndeclaredSubstitution),
+            (n => Step(n, 1)["path"] = "/bookings/{id}", AppRefused.UndeclaredSubstitution));
 
         Table(Page,
             (n => Step(n, 4)["selector"] = "button.book", AppRefused.InspectorExpression),
@@ -317,18 +310,35 @@ public class EngineeringApplicationSpecActionTests
             (n => Step(n, 0)["path"] = "file:///etc/passwd", AppRefused.ExternalUrl),
             (n => Step(n, 4)["expect"]!["visible"]![0]!["selector"] = "[role=status]", AppRefused.InspectorExpression),
             (n => Step(n, 4)["expect"]!["visible"]![0]!["xpath"] = "//*[@role='status']", AppRefused.InspectorExpression),
-            (n => Step(n, 4)["expect"]!["screenshot"] = "matches", AppRefused.UnknownExpectation),   // a picture decides nothing
-            (n => Step(n, 1)["value"] = "{{start}}", AppRefused.UndeclaredSubstitution),
-            (n => Step(n, 1)["value"] = "%USERNAME%", AppRefused.UndeclaredSubstitution),
-            (n => Step(n, 1)["label"] = "${label}", AppRefused.UndeclaredSubstitution));
+            (n => Step(n, 4)["expect"]!["screenshot"] = "matches", AppRefused.UnknownExpectation));   // a picture decides nothing
 
         Table(Window,
             (n => Step(n, 1)["xpath"] = "//Button[@Name='Book']", AppRefused.InspectorExpression),
             (n => Step(n, 1)["selector"] = "Button", AppRefused.InspectorExpression),
             (n => Step(n, 1)["command"] = "taskkill /im Booking.Desktop.exe", AppRefused.Shell),
             (n => Step(n, 1)["script"] = "SendKeys '^a'", AppRefused.Script),
-            (n => Step(n, 0)["value"] = "%APPDATA%", AppRefused.UndeclaredSubstitution),
             (n => Step(n, 1)["expect"]!["eval"] = "Result.Text == 'overlap'", AppRefused.InspectorExpression));
+
+        // A value is the text it is. Nothing fills anything in inside a value that is sent, typed or expected, so what only looks like something
+        // to be filled in is what the application is given and what it is expected to answer: a template, a date format, JSON in a string, an encoded text.
+        foreach (var text in new[] { "{{start}}", "Hello {{name}}", "${START}", "%START%", "$(date)", "%Y%m%d", "/caf%C3%A9", "%E2%9C%93", "{\"a\":{\"b\":1}}", "100% of 5% is", "a{b{c:d}}", "{id}", "cost: $(5)" })
+        {
+            Assert.Equal((text, null), (text, Code(Http(n => Step(n, 0)["body"]!["start"] = text))));
+            Assert.Equal((text, null), (text, Code(Http(n => Step(n, 0)["body"]!["nested"] = new JsonArray(new JsonObject { ["deep"] = text })))));
+            Assert.Equal((text, null), (text, Code(Http(n => Step(n, 0)["expect"]!["json"]!["code"] = text))));
+            var (page, window) = (Page(), Window());
+            Step(page, 1)["value"] = text;
+            Step(window, 0)["value"] = text;
+            Assert.Equal((text, null, null), (text, Code(page), Code(window)));
+            // And it is kept as it was written.
+            Assert.Equal(text, (string?)JsonNode.Parse(Ok(AppActions.Read(Http(n => Step(n, 0)["body"]!["start"] = text).ToJsonString())).Steps[0].Arguments)!["body"]!["start"]);
+        }
+        Assert.Null(Code(Http(n => Step(n, 0)["body"]!["${KEY}"] = 1)));
+        var labelled = Page();
+        Step(labelled, 1)["label"] = "${label}";
+        Assert.Null(Code(labelled));
+        // Where something is filled in: a whole "{name}" as one part of a path, which an earlier step kept (and, in a profile's command, the host's own names).
+        Assert.Null(Code(Http(n => { Step(n, 0)["capture"] = new JsonObject { ["id"] = "id" }; Step(n, 1)["path"] = "/bookings/{id}"; Step(n, 1)["expect"]!["json"] = new JsonObject { ["id"] = new JsonObject { ["captured"] = "id" } }; })));
 
         // And the scenario itself has nowhere to say any of them: the strict reader knows no such property.
         foreach (var name in new[] { "command", "script", "sql", "url", "judge", "driverPath", "environment" })

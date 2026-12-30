@@ -79,10 +79,6 @@ public class EngineeringApplicationSpecProfileTests
             (c => Profile(c)["sql"] = "insert into bookings values (1)", AppRefused.Sql),
             (c => c["fixtures"]![0]!["sql"] = "insert into bookings values (1)", AppRefused.Sql),
             (c => Profile(c)["url"] = "https://example.invalid/app", AppRefused.ExternalUrl),
-            (c => Launch(c)["arguments"]![1] = "${STORE}", AppRefused.UndeclaredSubstitution),
-            (c => Launch(c)["arguments"]![1] = "%TEMP%", AppRefused.UndeclaredSubstitution),
-            (c => Launch(c)["arguments"]![1] = "{{store}}", AppRefused.UndeclaredSubstitution),
-            (c => Launch(c)["arguments"]![1] = "$(pwd)", AppRefused.UndeclaredSubstitution),
             (c => Launch(c)["arguments"]![1] = "{home}", AppRefused.UndeclaredSubstitution),                                // not something the host fills in
             (c => Launch(c)["arguments"]![1] = "{scenario}", AppRefused.UndeclaredSubstitution),
             (c => Launch(c)["executable"] = "{store}/app", AppRefused.LaunchTarget),                                        // only the copy holds what is built
@@ -102,7 +98,7 @@ public class EngineeringApplicationSpecProfileTests
             (c => Launch(c)["executable"] = @"C:\tools\start.ps1", AppRefused.Shell),                                       // a script for one
             (c => { Launch(c)["executable"] = "{copy}/tools/run.py"; Launch(c)["digest"] = null; }, AppRefused.Shell),
             (c => Launch(c)["arguments"]!.AsArray().Add("{copy}/{nothing}"), AppRefused.UndeclaredSubstitution),            // beside what the host does fill in
-            (c => Profile(c)["build"]!["arguments"]!.AsArray().Add("%USERPROFILE%"), AppRefused.UndeclaredSubstitution),    // in what builds it as in what starts it
+            (c => Profile(c)["build"]!["arguments"]!.AsArray().Add("{out}"), AppRefused.UndeclaredSubstitution),            // in what builds it as in what starts it
             (c => Profile(c)["build"]!["executable"] = "bash", AppRefused.Shell),
         };
         // The control, without which a refusal above could be of the catalog and not of the change: unchanged, and with each of the host's own names in an argument, it is read.
@@ -113,6 +109,14 @@ public class EngineeringApplicationSpecProfileTests
             var catalog = Catalog();
             change(catalog);
             Assert.Equal((i, code), (i, Refused(AppTrusted.Read(catalog.ToJsonString()))));
+        }
+        // What is filled in is a whole {name} of the host's and nothing else. No shell reads an argument, so what only looks like something a shell
+        // or a template would fill in is the text it is and reaches the program as written: it is not refused, and it is not filled in.
+        foreach (var text in new[] { "${STORE}", "%TEMP%", "{{store}}", "$(pwd)", "{\"a\":1}", "{0}: {1}", "%Y%m%d", "@team", "Please wait..", "1..5" })
+        {
+            var read = Trusted(c => Launch(c)["arguments"]!.AsArray().Add(text));
+            var filled = Ok(read.Profiles[0].Launch.With(AppPlaceholder.All.ToDictionary(p => p, p => "v-" + p)));
+            Assert.Equal(text, filled.Arguments[^1]);
         }
         // A full path may have spaces in it: it is one program all the same.
         Trusted(c => Launch(c)["executable"] = @"C:\Program Files\dotnet\dotnet.exe");

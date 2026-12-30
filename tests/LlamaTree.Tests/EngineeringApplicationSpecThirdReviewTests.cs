@@ -155,16 +155,20 @@ public class EngineeringApplicationSpecThirdReviewTests
         Assert.Equal([1, 2], again.Restored.Select(k => k.Spec.Version).Order());
         Assert.Equal(2, Ok(store.Use(Host, Name, trusted, place.Run.Now)).Spec.Version);
 
-        // A store made the old way, which was not told its run, takes the first reading of a run as its run's and is then held to it like any other.
-#pragma warning disable CS0618
+        // A store is told its run when it is made, and one that was told none is of no run: nothing it is given afterwards makes it one's.
         using var older = new Place();
-        var untold = new AppScenarioStore(older.RunFolder, AppCollection.Disclosed, []);
-#pragma warning restore CS0618
-        Assert.Null(untold.Run);
-        Assert.Equal(AppRefused.NotAllowed, Refused(untold.Current(Host, AppRunRecord.None)));
-        Assert.Empty(Ok(untold.Current(Host, older.Run.Now)));
-        Assert.Equal(RunId, untold.Run);
-        Assert.Equal(AppRefused.NotAllowed, Refused(untold.Current(AppActor.ByHost(elsewhere, "a test"), AppRunRecord.Of(elsewhere))));
+        foreach (var none in new string?[] { null, "", " ", "\0", "run\u200B1", "run\n1" })
+        {
+            var untold = new AppScenarioStore(older.RunFolder, none!, AppCollection.Disclosed, []);
+            Assert.Equal(AppRefused.NotAllowed, Refused(untold.Current(Host, older.Run.Now)));
+            Assert.Contains("not told which run", untold.Current(Host, older.Run.Now).Why);
+            Assert.Equal(AppRefused.NotAllowed, Refused(untold.Current(Host, AppRunRecord.None)));
+            Assert.Equal(AppRefused.NotAllowed, Refused(untold.Latest(Owner)));
+            Assert.Equal(AppRefused.NotAllowed, Refused(untold.Propose(Owner, Page().ToJsonString(), "A page.", null)));
+            Assert.Equal(AppRefused.NotAllowed, Refused(untold.Reconcile(Owner, older.Run.Now)));
+            Assert.Equal(AppRefused.NotAllowed, Refused(untold.Current(Host, older.Run.Now)));
+        }
+        Assert.False(Directory.Exists(Path.Combine(older.RunFolder, "scenarios")));
 
         static (string, string?, string?) Said<T>(string call, AppOutcome<T> outcome) where T : class => (call, outcome.Value == null ? outcome.Code : "done", outcome.Why);
     }
@@ -264,16 +268,18 @@ public class EngineeringApplicationSpecThirdReviewTests
         var secret = new (string What, Action<JsonObject> Change, string[] Hidden)[]
         {
             ("a password", n => Step(n)["body"] = new JsonObject { ["user"] = "ada", ["password"] = "hunter2" }, ["hunter2"]),
-            ("a password under a short name", n => Step(n)["body"] = new JsonObject { ["pass"] = "letmein-now", ["pwd"] = "letmein-too" }, ["letmein-now", "letmein-too"]),
-            ("a password that is a number", n => Step(n)["body"] = new JsonObject { ["password"] = 49214921 }, ["49214921"]),
+            ("a password under a short name", n => Step(n)["body"] = new JsonObject { ["passwd"] = "letmein-now", ["pwd"] = "letmein-too", ["pin"] = "4921-pin", ["otp"] = "otp-123456" }, ["letmein-now", "letmein-too", "4921-pin", "otp-123456"]),
             ("a name and a password in one text", n => Step(n)["body"] = new JsonObject { ["credentials"] = "admin:hunter2" }, ["admin:hunter2", "hunter2"]),
-            ("everything under a name that says so", n => Step(n)["body"] = new JsonObject { ["auth"] = new JsonObject { ["user"] = "admin", ["key"] = "s3cr3t-k3y", ["more"] = new JsonArray("in-a-list") } }, ["s3cr3t-k3y", "admin", "in-a-list"]),
+            ("everything under a name that says so", n => Step(n)["body"] = new JsonObject { ["credentials"] = new JsonObject { ["user"] = "admin", ["key"] = "s3cr3t-k3y", ["more"] = new JsonArray("in-a-list") } }, ["s3cr3t-k3y", "admin", "in-a-list"]),
             ("a name and its value as two items of a list", n => Step(n)["body"] = new JsonObject { ["pair"] = new JsonArray("password", "hunter2") }, ["hunter2"]),
-            ("names written every way", n => Step(n)["body"] = new JsonObject { ["apiKey"] = "v-apikey-1", ["API_KEY"] = "v-apikey-2", ["access-token"] = "v-token-3", ["clientSecret"] = "v-secret-4", ["X-Auth"] = "v-auth-5", ["newPassword"] = "v-pass-6" },
-                ["v-apikey-1", "v-apikey-2", "v-token-3", "v-secret-4", "v-auth-5", "v-pass-6"]),
+            ("a name and its value as two members of one thing", n => Step(n)["body"] = new JsonObject { ["fields"] = new JsonArray(new JsonObject { ["name"] = "password", ["value"] = "hunter2" }, new JsonObject { ["key"] = "apiKey", ["val"] = "pair-key-2" }) }, ["hunter2", "pair-key-2"]),
+            ("a form in one text, the secret first and later", n => Step(n)["body"] = new JsonObject { ["form"] = "password=hunter2&user=ada&token=form-tok-3" }, ["hunter2", "form-tok-3"]),
+            ("names written every way", n => Step(n)["body"] = new JsonObject { ["apiKey"] = "v-apikey-1", ["API_KEY"] = "v-apikey-2", ["access-token"] = "v-token-3", ["clientSecret"] = "v-secret-4", ["X-Session-Id"] = "v-sess-5", ["newPassword"] = "v-pass-6",
+                    ["accesstoken"] = "v-token-7", ["refresh_token"] = "v-token-8", ["idToken"] = "v-token-9", ["jwt"] = "v-jwt-10", ["privateKey"] = "v-key-11", ["passwords"] = new JsonArray("v-pass-12"), ["passwordConfirm"] = "v-pass-13", ["sessionId"] = "v-sess-14" },
+                ["v-apikey-1", "v-apikey-2", "v-token-3", "v-secret-4", "v-sess-5", "v-pass-6", "v-token-7", "v-token-8", "v-token-9", "v-jwt-10", "v-key-11", "v-pass-12", "v-pass-13", "v-sess-14"]),
             ("a key in a path's query", n => Step(n, 1)["path"] = "/bookings?api_key=abcd1234efgh&limit=5", ["abcd1234efgh"]),
-            ("a token and a signature in a path's query", n => Step(n, 1)["path"] = "/bookings?limit=5&access_token=abcd1234efgh&sig=zyxw9876", ["abcd1234efgh", "zyxw9876"]),
-            ("an expected header that authorises", n => Step(n)["expect"]!["headers"] = new JsonObject { ["Authorization"] = "Bearer abcdefgh12345678", ["X-Api-Key"] = "abcd1234", ["Set-Cookie"] = "sid=zz99yy88" }, ["abcdefgh12345678", "abcd1234", "zz99yy88"]),
+            ("a token later in a path's query", n => Step(n, 1)["path"] = "/bookings?limit=5&access_token=abcd1234efgh&sessionid=zyxw9876", ["abcd1234efgh", "zyxw9876"]),
+            ("an expected header that authorises", n => Step(n)["expect"]!["headers"] = new JsonObject { ["Authorization"] = "Bearer abcdefgh12345678", ["X-Api-Key"] = "abcd1234", ["Set-Cookie"] = "sid=zz99yy88", ["X-Session-Id"] = "sess-9-header" }, ["abcdefgh12345678", "abcd1234", "zz99yy88", "sess-9-header"]),
             ("an expected value", n => Step(n)["expect"]!["json"] = new JsonObject { ["code"] = "overlap", ["token"] = new JsonObject { ["equals"] = "tok-expected-1" } }, ["tok-expected-1"]),
         };
         foreach (var (what, change, hidden) in secret)
@@ -282,7 +288,7 @@ public class EngineeringApplicationSpecThirdReviewTests
             var preview = Ok(store.Diff(Owner, asked.Id, trusted, place.Run.Now));
             var seen = Seen(preview);
             Assert.All(hidden, h => Assert.False(seen.Contains(h, StringComparison.Ordinal), $"{what}: \"{h}\" is shown in\n{seen}"));
-            Assert.Contains("(not shown: ", seen);
+            Assert.Contains("(not shown #1)", seen);
             // The whole scenario as it is shown, too; and what is kept is the scenario itself.
             var whole = AppSecrets.Shown(preview.Spec);
             Assert.All(hidden, h => Assert.False(whole.Contains(h, StringComparison.Ordinal), $"{what}: \"{h}\" is shown in\n{whole}"));
@@ -291,14 +297,45 @@ public class EngineeringApplicationSpecThirdReviewTests
             Assert.All(preview.Changes.Where(c => c.Where.StartsWith("steps.", StringComparison.Ordinal)), c => Assert.NotNull(JsonNode.Parse(c.After!)));
             Ok(store.Reject(Owner, asked.Id));
         }
-        // An approver who is shown two changes sees that the two values differ, and that one value is the same value, without reading either.
-        string Shown(string password) => AppSecrets.Shown(JsonSerializer.Serialize(new { body = new { user = "ada", password } }))!;
-        Assert.NotEqual(Shown("hunter2"), Shown("hunter3"));
-        Assert.Equal(Shown("hunter2"), Shown("hunter2"));
-        Assert.Contains("\"user\":\"ada\"", Shown("hunter2"));
-        Assert.Matches(@"""password"":""\(not shown: [0-9a-f]{8}\)""", Shown("hunter2"));
+        // An approver who is shown a change sees, within what is shown, that two values differ and that one value is the same value, without reading either:
+        // a value that is not shown has a number, the same wherever that value stands in the one view.
+        string Shown(string password, AppSecrets.View? view = null) => (view ?? new AppSecrets.View()).Shown(JsonSerializer.Serialize(new { body = new { user = "ada", password } }))!;
+        var one = new AppSecrets.View();
+        Assert.Equal(("""{"body":{"password":"(not shown #1)","user":"ada"}}""", """{"body":{"password":"(not shown #2)","user":"ada"}}""", """{"body":{"password":"(not shown #1)","user":"ada"}}"""),
+            (Shown("hunter2", one), Shown("hunter3", one), Shown("hunter2", one)));
+        // And nothing of the value is in the mask: outside that view, two values are shown alike, so a mask can't be tried against a guess.
+        Assert.Equal(Shown("hunter2"), Shown("hunter3"));
+        Assert.Equal("(not shown #1)", new AppSecrets.View().Mask("anything at all"));
+        // The same in a change as the store shows it: what a step sent before and what it sends now are one view, so an unchanged password is seen to be unchanged.
+        using (var changed = new Place())
+        {
+            var kept = Defined(changed.Store(), changed.Run, Booking(n => Step(n)["body"] = new JsonObject { ["user"] = "ada", ["password"] = "hunter2", ["pin"] = "4921" })).Kept;
+            var next = Ok(changed.Store().Propose(Writer, Booking(n => { n["version"] = 2; Step(n)["body"] = new JsonObject { ["user"] = "bob", ["password"] = "hunter2", ["pin"] = "1294" }; }), "Another user.", kept.Spec.Digest, record: changed.Run.Now));
+            var body = Assert.Single(Ok(changed.Store().Diff(Owner, next.Id, trusted, changed.Run.Now)).Changes, c => c.Where.EndsWith(".given", StringComparison.Ordinal));
+            var (before, after) = (JsonNode.Parse(body.Before!)!["body"]!, JsonNode.Parse(body.After!)!["body"]!);
+            Assert.Equal((string?)before["password"], (string?)after["password"]);
+            Assert.NotEqual((string?)before["pin"], (string?)after["pin"]);
+            Assert.DoesNotContain("hunter2", body.Before + body.After);
+        }
+
+        // Only a text is masked: a number, true, false and null say nothing a person can't be shown, and a matcher says what it is.
+        Assert.Equal("""{"json":{"authorizationStatus":"denied","key":"colour","pass":true,"password":null,"pin":4921,"sortKey":"name","token":{"type":"string"},"tokenCount":5},"status":200}""",
+            AppSecrets.Shown("""{"json":{"tokenCount":5,"pass":true,"sortKey":"name","authorizationStatus":"denied","key":"colour","pin":4921,"password":null,"token":{"type":"string"}},"status":200}"""));
+        // Nothing that decides where a request goes is masked: a path is shown whole, a query's value is masked up to the next "&" and never across a "/".
+        Assert.Equal("""{"path":"/a;token=abcd1234/b"}""", AppSecrets.Shown("""{"path":"/a;token=abcd1234/b"}"""));
+        Assert.Equal("""{"path":"/reset/abcd1234efgh/next"}""", AppSecrets.Shown("""{"path":"/reset/abcd1234efgh/next"}"""));
+        Assert.Equal("""{"path":"/login?password=(not shown #1)&x=1"}""", AppSecrets.Shown("""{"path":"/login?password=hun;ter2&x=1"}"""));
+        Assert.Equal("""{"path":"/login?x=1&token=(not shown #1)/admin/delete"}""", AppSecrets.Shown("""{"path":"/login?x=1&token=abcd/admin/delete"}"""));
+        Assert.Equal("""{"path":"/login?limit=5&sort=name"}""", AppSecrets.Shown("""{"path":"/login?limit=5&sort=name"}"""));
+        // The names, by one rule: the whole name, written any way, against a list; not any word that happens to be in it.
+        Assert.All(new[] { "password", "Password", "new_password", "newpassword", "passwordConfirm", "passwd", "pwd", "passcode", "pin", "loginPin", "otp", "secret", "clientSecret", "client_secret", "token", "tokens", "accessToken", "ACCESSTOKEN",
+            "refresh-token", "idToken", "jwt", "apikey", "API_KEY", "X-Api-Key", "authorization", "Proxy-Authorization", "cookie", "Set-Cookie", "session", "sessionId", "X-Session-Id", "credential", "credentials", "privateKey", "txtPassword", "PasswordBox" },
+            name => Assert.True(AppSecrets.Named(name), name));
+        Assert.All(new[] { "tokenCount", "sortKey", "pass", "passRate", "authorizationStatus", "key", "keyboard", "monkey", "bypass", "passport", "author", "cookieBanner", "spin", "pinned", "sessions-open", "primaryKey", "secretary", "user", "" },
+            name => Assert.False(AppSecrets.Named(name), name));
 
         // What a matcher says of a value without saying it is shown; a name that only holds such a word inside another is no secret's; and the key that is pressed is a key.
+        // (What is still not seen is said in the remarks of AppSecrets: a name in another language, a secret under a name that says nothing, one inside a longer text.)
         Assert.Contains("\"type\":\"string\"", AppSecrets.Shown("""{"json":{"token":{"type":"string"}},"status":200}"""));
         Assert.Equal("""{"body":{"bypass":"b","keyboard":"a","monkey":"c","passport":"d"}}""", AppSecrets.Shown("""{"body":{"keyboard":"a","bypass":"b","monkey":"c","passport":"d"}}"""));
         var page = AppSecrets.Shown(Ok(AppActions.Read(Page().ToJsonString())));
@@ -315,7 +352,7 @@ public class EngineeringApplicationSpecThirdReviewTests
         Assert.DoesNotContain("tok-typed-9", typedShown);
         Assert.Contains("Password", typedShown);
         // And in a window, the value a control by such a name is expected to hold.
-        Assert.DoesNotContain("hunter2", AppSecrets.Shown("""{"values":{"PasswordBox":"hunter2","UserBox":"ada"}}"""));
+        Assert.Equal("""{"values":{"PasswordBox":"(not shown #1)","UserBox":"ada"}}""", AppSecrets.Shown("""{"values":{"PasswordBox":"hunter2","UserBox":"ada"}}"""));
         Assert.Contains("ada", AppSecrets.Shown("""{"values":{"PasswordBox":"hunter2","UserBox":"ada"}}"""));
         // What a refusal says of a change it will not approve shows no value either.
         var weaker = Ok(store.Propose(Writer, Booking(n => { n["version"] = 2; Step(n)["body"] = new JsonObject { ["password"] = "hunter2" }; }), "A sign-in.", first.Spec.Digest, record: place.Run.Now));
@@ -462,7 +499,9 @@ public class EngineeringApplicationSpecThirdReviewTests
             ("node", ["--inspect", "{copy}/server.js"]), ("node", ["--inspect=9229", "{copy}/server.js"]), ("node", ["--inspect=127.0.0.1:9229", "{copy}/server.js"]), ("node", ["--inspect-brk=localhost:9229", "{copy}/server.js"]),
             ("node", ["--inspect=[::1]:9229", "{copy}/server.js"]), ("node", ["--max-old-space-size=512", "{copy}/server.js"]),
             ("java", ["-jar", "{copy}/a.jar", "@scope/pkg"]), ("dotnet", ["{copy}/app.dll", "--urls", "http://127.0.0.1:{port}"]), ("dotnet", ["build", "{copy}/App.slnx", "-t:Build", "-p:Authors=@acme", "-p:Configuration=Release"]),
-            ("dotnet", ["msbuild", "{copy}/App.csproj", "-t:Clean;Build", "-p:ExecutablePath=x"]), ("git", ["status"]), ("git", ["-C", "{copy}", "log", "-c"]), ("app", ["-c", "x", "-e", "y", "eval"]),
+            ("dotnet", ["msbuild", "{copy}/App.csproj", "-t:Clean;Build", "-p:ExecutablePath=x"]), ("git", ["status"]),
+            // What is loaded beside the file is a file of the copy or a package by its bare name, as for node.
+            ("ruby", ["-r", "./x", "{copy}/x.rb"]), ("ruby", ["-rsocket", "{copy}/x.rb"]), ("ruby", ["-I", "lib", "{copy}/x.rb"]), ("git", ["-C", "{copy}", "log", "-c"]), ("app", ["-c", "x", "-e", "y", "eval"]),
         };
         foreach (var (program, arguments) in taken) Assert.Equal((program + " " + string.Join(' ', arguments), null), (program + " " + string.Join(' ', arguments), Problem(program, arguments)?.Why));
 
@@ -472,7 +511,7 @@ public class EngineeringApplicationSpecThirdReviewTests
             ("deno", ["eval", "console.log(1)"]), ("deno", ["repl"]), ("deno", ["run", "https://example.test/x.ts"]), ("deno", ["run", "-A", "npm:cowsay"]), ("deno", ["run", "data:text/javascript,1"]),
             ("bun", ["x", "cowsay"]), ("bun", ["run", "-e", "1"]), ("node", ["https://example.test/x.mjs"]),
             ("Rscript", ["-e", "system('calc')"]), ("julia", ["-e", "run(`calc`)"]), ("julia", ["--eval", "1"]), ("lua", ["-e", "os.execute('calc')"]), ("lua5.4", ["-l", "os", "{copy}/x.lua"]),
-            ("ruby", ["-e", "system 'calc'"]), ("ruby", ["-r", "./x", "{copy}/x.rb"]), ("ruby", ["-rsocket", "{copy}/x.rb"]), ("ruby", ["-I", "lib", "{copy}/x.rb"]),
+            ("ruby", ["-e", "system 'calc'"]), ("ruby", ["-x", "{copy}/x.rb"]),
             ("php", ["-r", "system('calc');"]), ("php", ["-d", "auto_prepend_file=x.php", "{copy}/x.php"]), ("php", ["-dauto_prepend_file=x.php", "{copy}/x.php"]), ("perl", ["-MSocket", "{copy}/x.pl"]),
             ("node", ["--inspect=0.0.0.0:9229", "{copy}/server.js"]), ("node", ["--inspect-brk=0.0.0.0", "{copy}/server.js"]), ("node", ["--inspect=192.168.1.5:9229", "{copy}/server.js"]), ("node", ["--inspect=[::]:9229", "{copy}/server.js"]),
             ("node", ["-p", "1", "{copy}/server.js"]), ("python", ["-W", "ignore", "-c", "import os", "{copy}/x.py"]),
@@ -497,8 +536,10 @@ public class EngineeringApplicationSpecThirdReviewTests
             Assert.Equal((program + " " + string.Join(' ', arguments), AppRefused.LaunchTarget), (program + " " + string.Join(' ', arguments), problem?.Code));
             Assert.Contains("outside the copy", problem!.Why);
         }
-        Assert.Contains(AppPinned.NotCovered, line => line.Contains("Any file an argument names", StringComparison.Ordinal) && line.Contains("refused when it is named by its full path outside the copy", StringComparison.Ordinal)
-            && line.Contains("for any other program, and any other argument, a path is only a text", StringComparison.Ordinal));
+        Assert.Contains(AppPinned.NotCovered, line => line.Contains("Any file an argument names", StringComparison.Ordinal) && line.Contains("a guard on what is approved by mistake, not containment", StringComparison.Ordinal)
+            && line.Contains("For any other program, and for whatever stands after the file, a path is only a text", StringComparison.Ordinal));
+        // What is loaded beside the file from somewhere else is refused as a file from outside is.
+        Assert.Equal((AppRefused.LaunchTarget, AppRefused.LaunchTarget, AppRefused.LaunchTarget), (Problem("ruby", "-r", "https://example.test/x.rb", "{copy}/x.rb")?.Code, Problem("ruby", "-r", "C:/elsewhere/x", "{copy}/x.rb")?.Code, Problem("ruby", "-I", "/opt/lib", "{copy}/x.rb")?.Code));
         // Which is true: another program is given a full path, and nothing is said of it.
         Assert.Null(Problem("app", "C:/elsewhere/data.bin", "--config", "/etc/app.conf"));
         Assert.Null(Problem("dotnet", "{copy}/app.dll", "--data", "C:/elsewhere/data.bin"));

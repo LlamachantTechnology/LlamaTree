@@ -124,6 +124,9 @@ internal sealed class AppActor
     public string? Run { get; }
     /// <summary>Where the person acted (a control's name), or which part of LlamaTree did (<see cref="ByHost"/>); null for anyone read from a run.</summary>
     public string? Surface { get; }
+    // SHAPE ONLY (tests first): nobody is a word, and no actor is one; nothing says which reading of the run anyone was read from.
+    public const string Nobody = "nobody";
+    public int RunVersion => 0;
 
     /// <summary>The same as it is kept and shown.</summary>
     public AppWho Who => new(Role, Id);
@@ -216,7 +219,7 @@ internal sealed record AppProposal(string Id, string Collection, AppSpec Spec, A
 /// <param name="Weakens">Where this version asks less than the one before it, or something else in its place (each an <see cref="AppChange.Where"/>), as the approver was shown and approved it knowing. Empty for a first version and for one that only asks more.</param>
 /// <param name="Revision">The revision of the run's references the approver read (<see cref="AppRunRecord.Revision"/>): the run takes the approval only as one made on that revision (<see cref="ApproveScenario.ExpectedRevision"/>), so a later reading of the run that does not hold it says the run went on without it.</param>
 internal sealed record AppKept(string Collection, AppSpec Spec, string Environment, string Identity, string? Base, string Reason, string Proposal, AppWho ProposedBy, AppWho ApprovedBy, string Stage, DateTime At, string? Example,
-    IReadOnlyList<string> Weakens, int Revision = 0)
+    IReadOnlyList<string> Weakens, int Revision = 0, string? Surface = null /* SHAPE ONLY (tests first): never set, written or read */)
 {
     /// <summary>Whether the result is held to it or it only warns: fixed when it was approved, as part of what was approved.</summary>
     public bool Required => Spec.Required;
@@ -338,6 +341,10 @@ internal sealed record AppRunRecord
     public string? Run { get; }
 
     /// <summary>A run that has approved nothing, read from no run: it says nothing of where a run stands (<see cref="Stage"/>), and no store acts on it.</summary>
+    // SHAPE ONLY (tests first): the reading says nothing of the run's count of its changes or of who designs tests.
+    public int RunVersion => 0;
+    public string Who(string actor) => AppActorRole.Writer;
+
     public static AppRunRecord None { get; } = new(0, [], new Dictionary<string, string>(), null, AppStage.Implementation, null);
 
     /// <summary>What <paramref name="run"/> says now, with the identities kept beside it (a copy of them: what is changed in the caller's afterwards is no part of this reading).</summary>
