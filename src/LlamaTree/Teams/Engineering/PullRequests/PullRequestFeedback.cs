@@ -94,7 +94,7 @@ internal static partial class PullRequestFeedback
     /// <see cref="PrFeedbackProtected"/>'s to say, by the one list; or a test ("tests"); null when none. Being
     /// a named reviewer does not get any of these changed.
     /// </summary>
-    internal static string? Guard(string path)
+    internal static string? Guard(string path, ProjectProtected? project = null)
     {
         if (PrFeedbackProtected.ClassOf(path) is { } protectedAs) return protectedAs;
         var parts = path.Split('/');

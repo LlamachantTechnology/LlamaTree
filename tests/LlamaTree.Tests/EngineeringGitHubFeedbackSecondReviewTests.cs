@@ -73,7 +73,7 @@ public class EngineeringGitHubFeedbackSecondReviewTests
     }
 
     [Fact]
-    public void A_comment_with_the_shape_of_a_credential_in_it_goes_to_a_person_and_a_commits_id_does_not()
+    public void A_comment_with_the_shape_of_a_credential_on_its_first_lines_goes_to_a_person_and_a_commits_id_does_not()
     {
         var leaked = Requested("Use ghp_0123456789abcdefghijABCDEFGHIJ012345 to push.").Sort();
         Assert.Equal((PrFeedbackDisposition.AskPerson, PrFeedbackReason.CredentialShape), Of(leaked.Thread()));
@@ -94,7 +94,7 @@ public class EngineeringGitHubFeedbackSecondReviewTests
     // ---- 9: bounds ----
 
     [Fact]
-    public void Whoever_can_comment_cannot_stop_a_named_reviewers_request_by_writing_a_great_deal()
+    public void More_pieces_by_others_than_are_listed_take_no_named_reviewers_request_away()
     {
         var c = Requested();
         for (var i = 0; i < 1500; i++) c.Say((5000 + i).ToString(), Stranger, "noise " + i);
@@ -238,9 +238,9 @@ public class EngineeringGitHubFeedbackSecondReviewTests
     }
 
     [Fact]
-    public void The_sorting_and_the_one_list_of_protected_files_say_the_same_of_every_name_the_list_has()
+    public void The_guard_the_sorting_asks_and_the_one_list_of_protected_files_say_the_same_of_every_name_the_list_has()
     {
-        // Every name, folder, beginning and ending the list has, through the sorting's own entry point: were either to keep a list of its own again, one of these would differ.
+        // Every name, folder, beginning and ending the list has, through the guard the sorting asks (a whole sorting of some of them is in the tests of files): were either to keep a list of its own again, one of these would differ.
         foreach (var folder in PullRequestProtected.CiFolders)
             foreach (var path in new[] { folder + "/x.yml", "sub/" + folder + "/deep/x" }) Assert.Equal((PrFeedbackProtected.Ci, true, false), (PullRequestFeedback.Guard(path), PrFeedbackProtected.Never(path), PrFeedbackProtected.NamedOnly(path)));
         foreach (var name in PullRequestProtected.CiNames.Concat(PullRequestProtected.CiBeginnings.Select(b => b + ".groovy")).Concat(PullRequestProtected.CiPipelines.Endings.Select(e => PullRequestProtected.CiPipelines.Beginning + "s-nightly" + e)))

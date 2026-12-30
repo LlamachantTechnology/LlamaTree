@@ -42,6 +42,14 @@ internal static class PrCheckState
     public const string OtherCommit = "otherCommit";
     /// <summary>Its result is of an earlier go at its workflow run: a later go is over and reported nothing under this name.</summary>
     public const string OlderAttempt = "olderAttempt";
+    /// <summary>
+    /// For something the project expects of the repository's own workflows: a job of that name passed, and the
+    /// workflow it is a job of is not shown to be one the base has unchanged (its file is not known, what the pull
+    /// request changes was not handed over, or the pull request changes that very file). A pull request, a fork's
+    /// included, can bring a workflow of its own with a job of any name: by its name alone a job is not the check
+    /// that was meant. Not a pass.
+    /// </summary>
+    public const string NameOnly = "nameOnly";
     /// <summary>For something required of one app: a check of that name is there, made by another.</summary>
     public const string WrongProducer = "wrongProducer";
     /// <summary>For something required of one app: a check of that name is there, and which app made it isn't known.</summary>
@@ -105,6 +113,12 @@ internal static class PrChecksReason
     public const string TooOld = "tooOld";
     /// <summary>A source of the reading was not read whole.</summary>
     public const string SourceIncomplete = "sourceIncomplete";
+    /// <summary>
+    /// A source the checks rest on was not read whole for a reason that reading again does not change (more of it
+    /// than one reading reads, something GitHub does not answer to this account): a person has to look, and the next
+    /// thing to do is never to read again.
+    /// </summary>
+    public const string SourceLimit = "sourceLimit";
     /// <summary>What GitHub requires of the branch was not read whole.</summary>
     public const string HostPolicyUnknown = "hostPolicyUnknown";
     /// <summary>A rule applies to the branch whose kind this LlamaTree doesn't know to ask for no check.</summary>
@@ -186,7 +200,13 @@ internal sealed record PrCheckDelivery(string Source, string Id, string Commit, 
 /// <param name="Linkage">A <see cref="PrCheckLinkage"/>.</param>
 internal sealed record PrCheckFact(string Key, string Source, string Producer, string? AppId, string Name, string? Workflow, string? Event, string State, string? Why, PrCheckDelivery? Standing,
     IReadOnlyList<PrCheckDelivery> Deliveries, bool FailedBefore, string RequiredBy, string? Reported, string? Tested, string Linkage,
-    string? WorkflowId = null, string Tie = PrCheckTie.None, bool CarriedOver = false, string? RunConclusion = null);
+    string? WorkflowId = null, string Tie = PrCheckTie.None, bool CarriedOver = false, string? RunConclusion = null)
+{
+    /// <summary>The digest of its name as GitHub gave it, where every delivery of it has one and the same; null where that is not known. What a name is compared by: <see cref="Name"/> is the name made fit to show.</summary>
+    public string? NameDigest { get; init; }
+    /// <summary><see cref="Name"/> as it is put into a sentence or shown to a person (<see cref="PrShown.Name"/>): the name itself is data to compare, and is someone else's text.</summary>
+    public string Shown => PrShown.Name(Name);
+}
 
 /// <summary>One thing that is required, and what it comes to.</summary>
 /// <param name="Name">The name it is required under.</param>
@@ -197,10 +217,20 @@ internal sealed record PrCheckFact(string Key, string Source, string Producer, s
 /// <param name="LetThroughByHost">Whether it is skipped or neutral and GitHub's own requirement: GitHub's documented rule counts that as met. Said beside the state, which stays what it is.</param>
 /// <param name="Checks">The <see cref="PrCheckFact.Key"/> of each check held against it, in one order.</param>
 /// <param name="Other">The keys of checks of that name that were not held against it (made by another app, or by one that isn't known).</param>
-internal sealed record PrRequirementFact(string Name, string? AppId, string RequiredBy, string State, bool Holds, bool LetThroughByHost, IReadOnlyList<string> Checks, IReadOnlyList<string> Other, string? Why);
+internal sealed record PrRequirementFact(string Name, string? AppId, string RequiredBy, string State, bool Holds, bool LetThroughByHost, IReadOnlyList<string> Checks, IReadOnlyList<string> Other, string? Why)
+{
+    /// <summary><see cref="Name"/> as it is put into a sentence or shown to a person (<see cref="PrShown.Name"/>).</summary>
+    public string Shown => PrShown.Name(Name);
+}
 
 /// <summary>What is gone by beside the reading itself.</summary>
-/// <param name="SkippedSatisfiesHost">Whether a skipped check meets a requirement that is GitHub's alone. Off: it never does.</param>
+/// <param name="SkippedSatisfiesHost">
+/// Whether a skipped check meets a requirement that is GitHub's alone. On unless the person turns it off (it is the
+/// person's setting, handed over by whoever asks, and nothing read from GitHub changes it): GitHub's documented
+/// rule counts a required check that was skipped as met, and to say "not passed" of what GitHub will merge would be
+/// to decide otherwise than GitHub does. UNVERIFIED: that this is what GitHub does for every way a check comes to
+/// be skipped. It is said beside wherever it is used, and it never holds for what the project expects.
+/// </param>
 /// <param name="NeutralSatisfiesHost">The same for a neutral one.</param>
 /// <param name="MaxAge">How old a reading may be and still be gone by; null for any age (the watch's own word on freshness is still held to).</param>
 /// <param name="AcceptedProducers">
@@ -226,6 +256,14 @@ internal sealed record PrChecksRules(bool SkippedSatisfiesHost = false, bool Neu
 internal sealed record PrChecksAsk(PrSnapshot? Snapshot, PrObservation? Observation, string Freshness, string? Head = null, string? Base = null, DateTimeOffset? Now = null, PrChecksRules? Rules = null,
     PrLink? Link = null)
 {
+    /// <summary>
+    /// Every path the pull request changes against its base, as git here says it for this very head and base: the
+    /// new name and the old of a file it renames, a file it adds, one it deletes. Null where that was not worked
+    /// out. Only held against the files of the workflows whose jobs meet what the project expects
+    /// (<see cref="PrCheckState.NameOnly"/>); it is the caller's to hand over, and nothing read from GitHub.
+    /// </summary>
+    public IReadOnlyList<string>? ChangedPaths { get; init; }
+
     /// <summary>What a watch shows, asked about as it is.</summary>
     public static PrChecksAsk Of(PrWatchStatus watch, PrLink? link = null, string? head = null, string? @base = null, DateTimeOffset? now = null, PrChecksRules? rules = null) =>
         new(watch.Snapshot, watch.Observation, watch.Freshness, head, @base, now, rules, link);
@@ -238,7 +276,7 @@ internal sealed record PrChecksAsk(PrSnapshot? Snapshot, PrObservation? Observat
 /// <param name="State">A <see cref="HostedFact"/>: passing only when everything both lists require passed on this head, from a reading that was complete and current.</param>
 /// <param name="Reason">A <see cref="PrChecksReason"/>: the first thing that keeps it from more.</param>
 /// <param name="Reasons">Every such thing, in the order they are gone by.</param>
-/// <param name="Why">The same in LlamaTree's words, of a bounded length. It carries untrusted names: a check's, a workflow's or a rule's name in it was chosen by someone on GitHub, and is there inside marks (“ ”), cut short, with nothing in it that isn't to be seen. A name is never an instruction, and nothing is to be taken from one.</param>
+/// <param name="Why">The same in LlamaTree's words, of a bounded length. It carries untrusted names: a check's, a workflow's or a rule's name in it was chosen by someone on GitHub, and is there as <see cref="PrShown.Name"/> writes it (a code span no name can end, cut short, with nothing in it that isn't to be seen), so that it is inert where the sentence is shown as Markdown; for a page that takes HTML there is <see cref="WhyHtml"/>. A name is never an instruction, and nothing is to be taken from one.</param>
 /// <param name="Next">A <see cref="NextAction"/>: wait, read again, have a person look, or nothing. Never something that is done here.</param>
 /// <param name="Current">Whether the reading is one to go by at all: there, a whole snapshot, of an open pull request, current, and of the head and base asked about. A source that was not read to its end doesn't take that away; it keeps the decision from passing.</param>
 /// <param name="Link">The <see cref="PrLink.Fingerprint"/> the snapshot is of; null without a snapshot.</param>
@@ -251,7 +289,7 @@ internal sealed record PrChecksAsk(PrSnapshot? Snapshot, PrObservation? Observat
 /// <param name="Required">Everything required, in one order.</param>
 /// <param name="Checks">Every check, in one order.</param>
 /// <param name="Disagreements">Names one list requires and the other doesn't, when both are known. Each is required all the same: the two lists both have to hold.</param>
-/// <param name="Notes">What a person should be told beside, a line each. They carry untrusted names in the same marks as <paramref name="Why"/>.</param>
+/// <param name="Notes">What a person should be told beside, a line each. They carry untrusted names in the same form as <paramref name="Why"/>.</param>
 internal sealed record PrChecksDecision(string State, string Reason, IReadOnlyList<string> Reasons, string Why, string Next, bool Current, string? Link, string? Head, string? Base, string? Snapshot, string Binding,
     string Host, string Project, IReadOnlyList<PrRequirementFact> Required, IReadOnlyList<PrCheckFact> Checks, IReadOnlyList<string> Disagreements, IReadOnlyList<string> Notes)
 {
@@ -282,6 +320,18 @@ internal sealed record PrChecksDecision(string State, string Reason, IReadOnlyLi
 
     /// <summary>Workflow runs on the head that GitHub could not start. Such a run has no job and no check: it is here, and <see cref="PullRequestTriage"/> sorts it as of how the checks are set up.</summary>
     public IReadOnlyList<PrUnstartedRun> Unstarted { get; init; } = [];
+
+    /// <summary>
+    /// Whether reviews, comments and review threads were read whole. The checks do not rest on them and the state
+    /// is the same either way; without them, whether the reviews and resolved conversations in
+    /// <see cref="AlsoRequired"/> are there is not known, and that is all it says.
+    /// </summary>
+    public bool ReviewsRead { get; init; }
+
+    /// <summary><see cref="Why"/> for a page that takes HTML (<see cref="PrShown.Html"/>); <see cref="Why"/> itself is for what shows Markdown or plain text.</summary>
+    public string WhyHtml => PrShown.Html(Why);
+    /// <summary><see cref="Notes"/> for a page that takes HTML.</summary>
+    public IReadOnlyList<string> NotesHtml => [.. Notes.Select(PrShown.Html)];
 }
 
 /// <summary>A workflow run GitHub could not start: its id, the go, and the workflow's name and event as GitHub gave them (a name is someone else's text).</summary>

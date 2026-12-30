@@ -61,6 +61,10 @@ internal static class PrFeedbackReason
     public const string Guarded = "guarded";
     /// <summary>Something a named reviewer wrote on it has the shape of a credential, which was left out of what is carried. A person has to read it where it is.</summary>
     public const string CredentialShape = "credentialShape";
+    /// <summary>Something a named reviewer wrote on it is longer than was read, so whether it has the shape of a credential in it is not known. A person has to read it where it is.</summary>
+    public const string CredentialUnknown = "credentialUnknown";
+    /// <summary>The file it is on, or the file that one was renamed from or to, is one no comment gets changed (<see cref="PullRequestProtected"/>), though the other name is an ordinary one.</summary>
+    public const string ProtectedRename = "protectedRename";
     /// <summary>It could not be read as the shape that is read.</summary>
     public const string Malformed = "malformed";
     // the lead has to decide
@@ -188,13 +192,23 @@ internal static partial class PrMention
 /// <param name="Exclusions">Files no draft task names, whatever the scope; null for <see cref="DefaultExclusions"/>.</param>
 internal sealed record PrFeedbackSettings(IReadOnlyList<string> BotIds, IReadOnlyList<string> TrustedReviewers, IReadOnlyList<string> Scope, IReadOnlyList<string>? Exclusions = null)
 {
+    /// <summary>What the person named for the project beside the one list of protected files (<see cref="PullRequestProtected"/>): asked with it, by the same two questions. Null for nothing.</summary>
+    public ProjectProtected? Project { get; init; }
     /// <summary>How the checks themselves are set up is not something a comment gets changed.</summary>
     public static readonly IReadOnlyList<string> DefaultExclusions = [".github/"];
 }
 
 /// <summary>One run of lines the change touches, on one side.</summary>
 /// <param name="Side">"LEFT" or "RIGHT", as GitHub names the sides of a diff.</param>
-internal sealed record PrHunk(string Side, int Start, int End);
+internal sealed record PrHunk(string Side, int Start, int End)
+{
+    /// <summary>
+    /// Which hunk of the file's diff this run of lines is of, counted from one, where whoever worked the change out
+    /// says: the old lines and the new lines of one hunk have the same number, and are one place. Null where that
+    /// is not said: then requests by different reviewers on the two sides of one file are taken to be on one place.
+    /// </summary>
+    public int? Of { get; init; }
+}
 
 /// <summary>One file the change touches.</summary>
 /// <param name="PreviousPath">What it was called on the base, when the change renamed it.</param>
@@ -287,7 +301,7 @@ internal sealed record PrFeedbackGone(string Kind, string Id, string Version, st
 /// <summary>All the feedback of one reading, sorted.</summary>
 /// <param name="State"><see cref="PrFeedbackState.Current"/>, <see cref="PrFeedbackState.Stale"/> or <see cref="PrFeedbackState.Unknown"/>. Proposals and requests are made only of a current one.</param>
 /// <param name="Reason">Why it is not current (a <see cref="PrChecksReason"/>); null when it is.</param>
-/// <param name="Complete">Whether reviews, comments on lines, the conversation and review threads were all read whole. Without that nothing is proposed and nothing is said to be deleted.</param>
+/// <param name="Complete">Whether reviews, comments on lines, the conversation and review threads were all read whole. Without that nothing is said to be deleted; what a draft needs is <see cref="RequestsRead"/>.</param>
 /// <param name="Items">Every piece, acted on or not: the record of what was said. In one order.</param>
 internal sealed record PrFeedbackSorted(string State, string? Reason, string Why, bool Complete, string? Link, string? Head, string? Base, string? Snapshot, IReadOnlyList<PrFeedbackItem> Items,
     IReadOnlyList<PrTaskProposal> Proposals, IReadOnlyList<PrDecisionRequest> Requests, IReadOnlyList<PrFeedbackGone> Gone)
@@ -308,6 +322,19 @@ internal sealed record PrFeedbackSorted(string State, string? Reason, string Why
     public int MoreProposals { get; init; }
     public int MoreRequests { get; init; }
     public int Malformed { get; init; }
+    /// <summary>
+    /// Whether everything a draft rests on was read whole: reviews, comments on lines and review threads. The
+    /// conversation is not among them (a comment on no line is never a request), so however much is written there,
+    /// and however much of it is left unread, takes no draft away. Without this nothing is proposed.
+    /// </summary>
+    public bool RequestsRead { get; init; }
+    /// <summary>
+    /// Why not everything was read, a line for each source that was not, in LlamaTree's words with the reader's own
+    /// code for it: empty when everything was. With anything here and no proposals, this is why there are none.
+    /// </summary>
+    public IReadOnlyList<string> NotRead { get; init; } = [];
+    /// <summary>Whether reading again can make it whole. False where there is more than one reading reads or GitHub does not answer this account: then a person has to look where it is, and reading again changes nothing.</summary>
+    public bool ReadingAgainHelps { get; init; } = true;
     /// <summary>
     /// The pull request's description, as quoted text: what whoever opened it wrote, bounded and with anything of the shape of a
     /// credential taken out. Shown beside the feedback, and never a request by itself: no piece, no proposal and no question is made of it.

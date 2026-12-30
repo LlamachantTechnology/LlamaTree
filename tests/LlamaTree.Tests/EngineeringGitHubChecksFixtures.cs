@@ -61,17 +61,23 @@ internal sealed class ChecksCase
 
     private string? Digest(string name, string? given = null) => Digests ? PrCheck.DigestOfName(given ?? name) : null;
 
-    public ChecksCase Run(string runId, int attempt, string status, string? conclusion, string workflow = "CI", string @event = "pull_request", string? commit = null, string? workflowId = null, bool tied = true)
+    /// <summary>What the pull request changes against its base, as whoever asks worked it out: nothing, until a test says otherwise; null for not worked out.</summary>
+    public List<string>? Changed { get; set; } = [];
+
+    /// <param name="path">The workflow's file, as GitHub says it of the run; "" for a run GitHub names no file of. Left out, a file named for the workflow.</param>
+    public ChecksCase Run(string runId, int attempt, string status, string? conclusion, string workflow = "CI", string @event = "pull_request", string? commit = null, string? workflowId = null, bool tied = true, string? path = null)
     {
         Attempts.Add(new(runId, attempt, workflow, @event, commit ?? Head, status, conclusion) { WorkflowId = tied ? workflowId ?? "wf-" + workflow : null });
-        if (tied) WorkflowRuns.Add(new(runId, attempt, workflowId ?? "wf-" + workflow, workflow, @event, commit ?? Head, status, conclusion));
+        if (tied) WorkflowRuns.Add(new(runId, attempt, workflowId ?? "wf-" + workflow, workflow, @event, commit ?? Head, status, conclusion) { Path = path == "" ? null : path ?? WorkflowFile(workflowId ?? "wf-" + workflow) });
         return this;
     }
 
+    public static string WorkflowFile(string workflowId) => ".github/workflows/" + workflowId + ".yml";
+
     /// <summary>A job of a workflow run: a check run of GitHub Actions.</summary>
     /// <param name="started">The minute it began, where the reading says.</param>
-    public ChecksCase Job(string id, string name, string runId, int attempt, string status, string? conclusion, string? commit = null, int? started = null) =>
-        Check(id, name, status, conclusion, Actions, ActionsApp, runId, attempt, commit, started: started);
+    public ChecksCase Job(string id, string name, string runId, int attempt, string status, string? conclusion, string? commit = null, int? started = null, string? given = null) =>
+        Check(id, name, status, conclusion, Actions, ActionsApp, runId, attempt, commit, given: given, started: started);
 
     /// <summary>A check run, of whichever app.</summary>
     public ChecksCase Check(string id, string name, string status, string? conclusion, string producer = OtherCi, string? appId = OtherApp, string? runId = null, int? attempt = null, string? commit = null,
@@ -97,9 +103,9 @@ internal sealed class ChecksCase
         return this;
     }
 
-    public ChecksCase Cut(string source, string state = PrSourceState.Truncated, string reason = "pageLimit")
+    public ChecksCase Cut(string source, string state = PrSourceState.Truncated, string? reason = null)
     {
-        Short[source] = new(source, state, reason, "It was not read to the end.");
+        Short[source] = new(source, state, reason ?? (state == PrSourceState.Truncated ? "pageLimit" : state), "It was not read to the end.");
         return this;
     }
 
@@ -171,7 +177,7 @@ internal sealed class ChecksCase
     }
 
     public PrChecksAsk Ask(string freshness = PrFreshness.Current, string? head = null, string? @base = null, DateTimeOffset? now = null, PrChecksRules? rules = null, bool observed = true) =>
-        new(Snapshot(), observed ? Observation() : null, freshness, head, @base, now, rules ?? (Accepted == null ? null : new(AcceptedProducers: Accepted)), Link);
+        new(Snapshot(), observed ? Observation() : null, freshness, head, @base, now, rules ?? (Accepted == null ? null : new(AcceptedProducers: Accepted)), Link) { ChangedPaths = Changed };
 
     public PrChecksDecision Decide(PrChecksRules? rules = null) => PullRequestChecks.Decide(Ask(rules: rules));
 

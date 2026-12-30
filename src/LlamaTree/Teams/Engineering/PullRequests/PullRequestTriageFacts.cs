@@ -74,7 +74,7 @@ internal sealed record PrBaseChecks(string Commit, bool Whole, IReadOnlyList<PrC
 
 /// <summary>A local check the person approved as standing for a hosted one.</summary>
 /// <param name="Id">The profile's id.</param>
-/// <param name="Check">The hosted check's name, whole.</param>
+/// <param name="Check">The hosted check's name, whole, as the person wrote it: it is the check of that name letter for letter, by the digest of the name as GitHub gave it, and never one that only shows like it.</param>
 /// <param name="Producer">The producer it has to be of; null for any.</param>
 internal sealed record PrLocalProfile(string Id, string Check, string? Producer = null);
 
@@ -111,7 +111,11 @@ internal sealed record PrTriageAsk(PrChecksDecision Decision, PrObservation? Obs
 /// <param name="Tie">The check's <see cref="PrCheckTie"/>: how far <paramref name="Check"/> is the whole identity.</param>
 /// <param name="Excerpts">A few of GitHub's annotations for it: quoted, bounded, labelled, and never instructions.</param>
 internal sealed record PrFailureFact(string Check, string Name, string Producer, string State, string RequiredBy, string Kind, IReadOnlyList<string> Evidence, string Why, bool Eligible, string? Hold, string? Profile,
-    FeedbackRef? Ref, string Incident, IReadOnlyList<PrQuoted> Excerpts, string? RunId = null, int? Attempt = null, string Tie = PrCheckTie.None);
+    FeedbackRef? Ref, string Incident, IReadOnlyList<PrQuoted> Excerpts, string? RunId = null, int? Attempt = null, string Tie = PrCheckTie.None)
+{
+    /// <summary><see cref="Name"/> as it is put into a sentence or shown to a person (<see cref="PrShown.Name"/>): the name itself is data to compare, someone else's text, and is never shown as it is.</summary>
+    public string Shown => PrShown.Name(Name);
+}
 
 /// <summary>Every check that did not pass, sorted.</summary>
 /// <param name="Binding">The <see cref="PrChecksDecision.Binding"/> it was worked out from: it is of that and of nothing later.</param>
