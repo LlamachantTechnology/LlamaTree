@@ -56,7 +56,9 @@ internal static class HumanReview
         // A file whose merging the repository's attributes hand to something else than git's own way with text; a file kept by Git LFS; a file whose kind was changed.
         MergeAttribute = "mergeAttribute", Lfs = "lfs", ModeChange = "modeChange",
         // A line that looks like a conflict's mark where the file's own text has one like it, so that it can't be told whether it was left; a git too old to place a conflict's marks.
-        MarkerUnclear = "markerUnclear", NewerGit = "needsNewerGit";
+        MarkerUnclear = "markerUnclear", NewerGit = "needsNewerGit",
+        // Shape only, for the sixth round's tests: nothing says it yet.
+        BeyondConflict = "beyondConflict";
 }
 
 /// <summary>One path in conflict, with what each of the three inputs has there.</summary>

@@ -816,7 +816,7 @@ public sealed class EngineeringGitHubCombinationTests : IDisposable
         Assert.Equal((candidate, "refs/heads/fix", f.H1, "origin"), (permit.Commit, permit.Branch, permit.ExpectedOld, permit.Remote));
         // Nothing else makes one, and it says what is left to whoever sends.
         Assert.Empty(typeof(MaySend).GetConstructors());
-        Assert.Contains(ok.Remarks, r => r.Contains("PushAddress") && r.Contains("never to the remote's name"));
+        Assert.Contains(ok.Remarks, r => r.Contains("(Push)") && r.Contains("The address is not among its arguments"));
         Assert.Contains(ok.Remarks, r => r.Contains("only while the branch is still at the expected commit"));
 
         // A reading that doesn't say what GitHub's merge is (a link alone) permits nothing.

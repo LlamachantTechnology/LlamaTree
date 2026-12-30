@@ -698,9 +698,10 @@ public sealed class EngineeringGitHubHeadSafetyTests : IDisposable
 
         // As the fixture has it: the remote's push address is the remote itself, which stands for the repository.
         Assert.Equal("https://github.com/up/repo.git", (await AskAsync()).Permit?.PushAddress);
-        // The same repository by another way of writing its address.
+        // The same repository by another way of writing its address: it is sent to in the remote's own form, and the permit says which.
         f.Git(f.Owner, "config", "remote.origin.pushurl", "git@github.com:UP/Repo.git");
-        Assert.Equal("https://github.com/up/repo.git", (await AskAsync()).Permit?.PushAddress);
+        var written = (await AskAsync()).Permit;
+        Assert.Equal(("git@github.com:UP/Repo.git", "ssh"), (written?.PushAddress, written?.Form));
 
         foreach (var wrong in new[] { elsewhere, "https://github.com/someone/repo.git", "https://github.example/up/repo.git", "https://someone:hunter2@github.com/someone/repo.git", "https://someone:hunter2@github.example/up/repo.git", "ssh://someone:hunter2@elsewhere.example/up/repo.git" })
         {

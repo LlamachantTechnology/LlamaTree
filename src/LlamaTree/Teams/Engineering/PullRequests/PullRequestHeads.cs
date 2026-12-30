@@ -288,6 +288,12 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     }
 
     /// <summary>An address without what doesn't change which repository it is: capitals, a "/" at its end, ".git".</summary>
+    // Shapes only, for the sixth round's tests to be written against: the address as it is found today, and nothing asked of git.
+    internal static async Task<(PushTarget? Target, string? Why)> PushTargetAsync(PullRequestHeadsOptions options, string repo, string remote, PrBinding binding, CancellationToken ct = default) =>
+        await PushAddressAsync(options, repo, remote, binding, ct) is var (address, why) && address != null ? (new PushTarget(address, address, "https", address, [], []), null) : (null, why);
+
+    internal static Task<string?> StandsAsync(PullRequestHeadsOptions options, string repo, IReadOnlyList<(string Key, string Value)> settings, string stand, string address, CancellationToken ct = default) => Task.FromResult<string?>(null);
+
     private static string Spelled(string address)
     {
         var plain = address.Trim().TrimEnd('/');

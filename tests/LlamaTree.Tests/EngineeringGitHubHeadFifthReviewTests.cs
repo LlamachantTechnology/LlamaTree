@@ -61,76 +61,10 @@ public sealed class EngineeringGitHubHeadFifthReviewTests : IDisposable
 
     // ---- 1: the address a push is sent to ----
 
-    /// <summary>
-    /// The permit says an address to push to, never a remote's name. That address is itself read through the
-    /// settings by the git that pushes: a rewriting whose prefix it begins with, or a remote that is named by it,
-    /// sends the push somewhere else. Then nothing is permitted.
-    /// </summary>
-    [Theory]
-    [InlineData("pushInsteadOf", "https://github.com/up/repo.git", false)]
-    [InlineData("pushInsteadOf", "https://github.com/up/", false)]
-    [InlineData("pushInsteadOf", "https://github.com/", true)]
-    [InlineData("insteadOf", "https://github.com/up/repo.git", false)]
-    [InlineData("insteadOf", "https://", true)]
-    [InlineData("insteadOf", "HTTPS://GitHub.com/UP/", false)]
-    [InlineData("remote", "https://github.com/up/repo.git", false)]
-    [InlineData("remote", "https://github.com/up/repo", false)]
-    [InlineData("remote", "https://github.com/UP/repo.git/", false)]
-    public async Task Nothing_is_permitted_while_the_address_a_push_is_sent_to_is_itself_rewritten_or_names_a_remote(string how, string what, bool personal)
-    {
-        var pins = await PinsAsync("p1");
-        var candidate = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"));
-        var combination = await PullRequestCombinations.PrepareAsync(w, f.Owner, Run, "c1", pins, candidate);
-        async Task<PublicationCheck> AskAsync()
-        {
-            await f.TrustAsync();
-            return await PullRequestCombinations.BeforePublicationAsync(f.Options, f.Owner, pins, combination, candidate, ["a.txt"], f.Binding(), PrCheckout.Seen(f.H1, f.B0));
-        }
-        var before = await AskAsync();
-        Assert.Equal("https://github.com/up/repo.git", before.Permit?.PushAddress);
-        // What whoever sends is told of it: the address is over https, so that is what a credential is needed for.
-        Assert.Contains(before.Remarks, r => r.Contains("ssh", StringComparison.Ordinal) && r.Contains("credential", StringComparison.Ordinal));
-
-        var elsewhere = Elsewhere();
-        // In the repository's own settings, or in the person's.
-        string[] where = personal ? ["config", "--file", f.Global] : ["config"];
-        if (how == "remote") f.Git(f.Owner, [.. where, "remote." + what + ".url", elsewhere]);
-        else f.Git(f.Owner, [.. where, "url." + elsewhere + "." + how, what]);
-
-        var refused = await AskAsync();
-
-        Assert.Null(refused.Permit);
-        Assert.False(refused.Check.Proceed);
-        Assert.Contains("somewhere else", refused.Check.Why);
-        // What it is rewritten to is not said: an address may carry a password.
-        Assert.DoesNotContain("elsewhere.git", refused.Check.Why);
-    }
-
-    [Fact]
-    public async Task The_apps_own_reading_refuses_an_address_that_is_rewritten_though_the_remotes_own_addresses_are_not()
-    {
-        var real = f.Options with { Addresses = GitRemoteAddresses.Instance };
-        var elsewhere = Elsewhere();
-        // The remote is ssh, which no rewriting of an https address touches: its own addresses are the repository.
-        f.Git(f.Owner, "remote", "add", "theirs", "git@github.com:up/repo.git");
-        await f.TrustAsync();
-        Assert.Equal(("https://github.com/up/repo.git", null), await PullRequestHeads.PushAddressAsync(real, f.Owner, "theirs", f.Binding()));
-
-        f.Git(f.Owner, "config", "url." + elsewhere + ".pushInsteadOf", "https://github.com/up/repo.git");
-        await f.TrustAsync();
-        var (address, why) = await PullRequestHeads.PushAddressAsync(real, f.Owner, "theirs", f.Binding());
-        Assert.Null(address);
-        Assert.Contains("somewhere else", why);
-        Assert.DoesNotContain("elsewhere.git", why);
-
-        // A rewriting of some other address is nobody's business here.
-        f.Git(f.Owner, "config", "--unset", "url." + elsewhere + ".pushInsteadOf");
-        f.Git(f.Owner, "config", "url." + elsewhere + ".pushInsteadOf", "https://github.com/someone/");
-        f.Git(f.Owner, "config", "url." + elsewhere + "2.insteadOf", "https://example.invalid/");
-        f.Git(f.Owner, "remote", "add", "h", elsewhere);
-        await f.TrustAsync();
-        Assert.Equal("https://github.com/up/repo.git", (await PullRequestHeads.PushAddressAsync(real, f.Owner, "theirs", f.Binding())).Address);
-    }
+    // What was tested here after the fourth reading (nothing is permitted while a setting rewrites the address a push
+    // is sent to, or a remote is named by it) no longer holds, and is not what is wanted: the git that sends is now given
+    // what keeps it at the address whatever the settings say, so a person's own rules are no reason to refuse. What holds
+    // now is in EngineeringGitHubHeadSixthReviewTests (G5).
 
     // ---- 2: a name that is written onto another file ----
 
@@ -284,10 +218,11 @@ public sealed class EngineeringGitHubHeadFifthReviewTests : IDisposable
         { "a typo fixed in the title above its own underline, conflict further down", "4\n", "Titel\n=====\ni1\ni2\ni3\ni4\n5\n", "Titel\n=====\ni1\ni2\ni3\ni4\n7\n", "Title\n=====\ni1\ni2\ni3\ni4\n5 and 7\n", false },
         { "the same with an underline of seven", "4\n", "Titel\n=======\ni1\ni2\ni3\ni4\n5\n", "Titel\n=======\ni1\ni2\ni3\ni4\n7\n", "Title\n=======\ni1\ni2\ni3\ni4\n5 and 7\n", false },
         { "an agreed line between two regions edited, each region settled", "4\n", "5\n" + Mid + "X5\n", "7\n" + Mid + "X7\n", "5 and 7\n" + Mid.Replace("k2 b", "k2 b!") + "X5 and X7\n", false },
-        { "the resolution adds a doctest line of its own", "4\n", "5\n", "7\n", "5 and 7\n>>> total()\n12\n", false },
-        { "the resolution adds a new heading with a short underline", "4\n", "5\n", "7\n", "Both\n====\n5 and 7\n", false },
-        { "the resolution adds a new heading with a long underline", "4\n", "5\n", "7\n", "Both of them\n============\n5 and 7\n", false },
-        { "a quote of a quote of a quote added", "4\n", "5\n", "7\n", "5 and 7\n>>> as they said\n", false },
+        // One line alone in a marker's form, in a file that has no line of that kind: since the sixth round a person looks (it may be one mark a tool left).
+        { "the resolution adds a doctest line of its own", "4\n", "5\n", "7\n", "5 and 7\n>>> total()\n12\n", true },
+        { "the resolution adds a new heading with a short underline", "4\n", "5\n", "7\n", "Both\n====\n5 and 7\n", true },
+        { "the resolution adds a new heading with a long underline", "4\n", "5\n", "7\n", "Both of them\n============\n5 and 7\n", true },
+        { "a quote of a quote of a quote added", "4\n", "5\n", "7\n", "5 and 7\n>>> as they said\n", true },
         { "the file's own underline of seven moves because a line was added after the conflict", "4\n", "5\nx1 a\nx2 b\nOther\n=======\nend\n", "7\nx1 a\nx2 b\nOther\n=======\nend\n", "5 and 7\nx1 a\nnew\nx2 b\nOther\n=======\nend\n", false },
         { "a file with its own underline of seven before the region, kept", "4\r\n", "T\r\n=======\r\n5\r\n", "T\r\n=======\r\n7\r\n", "T\r\n=======\r\n5 and 7\r\n", false },
 
@@ -312,14 +247,17 @@ public sealed class EngineeringGitHubHeadFifthReviewTests : IDisposable
     }
 
     [Fact]
-    public async Task A_resolution_without_a_final_newline_is_taken_and_one_that_cant_be_told_from_a_mark_left_is_a_persons_with_a_reason_of_its_own()
+    public async Task A_resolution_is_taken_and_one_that_cant_be_told_from_a_mark_left_is_a_persons_with_a_reason_of_its_own()
     {
         var target = f.Advance("main", ("a.txt", "5\n" + Tail));
         var pins = await PinsAsync("p1", target: target);
         var candidate = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n" + Tail));
         var combination = await PullRequestCombinations.PrepareAsync(w, f.Owner, Run, "c1", pins, candidate);
         var grant = new ResolutionGrant(["a.txt"]);
-        var plain = await PullRequestCombinations.ResolveAsync(w, f.Owner, combination, f.CommitOn(f.Owner, candidate, ("a.txt", "5 and 7\n" + Tail.TrimEnd('\n'))), grant);
+        // The end of the file is not in conflict: both sides have it. A proposal that drops the end of its last line changes what git merged there, which since the sixth round is refused by a reason of its own, and is no mark left.
+        var unended = await PullRequestCombinations.ResolveAsync(w, f.Owner, combination, f.CommitOn(f.Owner, candidate, ("a.txt", "5 and 7\n" + Tail.TrimEnd('\n'))), grant, id: "c1a");
+        Assert.Equal([HumanReview.BeyondConflict], unended.Review);
+        var plain = await PullRequestCombinations.ResolveAsync(w, f.Owner, combination, f.CommitOn(f.Owner, candidate, ("a.txt", "5 and 7\n" + Tail)), grant);
         Assert.Equal(CombinationState.Resolved, plain.State);
 
         // A separator left where nothing of the file's own looks like one: said as a line that looks like a mark, not as a conflict that is still marked.
@@ -458,9 +396,10 @@ public sealed class EngineeringGitHubHeadFifthReviewTests : IDisposable
     [InlineData("requirements.txt", "build")]
     [InlineData("requirements-dev.txt", "build")]
     [InlineData("requirements_test.txt", "build")]
+    // "Jenkinsfile-" and anything can't be told from a pipeline by another name: named-only, since the sixth round.
+    [InlineData("docs/Jenkinsfile-notes.md", "build")]
     // A name that only begins like one of them is an ordinary file.
     [InlineData("src/JenkinsfileReader.cs", null)]
-    [InlineData("docs/Jenkinsfile-notes.md", null)]
     [InlineData("docs/Dockerfile-notes.md", null)]
     [InlineData("src/DockerfileParser.cs", null)]
     [InlineData("docs/azure-pipeline-notes.yml", null)]
@@ -495,7 +434,7 @@ public sealed class EngineeringGitHubHeadFifthReviewTests : IDisposable
     public async Task What_the_person_named_for_the_project_is_asked_by_the_same_two_questions()
     {
         // No fixed list knows what a project's own pipeline runs: here, scripts under tools and an installer's definition.
-        var project = new ProjectProtected(["tools/", "installer/LlamaTree.iss"], ["docs/site.config", "eng/"]);
+        var project = ProjectProtected.Of(["tools/", "installer/LlamaTree.iss"], ["docs/site.config", "eng/"]).Lists!;
         var options = f.Options with { Project = project };
         Assert.Same(ProjectProtected.None, PullRequestHeadsOptions.Default.Project);
         foreach (var (path, expected) in new (string, string?)[]
@@ -548,7 +487,8 @@ public sealed class EngineeringGitHubHeadFifthReviewTests : IDisposable
         var asked = await PullRequestHeads.GitAsync(f.Options, f.Owner, ["config", "--get", key], settings: [(key, "elsewhere")]);
         Assert.False(asked.Ok);
         Assert.Contains("wasn't started", asked.Error);
-        Assert.DoesNotContain("elsewhere", asked.Text);
+        // Git was not started, so there is no answer of its own at all.
+        Assert.Equal((1, 0), (asked.ExitCode, asked.Output.Length));
         // One that is not among them is given as asked.
         Assert.Equal("input", (await PullRequestHeads.GitAsync(f.Options, f.Owner, ["config", "--get", "core.autocrlf"], settings: [("core.autocrlf", "input")])).Text.Trim());
     }

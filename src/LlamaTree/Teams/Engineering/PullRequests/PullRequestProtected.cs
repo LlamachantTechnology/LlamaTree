@@ -14,6 +14,11 @@ internal sealed record ProjectProtected(IReadOnlyList<string> Never, IReadOnlyLi
 {
     /// <summary>Nothing beside the one list.</summary>
     public static ProjectProtected None { get; } = new([], []);
+
+    // Shapes only, for the sixth round's tests to be written against: nothing is checked and nothing goes by the third list yet.
+    public IReadOnlyList<string> Plain { get; init; } = [];
+    public static (ProjectProtected? Lists, IReadOnlyList<string> Problems) Of(IEnumerable<string>? never, IEnumerable<string>? namedOnly, IEnumerable<string>? plain = null) =>
+        (new([.. never ?? []], [.. namedOnly ?? []]) { Plain = [.. plain ?? []] }, []);
 }
 
 /// <summary>

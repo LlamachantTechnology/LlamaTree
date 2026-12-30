@@ -13,6 +13,10 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// says is of the moment it was made; whoever sends holds the host to <see cref="ExpectedOld"/>.
 /// </para>
 /// </summary>
+internal sealed record PushCommand(IReadOnlyList<string> Arguments, IReadOnlyDictionary<string, string?> Environment);
+
+internal sealed record PushTarget(string Address, string Shown, string Form, string Stand, IReadOnlyList<(string Key, string Value)> Settings, IReadOnlyList<string> Remarks);
+
 internal sealed class MaySend
 {
     private readonly TimeProvider time;
@@ -69,6 +73,10 @@ internal sealed class MaySend
     /// takes none away. Past that it is asked again.
     /// </summary>
     public bool StillGood() => time.GetElapsedTime(made) is var passed && passed >= TimeSpan.Zero && passed <= Life;
+
+    // Shapes only, for the sixth round's tests to be written against: there is no command yet, and the form is not looked at.
+    public string Form => "https";
+    public PushCommand? Push() => null;
 
     /// <summary>What whoever sends still has to do, because nothing here can.</summary>
     private static readonly string[] Left =
