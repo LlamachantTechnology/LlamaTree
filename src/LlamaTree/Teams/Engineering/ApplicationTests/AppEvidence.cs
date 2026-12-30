@@ -66,10 +66,12 @@ internal static class AppSays
 
 /// <summary>
 /// That what is kept of a text that was seen is only its beginning, with what tells the whole apart: the text was
-/// too long to keep (<see cref="FactObject.MaxText"/>).
+/// too long to keep whole (<see cref="AppEvidence.MaxValue"/> characters as it is written). A text that fits is
+/// kept whole, so that what it comes to can be worked out from the evidence again; the beginning of one that is
+/// cut is as long as any other text of a record may be (<see cref="FactObject.MaxText"/>), which is what is shown of it.
 /// <para>What a driver that cuts a text holds to:</para>
 /// <list type="bullet">
-/// <item>What may be kept is <see cref="FactObject.MaxText"/> characters of the beginning as it is written in the
+/// <item>What is kept of a text that is cut is <see cref="FactObject.MaxText"/> characters of the beginning as it is written in the
 /// canonical form: its two quotes counted, and each character as it is written there (a quote or a backslash as two,
 /// a control character as six, anything else as itself). So a plain text is cut at 3998 characters or fewer, and a
 /// text full of control characters far sooner.</item>
@@ -153,9 +155,17 @@ internal sealed record ArtifactRef(string Id, string Digest);
 /// <item>"says" lists what the driver can say (<see cref="AppSays"/>), each word once. A driver says a field was
 /// not there ("absent": true, with "actual": null) only if it lists "absent"; from one that does, null with no
 /// "absent" is a field that was there.</item>
-/// <item>No value is longer than <see cref="FactObject.MaxText"/> characters as it is written in the canonical
-/// form. A text that is, is kept as its beginning with "cut" (<see cref="AppCut"/>, which says how it is cut,
-/// counted and digested); anything else that long is not evidence, and is refused.</item>
+/// <item>What was seen ("actual") is kept whole, as it was read: <see cref="MaxValue"/> characters at most as it is
+/// written in the canonical form (a list of many rows, a row with a long note in it), so that what it comes to is
+/// worked out from the evidence again and never taken from the driver. A text longer than that is kept as its
+/// beginning with "cut" (<see cref="AppCut"/>, which says how it is cut, counted and digested); anything else that
+/// long is not evidence, and is refused. What the scenario expects ("expected"), and every other text, is
+/// <see cref="FactObject.MaxText"/> at most, and a number is kept by its digits, 28 at most, however long the
+/// value it stands in.</item>
+/// <item>The file as a whole is <see cref="FactObject.MaxBytes"/> bytes at most as UTF-8, whatever is in it: some
+/// sixteen things seen of the greatest length. One that is larger is refused whole when it is read, as no record
+/// (<see cref="FactProblem.NotJson"/>, with the number of bytes a file may be), and evidence made here that
+/// couldn't be read back says so in <see cref="Problem"/> before it is written.</item>
 /// <item>Anything quoted from it in why it was refused is written so that nothing in it acts: a line break as a
 /// space, and a character that isn't seen or turns the direction of text as its number.</item>
 /// </list>
@@ -183,6 +193,11 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
     public const int Schema = 1;
     /// <summary>What kind of record this is, in its fingerprint.</summary>
     public const string Record = "appEvidence";
+    /// <summary>
+    /// The most that is kept of one thing that was seen (<see cref="AppAssertion.Actual"/>), in characters of its
+    /// canonical form: 256 KiB. Everything else in the record keeps <see cref="FactObject.MaxText"/>.
+    /// </summary>
+    public const int MaxValue = 256 * 1024;
 
     /// <summary>What keeps this from being whole evidence, in words; null when it is.</summary>
     public string? Problem =>
@@ -198,6 +213,9 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         : FactRules.Twice(Assertions, a => a.Step + "/" + a.Id) is { } twice ? $"{AppText.Shown(twice, 80)} is reported twice: which of the two was seen isn't known."
         : FactRules.Twice(Assertions, a => a.Ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture)) is { } place ? $"Two things are said to have come at {place} in the order of doing."
         : Assertions.Any(a => !Canonical.IsCanonical(a.Expected) || !Canonical.IsCanonical(a.Actual)) ? $"What was expected and what was seen are each kept as JSON in the canonical form, with no number that can't be kept exactly: {Canonical.NumberRule}"
+        : Assertions.Any(a => a.Expected.Length > FactObject.MaxText) ? $"What a scenario expects of one thing is {FactObject.MaxText} characters at most as it is kept."
+        : Assertions.Any(a => a.Actual.Length > MaxValue) ? $"What was seen of one thing is {MaxValue} characters at most as it is kept; a text longer than that is kept as its beginning, and said to be cut."
+        : Assertions.Sum(a => (long)System.Text.Encoding.UTF8.GetByteCount(a.Actual) + a.Expected.Length) > FactObject.MaxBytes ? $"Everything that was seen is together more than a record's file may be ({FactObject.MaxBytes} bytes as UTF-8)."
         : Assertions.Any(a => a.Outcome == AssertionOutcome.NotObserved && a.Actual != "null") ? "Something that wasn't looked at has nothing that was seen for it."
         : Assertions.Any(a => a.Absent && a.Outcome == AssertionOutcome.NotObserved) ? "Something that wasn't looked at can't have been found not to be there."
         : Assertions.Any(a => a.Absent && a.Actual != "null") ? "Something that was not there has nothing that was seen for it."
@@ -207,7 +225,7 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         : Assertions.Any(a => a.Cut != null && (a.Outcome == AssertionOutcome.NotObserved || a.Absent)) ? "Something that wasn't looked at, or was not there, has nothing that was cut."
         : Assertions.Any(a => a.Cut != null && a.ActualText == null) ? "Only a text is kept as its beginning: what was cut is seen as a text."
         : Assertions.Any(a => a.Cut != null && a.Cut.Characters <= a.ActualText!.Length) ? "A text that was cut was longer than the beginning that is kept of it."
-        : Assertions.Any(a => a.Cut != null && a.Actual.Length < AppCut.LeastKept) ? $"A text that was cut is kept as far as may be: its beginning, as it is written with its quotes, is {AppCut.LeastKept} to {FactObject.MaxText} characters."
+        : Assertions.Any(a => a.Cut != null && (a.Actual.Length < AppCut.LeastKept || a.Actual.Length > FactObject.MaxText)) ? $"A text that was cut is kept as far as may be: its beginning, as it is written with its quotes, is {AppCut.LeastKept} to {FactObject.MaxText} characters."
         : Assertions.Any(a => a.Cut != null && !Canonical.IsDigest(a.Cut.Sha256)) ? "A text that was cut is named by the digest of the whole of it."
         : !AppCompletion.All.Contains(Completion) ? $"\"{AppText.Shown(Completion, 80)}\" is not a way a go ends."
         : !AppCleanup.All.Contains(Cleanup) ? $"\"{AppText.Shown(Cleanup, 80)}\" is not something that can be said of what was put away."
@@ -304,7 +322,7 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         var seen = o.Object("observed");
         var observed = new AppObserved(seen.TextOrNull("process"), seen.TextOrNull("build"));
         seen.Done();
-        var assertions = o.List("assertions", a => new AppAssertion(a.Text("step"), a.Text("id"), a.Int("ordinal", int.MinValue), a.Text("outcome"), a.Json("expected"), a.Json("actual"), Cut: WasCut(a), Absent: NotThere(a)));
+        var assertions = o.List("assertions", a => new AppAssertion(a.Text("step"), a.Text("id"), a.Int("ordinal", int.MinValue), a.Text("outcome"), a.Json("expected"), a.Json("actual", MaxValue), Cut: WasCut(a), Absent: NotThere(a)));
         var (completion, cleanup) = (o.Text("completion"), o.Text("cleanup"));
         var artifacts = o.List("artifacts", a => new ArtifactRef(a.Text("id"), a.Text("digest")));
         var at = o.Time("observedAt");

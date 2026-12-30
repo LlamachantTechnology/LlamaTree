@@ -934,6 +934,30 @@ public class EngineeringApplicationFactsTests
     }
 
     [Fact]
+    public void Evidence_made_here_is_held_to_how_long_what_was_seen_may_be_before_it_is_written()
+    {
+        Assert.Equal((262144, 4000, 4 * 1024 * 1024), (AppEvidence.MaxValue, FactObject.MaxText, FactObject.MaxBytes));
+        var e = FactFixtures.Evidence();
+        AppEvidence With(Func<AppAssertion, AppAssertion> change) => e with { Assertions = [.. e.Assertions.Select(a => a.Id == "json.code" ? change(a) : a)] };
+        static string Text(int characters) => Canonical.Text(JsonValue.Create(new string('x', characters)));
+
+        Assert.Null(With(a => a with { Actual = Text(AppEvidence.MaxValue - 2) }).Problem);
+        Assert.Contains("262144", With(a => a with { Actual = Text(AppEvidence.MaxValue - 1) }).Problem);
+        Assert.Null(With(a => a with { Expected = Text(FactObject.MaxText - 2) }).Problem);
+        Assert.Contains("4000", With(a => a with { Expected = Text(FactObject.MaxText - 1) }).Problem);
+        // The beginning of a text that is cut is no longer than it was.
+        Assert.NotNull(With(a => a with { Actual = Text(FactObject.MaxText - 1), Cut = new AppCut(300000, Sha(Long)) }).Problem);
+        Assert.Null(With(a => a with { Actual = Text(FactObject.MaxText - 2), Cut = new AppCut(300000, Sha(Long)) }).Problem);
+
+        // Together more than a file may be: said here, where it would otherwise be written and then not read.
+        AppEvidence Many(int things) => e with { Assertions = [.. e.Assertions, .. Enumerable.Range(0, things).Select(i => new AppAssertion("contained", "json.n" + i, 10 + i, AssertionOutcome.Failed, "1", Text(250 * 1024)))] };
+        Assert.Null(Many(16).Problem);
+        Assert.Contains("4194304", Many(17).Problem);
+        Assert.Equal(FactProblem.NotJson, AppEvidence.Read(Many(17).ToJson().ToJsonString()).Problem);
+        Assert.Equal(Many(16).Fingerprint, FactFixtures.Whole(AppEvidence.Read(Many(16).ToJson().ToJsonString())).Fingerprint);
+    }
+
+    [Fact]
     public void A_file_of_evidence_is_four_mebibytes_at_most_whatever_is_in_it()
     {
         // Many things seen, each long and each within what one may be.

@@ -234,7 +234,7 @@ internal sealed class FactObject
     {
         try
         {
-            if (json == null || Encoding.UTF8.GetByteCount(json) > MaxBytes) throw new FactRefused(FactProblem.NotJson, $"{what} is not one JSON object of a size a record has.");
+            if (json == null || Encoding.UTF8.GetByteCount(json) > MaxBytes) throw new FactRefused(FactProblem.NotJson, $"{what} is not one JSON object of a size a record has: {MaxBytes} bytes at most, as UTF-8.");
             JsonDocument document;
             try { document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = MaxDepth }); }
             catch (JsonException ex) { throw new FactRefused(FactProblem.NotJson, $"{what} is not whole JSON: {ex.Message}"); }
@@ -382,11 +382,15 @@ internal sealed class FactObject
         return [.. v.EnumerateArray()];
     }
 
-    /// <summary>Any JSON value, kept as its canonical text ("null" for null). The property has to be there.</summary>
-    public string Json(string name)
+    /// <summary>
+    /// Any JSON value, kept as its canonical text ("null" for null) of <paramref name="max"/> characters at most. The
+    /// property has to be there. A record that holds something longer than any other text may be says how long with
+    /// a number of its own (<c>AppEvidence.MaxValue</c>); the file as a whole is still <see cref="MaxBytes"/> at most.
+    /// </summary>
+    public string Json(string name, int max = MaxText)
     {
         _taken.Add(name);
-        return _value.TryGetProperty(name, out var v) ? Bounded(name, Canonical.Text(v)) : throw No(FactProblem.Missing, name, "is not there.");
+        return _value.TryGetProperty(name, out var v) ? Bounded(name, Canonical.Text(v), max) : throw No(FactProblem.Missing, name, "is not there.");
     }
 
     /// <summary>A JSON object kept as its canonical text; null when the property is left out.</summary>
@@ -397,7 +401,7 @@ internal sealed class FactObject
     }
 
     /// <summary>What a kept value may be at most, as canonical text: more than that is not something a scenario or a go holds.</summary>
-    public string Bounded(string name, string canonical) => canonical.Length <= MaxText ? canonical : throw No(FactProblem.Invalid, name, $"is more than {MaxText} characters as it is kept.");
+    public string Bounded(string name, string canonical, int max = MaxText) => canonical.Length <= max ? canonical : throw No(FactProblem.Invalid, name, $"is more than {max} characters as it is kept.");
 
     /// <summary>Refuses the record: <paramref name="why"/> says what about <paramref name="name"/> isn't what it has to be.</summary>
     public FactRefused Invalid(string name, string why) => No(FactProblem.Invalid, name, why);
