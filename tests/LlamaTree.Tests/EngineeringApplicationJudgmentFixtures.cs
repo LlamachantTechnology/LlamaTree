@@ -40,24 +40,40 @@ internal static class AppJudging
     /// <summary>The same scenario for another kind of work.</summary>
     public static AppPinned Pinned(string intent) => Pinned(s => s["intent"] = intent);
 
-    /// <summary>What is built from <paramref name="commit"/>, for every profile the tests use.</summary>
-    public static IReadOnlyDictionary<string, string> Builds(string commit) => new Dictionary<string, string>
-    {
-        [Profile] = Sha("build of " + commit), ["booking-page-v1"] = Sha("page of " + commit), ["booking-window-v1"] = Sha("window of " + commit),
-    };
+    /// <summary>
+    /// What the host built from <paramref name="commit"/> for the go <paramref name="go"/>. Every go is a session
+    /// of its own with a build of its own, and two builds of one commit don't come to one digest: so no two goes
+    /// here have the same.
+    /// </summary>
+    public static string Built(string commit, string go) => Sha($"build of {commit} for {go}");
+
+    /// <summary>The process the host started for <paramref name="go"/>.</summary>
+    public static string Started(string go) => Sha("process of " + go);
+
+    /// <summary>What the host says of the go <paramref name="go"/> it started at <paramref name="target"/> for <paramref name="pinned"/>, as its <paramref name="sequence"/>th.</summary>
+    public static AppHostGo Hosted(AppPinned pinned, AppTarget target, string go, long sequence) =>
+        new(go, target.Commit, target.Tree, pinned.Spec.Profile, pinned.Identity, new AppObserved(Started(go), Built(target.Commit, go)), sequence, AppCleanup.Complete);
+
+    /// <summary>The target with <paramref name="goes"/> started by the host for <paramref name="pinned"/>, in that order, after any it has.</summary>
+    public static AppTarget Hosting(this AppTarget target, AppPinned pinned, params string[] goes) =>
+        target with { Goes = [.. target.Goes ?? [], .. goes.Select((go, i) => Hosted(pinned, target, go, (target.Goes?.Count ?? 0) + i + 1))] };
+
+    /// <summary>The target with one more go, <paramref name="go"/>, which the host says was answered by what answered <paramref name="of"/>: nothing new was built or started for it.</summary>
+    public static AppTarget Reusing(this AppTarget target, AppPinned pinned, string go, string of) =>
+        target with { Goes = [.. target.Goes ?? [], Hosted(pinned, target, go, (target.Goes?.Count ?? 0) + 1) with { Observed = new AppObserved(Started(of), Built(target.Commit, of)) }] };
 
     /// <summary>The candidate that is asked about.</summary>
     public static AppTarget Candidate(string? commit = null, string? tree = null) =>
-        new(Run, TaskId, AttemptId, CheckPurpose.Candidate, commit ?? Result, tree ?? ResultTree, Starts, null, null, Builds(commit ?? Result));
+        new(Run, TaskId, AttemptId, CheckPurpose.Candidate, commit ?? Result, tree ?? ResultTree, Starts, null, null);
 
     /// <summary>The commit the run started from, as it is asked about.</summary>
-    public static AppTarget Starting() => new(Run, "baseline", "b1", CheckPurpose.Baseline, Starts, StartsTree, Starts, null, null, Builds(Starts));
+    public static AppTarget Starting() => new(Run, "baseline", "b1", CheckPurpose.Baseline, Starts, StartsTree, Starts, null, null);
 
     /// <summary>
     /// What an honest driver delivers for one go (<paramref name="go"/>) at <paramref name="target"/>: everything
     /// the scenario expects, in order, seen as expected, but for what <paramref name="saw"/> says was seen
-    /// otherwise (by "step/assertion", as canonical JSON). The build that answered is the one asked about, a
-    /// process of this go's own answered, and everything was put away.
+    /// otherwise (by "step/assertion", as canonical JSON). What answered is what the host built and started for
+    /// this very go (<see cref="Hosted"/>), and everything was put away.
     /// </summary>
     public static AppEvidence Seen(AppPinned pinned, AppTarget target, string go, params (string Name, string Actual)[] saw)
     {
@@ -72,7 +88,7 @@ internal static class AppJudging
         Assert.All(otherwise.Keys, name => Assert.Contains(assertions, a => a.Step + "/" + a.Id == name));
         return new AppEvidence("evidence-" + go, target.RunId, target.TaskId, target.AttemptId, go, target.Purpose, target.Commit, target.Tree, target.Base, target.Target, target.LandingId,
             spec.Id, spec.Version, spec.Digest, pinned.Environment, spec.Profile, spec.ProfileVersion!.Value, spec.Driver, spec.DriverVersion!.Value,
-            new AppObserved(Sha("process of " + go), target.Builds![spec.Profile]), assertions, AppCompletion.Complete, AppCleanup.Complete, [], At);
+            new AppObserved(Started(go), Built(target.Commit, go)), assertions, AppCompletion.Complete, AppCleanup.Complete, [], At);
     }
 
     /// <summary>The evidence with one thing it reports changed.</summary>
@@ -84,8 +100,28 @@ internal static class AppJudging
 
     /// <summary>What one scenario comes to for <paramref name="target"/>. <paramref name="before"/>: what was delivered for the commit the run started from; null where that commit wasn't asked about at all.</summary>
     public static AppJudgment Judge(AppPinned pinned, AppTarget target, IEnumerable<AppEvidence> seen, IEnumerable<AppEvidence>? before = null, string collection = AppCollection.Disclosed) =>
-        AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(pinned, collection)], target, [.. seen.Select(e => AppObservation.Of(e))],
+        Ask(new AppJudgeRequest(true, [new AppAsked(pinned, collection)], target, [.. seen.Select(e => AppObservation.Of(e))],
             before == null ? null : Starting(), before == null ? null : [.. before.Select(e => AppObservation.Of(e))]));
+
+    /// <summary>
+    /// What <paramref name="request"/> comes to, with what the tests leave unsaid said as a host would say it:
+    /// where no go is listed for what is asked about (or for the starting commit), every go something was
+    /// delivered for is one the host started for the scenario it is of, each with a build and a process of its own
+    /// (<see cref="Hosted"/>), in the order of their ids. A test that is about what the host says lists the goes itself.
+    /// </summary>
+    public static AppJudgment Ask(AppJudgeRequest request)
+    {
+        AppTarget Said(AppTarget target, IReadOnlyList<AppObservation>? delivered) => target.Goes != null ? target : target with
+        {
+            Goes =
+            [
+                .. (delivered ?? []).Select(o => (Go: o.Invocation ?? o.Evidence?.InvocationId, Scenario: o.Scenario ?? o.Evidence?.Scenario)).Where(o => o.Go != null).Distinct()
+                    .OrderBy(o => o.Go, StringComparer.Ordinal).ThenBy(o => o.Scenario, StringComparer.Ordinal)
+                    .Select((o, i) => request.Scenarios.FirstOrDefault(a => a.Scenario.Spec.Id == o.Scenario) is { } asked ? Hosted(asked.Scenario, target, o.Go!, i + 1) : null).OfType<AppHostGo>(),
+            ],
+        };
+        return AppJudge.Judge(request with { Target = Said(request.Target, request.Observations), Starting = request.Starting == null ? null : Said(request.Starting, request.Baseline) });
+    }
 
     /// <summary>The one scenario of a judgment.</summary>
     public static AppScenarioResult Only(AppJudgment judgment) => Assert.Single(judgment.Scenarios);

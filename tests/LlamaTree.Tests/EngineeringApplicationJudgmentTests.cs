@@ -24,7 +24,7 @@ public class EngineeringApplicationJudgmentTests
     [Fact]
     public void With_no_application_test_set_up_nothing_is_judged_and_nothing_is_said()
     {
-        var judgment = AppJudge.Judge(new AppJudgeRequest(false, [], Candidate(), []));
+        var judgment = Ask(new AppJudgeRequest(false, [], Candidate(), []));
 
         Assert.False(judgment.Configured);
         Assert.Empty(judgment.Scenarios);
@@ -32,7 +32,7 @@ public class EngineeringApplicationJudgmentTests
         Assert.Equal(AppFact.NotConfigured, Decide(judgment).App);
         Assert.Null(Decide(judgment).AppText);
         // Set up, and no scenario: that is not the same thing, and nothing passes for it.
-        var none = AppJudge.Judge(new AppJudgeRequest(true, [], Candidate(), []));
+        var none = Ask(new AppJudgeRequest(true, [], Candidate(), []));
         Assert.True(none.Verdict.Configured);
         Assert.Equal(AppFact.Inconclusive, Decide(none).App);
     }
@@ -220,18 +220,18 @@ public class EngineeringApplicationJudgmentTests
             // Known to the host as this scenario's go: the scenario can't be judged, and is never a pass.
             var placed = AppObservation.Read(delivered, Scenario, "go-1");
             Assert.True(placed.Evidence == null && placed.Problem == problem, $"Row {i}: {placed.Problem}: {placed.Why}");
-            var result = Only(AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [placed])));
+            var result = Only(Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [placed])));
             Assert.True(result.State == AppFact.Inconclusive, $"Row {i}: {result.State}");
             Assert.Equal(AppReason.Unreadable, Assert.Single(result.Rejected).Code);
 
             // Of nobody knows which scenario, beside a whole go that passed: it may be of this one, so the pass is not all that is known.
-            var loose = AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Read(delivered), AppObservation.Of(Seen(Feature, Candidate(), "go-2"))]));
+            var loose = Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Read(delivered), AppObservation.Of(Seen(Feature, Candidate(), "go-2"))]));
             Assert.True(Only(loose).State == AppFact.Inconclusive, $"Row {i}: {Only(loose).State}");
             Assert.Contains(AppReason.Unattributed, Codes(Only(loose)));
             Assert.Equal(AppReason.Unreadable, Assert.Single(loose.Unplaced).Code);
         }
         // The control: the same text unchanged is read and passes.
-        Assert.Equal(AppFact.Passed, Only(AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Read(json, Scenario, "go-1")]))).State);
+        Assert.Equal(AppFact.Passed, Only(Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Read(json, Scenario, "go-1")]))).State);
     }
 
     // ---- of exactly what was asked about ----
@@ -278,18 +278,18 @@ public class EngineeringApplicationJudgmentTests
         var e = Seen(Feature, Candidate(), "go-9");
 
         // The host says which goes it started: a result of any other is not of this.
-        var started = Candidate() with { Invocations = ["go-1", "go-2"] };
+        var started = Candidate().Hosting(Feature, "go-1", "go-2");
         var unknown = Only(Judge(Feature, started, [e]));
         Assert.Equal((AppFact.Pending, AppReason.Foreign), (unknown.State, Assert.Single(unknown.Rejected).Code));
 
         // The host started the go for this scenario, and what came back says it is of another.
-        var renamed = AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Of(e with { Scenario = "invoices.total" }, Scenario, "go-9")]));
+        var renamed = Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Of(e with { Scenario = "invoices.total" }, Scenario, "go-9")]));
         Assert.Equal((AppFact.Pending, AppReason.Foreign), (Only(renamed).State, Assert.Single(Only(renamed).Rejected).Code));
-        var relabelled = AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Of(e, Scenario, "go-1")]));
+        var relabelled = Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Of(e, Scenario, "go-1")]));
         Assert.Equal((AppFact.Pending, AppReason.Foreign), (Only(relabelled).State, Assert.Single(Only(relabelled).Rejected).Code));
 
         // A result of a scenario nobody asked about is kept apart, and the one asked about is still missing.
-        var stray = AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Of(e with { Scenario = "invoices.total" })]));
+        var stray = Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [AppObservation.Of(e with { Scenario = "invoices.total" })]));
         Assert.Equal(AppFact.Pending, Only(stray).State);
         Assert.Equal(AppReason.Foreign, Assert.Single(stray.Unplaced).Code);
     }
@@ -300,7 +300,7 @@ public class EngineeringApplicationJudgmentTests
     public void Another_build_answering_blocks_and_is_never_a_defect_of_the_build_asked_about()
     {
         // An earlier build still answers: it accepts the overlap, which the build asked about may well not.
-        var stale = Seen(Feature, Candidate(), "go-1", (Status, "201"), (Count, "2")) with { Observed = new AppObserved(Sha("an older process"), Builds(Starts)[Profile]) };
+        var stale = Seen(Feature, Candidate(), "go-1", (Status, "201"), (Count, "2")) with { Observed = new AppObserved(Sha("an older process"), Built(Starts, "go-0")) };
 
         var result = One(stale);
 
@@ -316,7 +316,7 @@ public class EngineeringApplicationJudgmentTests
         var decision = Decide(Judge(Feature, Candidate(), [stale]));
         Assert.Equal((AppFact.Inconclusive, NextAction.Recheck), (decision.App, decision.Next));
         // The same with everything seen as expected: no pass comes of another build either.
-        Assert.Equal(AppFact.Inconclusive, One(Seen(Feature, Candidate(), "go-1") with { Observed = new AppObserved(Sha("an older process"), Builds(Starts)[Profile]) }).State);
+        Assert.Equal(AppFact.Inconclusive, One(Seen(Feature, Candidate(), "go-1") with { Observed = new AppObserved(Sha("an older process"), Built(Starts, "go-0")) }).State);
     }
 
     [Fact]
@@ -330,9 +330,12 @@ public class EngineeringApplicationJudgmentTests
             Assert.Equal(AppFact.Inconclusive, result.State);
             Assert.Equal([AppReason.TargetUnproven], Codes(result));
         }
-        // Nor does a go count where the host doesn't know what was built for the commit.
-        var unknown = Only(Judge(Feature, Candidate() with { Builds = null }, [e]));
-        Assert.Equal((AppFact.Inconclusive, AppReason.TargetUnproven), (unknown.State, Assert.Single(Codes(unknown))));
+        // Nor where the host itself didn't see what it built or which process it started for the go.
+        foreach (var unseen in new[] { new AppObserved(e.Observed.Process, null), new AppObserved(null, e.Observed.Build) })
+        {
+            var blind = Candidate() with { Goes = [Hosted(Feature, Candidate(), "go-1", 1) with { Observed = unseen }] };
+            Assert.Equal((AppFact.Inconclusive, AppReason.TargetUnproven), (Only(Judge(Feature, blind, [e])).State, Assert.Single(Codes(Only(Judge(Feature, blind, [e]))))));
+        }
     }
 
     // ---- a known failure and what is missing, both kept ----
@@ -388,7 +391,7 @@ public class EngineeringApplicationJudgmentTests
     {
         var unavailable = AppRequirement.Of([Feature.Spec], new Dictionary<string, int>());
 
-        var judgment = AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [], Availability: unavailable));
+        var judgment = Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate(), [], Availability: unavailable));
 
         var result = Only(judgment);
         Assert.True(result.Required);
@@ -438,7 +441,7 @@ public class EngineeringApplicationJudgmentTests
         Assert.Equal(NextAction.Repair, Decide(Judge(Feature, Candidate(), two)).Next);
 
         // The second go was answered by the process that answered the first: no new go from a new fixture, and the two are one.
-        var reused = One(two[0], two[1] with { Observed = two[0].Observed });
+        var reused = Only(Judge(Feature, Candidate().Hosting(Feature, "go-1").Reusing(Feature, "go-2", "go-1"), [two[0], two[1] with { Observed = two[0].Observed }]));
         Assert.Equal(AppFact.Failed, reused.State);
         Assert.Contains(AppReason.ReusedProcess, Codes(reused));
         Assert.Equal((false, AppRepairCode.Repeat), (reused.Repair.Eligible, reused.Repair.Code));
@@ -462,7 +465,7 @@ public class EngineeringApplicationJudgmentTests
 
         // A pass that the first go's own process answered is no new go, and is no pass.
         var cleanup = first with { Cleanup = AppCleanup.Uncertain };
-        var same = One(cleanup, Seen(Feature, Candidate(), "go-2") with { Observed = first.Observed });
+        var same = Only(Judge(Feature, Candidate().Hosting(Feature, "go-1").Reusing(Feature, "go-2", "go-1"), [cleanup, Seen(Feature, Candidate(), "go-2") with { Observed = first.Observed }]));
         Assert.Equal(AppFact.Inconclusive, same.State);
         Assert.Contains(AppReason.ReusedProcess, Codes(same));
     }
@@ -513,7 +516,7 @@ public class EngineeringApplicationJudgmentTests
             Seen(second, Candidate(), "go-3"), Seen(Feature, Candidate(Hex('d'), Hex('3')), "go-4"),
         ];
         AppJudgment Judged(IEnumerable<AppAsked> scenarios, IEnumerable<AppEvidence> delivered) =>
-            AppJudge.Judge(new AppJudgeRequest(true, [.. scenarios], Candidate(), [.. delivered.Select(e => AppObservation.Of(e))]));
+            Ask(new AppJudgeRequest(true, [.. scenarios], Candidate(), [.. delivered.Select(e => AppObservation.Of(e))]));
 
         var said = Said(Judged([new AppAsked(Feature), new AppAsked(second)], seen));
 
@@ -530,7 +533,7 @@ public class EngineeringApplicationJudgmentTests
     [Fact]
     public void Two_scenarios_under_one_name_are_not_judged()
     {
-        var judgment = AppJudge.Judge(new AppJudgeRequest(true, [new AppAsked(Feature), new AppAsked(Pinned(AppIntent.Refactor))], Candidate(), [AppObservation.Of(Seen(Feature, Candidate(), "go-1"))]));
+        var judgment = Ask(new AppJudgeRequest(true, [new AppAsked(Feature), new AppAsked(Pinned(AppIntent.Refactor))], Candidate(), [AppObservation.Of(Seen(Feature, Candidate(), "go-1"))]));
 
         var result = Only(judgment);
         Assert.Equal((AppFact.Inconclusive, AppReason.DuplicateScenario), (result.State, Assert.Single(Codes(result))));
@@ -737,8 +740,8 @@ public class EngineeringApplicationJudgmentTests
             Decide(Judge(Feature, Candidate(), two)).Notes);
 
         // Another build answering: which, and that nothing is decided.
-        var stale = Seen(Feature, Candidate(), "go-1", (Count, "2")) with { Observed = new AppObserved(Sha("an older process"), Builds(Starts)[Profile]) };
-        Assert.Equal($"{head} couldn't be judged on the candidate {short12}. In the go go-1 on the result: The build that answered ({Builds(Starts)[Profile][..19]}) is not the one that was asked about ({Builds(Result)[Profile][..19]}): another build of the application answered. Nothing it showed counts for or against the build asked about, and nothing is decided until that one is run. No repair is started: another build answered, which shows nothing of the one asked about. The scenario is to be run again, in a new go, against the build that was asked about.",
+        var stale = Seen(Feature, Candidate(), "go-1", (Count, "2")) with { Observed = new AppObserved(Sha("an older process"), Built(Starts, "go-0")) };
+        Assert.Equal($"{head} couldn't be judged on the candidate {short12}. In the go go-1 on the result: The build that answered ({Built(Starts, "go-0")[..19]}) is not the one the host built for this go ({Built(Result, "go-1")[..19]}): another build of the application answered. Nothing it showed counts for or against the build asked about, and nothing is decided until that one is run. No repair is started: another build answered, which shows nothing of the one asked about. The scenario is to be run again, in a new go, against the build that was asked about.",
             One(stale).Explanation);
 
         // Goes that don't agree: neither is picked.

@@ -51,7 +51,7 @@ public class EngineeringApplicationJudgmentBookingTests
     /// <summary>A variant as the candidate that is asked about: the commit it is in the sample's repository.</summary>
     private static AppTarget Candidate(string variant) => AppJudging.Candidate(Truth.Commits[variant], TreeOf(variant)) with { Base = Truth.Commits["base"] };
 
-    private static AppTarget Start() => new(Run, "baseline", "b1", CheckPurpose.Baseline, Truth.Commits["base"], TreeOf("base"), Truth.Commits["base"], null, null, Builds(Truth.Commits["base"]));
+    private static AppTarget Start() => new(Run, "baseline", "b1", CheckPurpose.Baseline, Truth.Commits["base"], TreeOf("base"), Truth.Commits["base"], null, null);
 
     /// <summary>
     /// What an HTTP driver delivers for one case when the service answers <paramref name="seen"/>: the reply's
@@ -80,7 +80,7 @@ public class EngineeringApplicationJudgmentBookingTests
         Truth.Cases.SelectMany(c => new[] { Driven(c.Id, target, go + "-1", Truth.Known(variant, c.Id)), Driven(c.Id, target, go + "-2", Truth.Known(variant, c.Id)) });
 
     private static AppJudgment Judged(AppTarget target, IEnumerable<AppEvidence> seen, IEnumerable<AppEvidence>? before = null) =>
-        AppJudge.Judge(new AppJudgeRequest(true, [.. Scenarios.Values.Select(s => new AppAsked(s))], target, [.. seen.Select(e => AppObservation.Of(e))], Start(), [.. (before ?? Driven("base", Start(), "base")).Select(e => AppObservation.Of(e))]));
+        Ask(new AppJudgeRequest(true, [.. Scenarios.Values.Select(s => new AppAsked(s))], target, [.. seen.Select(e => AppObservation.Of(e))], Start(), [.. (before ?? Driven("base", Start(), "base")).Select(e => AppObservation.Of(e))]));
 
     /// <summary>What the table says fails for a case answered as <paramref name="seen"/>, by the names evidence uses, worked out without the judge.</summary>
     private static IReadOnlyList<string> Wrong(string id, BookingSeen seen)
@@ -196,7 +196,7 @@ public class EngineeringApplicationJudgmentBookingTests
     {
         // Stale process: the correction is wanted, and the starting commit's build answers, accepting the overlap.
         var wanted = Candidate("correction");
-        var answered = Truth.Cases.Select(c => Driven(c.Id, wanted, "go-1", Truth.Known("base", c.Id)) with { Observed = new AppObserved(Sha("process of the earlier build"), Builds(Truth.Commits["base"])[Profile]) }).ToList();
+        var answered = Truth.Cases.Select(c => Driven(c.Id, wanted, "go-1", Truth.Known("base", c.Id)) with { Observed = new AppObserved(Sha("process of the earlier build"), Built(Truth.Commits["base"], "earlier")) }).ToList();
 
         var judgment = Judged(wanted, answered);
 
@@ -214,7 +214,7 @@ public class EngineeringApplicationJudgmentBookingTests
         var unproven = Judged(wanted, Truth.Cases.Select(c => Driven(c.Id, wanted, "go-1", Truth.Known("correction", c.Id)) with { Observed = new AppObserved(null, null) }));
         Assert.All(unproven.Scenarios, s => Assert.Equal((AppFact.Inconclusive, AppReason.TargetUnproven), (s.State, Assert.Single(Codes(s)))));
         // And a new go, answered by the build that was wanted, is judged for itself, with the earlier one kept beside it.
-        var again = Judged(wanted, [.. answered, .. Driven("correction", wanted, "again")]);
+        var again = Judged(wanted, [.. answered, .. Driven("correction", wanted, "later")]);
         Assert.All(again.Scenarios, s => Assert.Equal((AppFact.Passed, 3), (s.State, s.Attempts.Count)));
     }
 
@@ -223,7 +223,7 @@ public class EngineeringApplicationJudgmentBookingTests
     {
         // Cross-change: the correction alone refuses the overlap; merged with the second change it is accepted again.
         var alone = Candidate("correction");
-        var combined = new AppTarget(Run, TaskId, AttemptId, CheckPurpose.Landing, Truth.Commits["combined"], TreeOf("combined"), Truth.Commits["base"], Truth.Commits["target-moved"], "landing-1", Builds(Truth.Commits["combined"]));
+        var combined = new AppTarget(Run, TaskId, AttemptId, CheckPurpose.Landing, Truth.Commits["combined"], TreeOf("combined"), Truth.Commits["base"], Truth.Commits["target-moved"], "landing-1");
         var (seenAlone, seenCombined) = (Driven("correction", alone, "go").ToList(), Driven("combined", combined, "land").ToList());
 
         var candidate = Judged(alone, seenAlone);

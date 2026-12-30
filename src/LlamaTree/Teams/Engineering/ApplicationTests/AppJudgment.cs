@@ -56,6 +56,8 @@ internal static class AppReason
     public const string Contradictory = "contradictory";
     /// <summary>A delivery that can't be read names no scenario, so it may be of any of them.</summary>
     public const string Unattributed = "unattributed";
+    /// <summary>The host started the go for something else (another commit, tree, profile or scenario), lists it twice, or says another process answered than the delivery says.</summary>
+    public const string NotTheHosts = "notTheHosts";
 
     // ---- the scenario and what was asked ----
     /// <summary>The scenario is not pinned and approved, or its driver can't be given it: evidence can't be of it.</summary>
@@ -104,6 +106,7 @@ internal static class AppReason
         ReusedProcess => "Two goes were answered by one process.",
         Contradictory => "Goes on the same build don't agree with each other.",
         Unattributed => "A result that can't be read may be of this scenario.",
+        NotTheHosts => "A result is not of a go as the host started it.",
         NotApproved => "The scenario is not approved as it would have to be.",
         DuplicateScenario => "Two scenarios were given under one name.",
         TargetNotSaid => "What was asked about is not said exactly.",
@@ -195,13 +198,33 @@ internal static class AppRepairCode
 internal sealed record AppRepair(bool Eligible, string Code, string Why, IReadOnlyList<string> Assertions, bool Retry);
 
 /// <summary>
+/// What the host itself says of one go of a driver it started: which go, of what, and what answered. Made from the
+/// session the host ran (<see cref="Of"/>), never from anything a driver or an application delivered. Every go has a
+/// session of its own, and so a build of its own: two goes at one commit are built twice, and need not come to the
+/// same digest.
+/// </summary>
+/// <param name="Commit">The commit the host copied out and built for the go, with <paramref name="Tree"/> its tree.</param>
+/// <param name="Profile">The trusted profile it was built and started by.</param>
+/// <param name="Identity">The <see cref="AppPinned.Identity"/> of the scenario it was started for.</param>
+/// <param name="Observed">What the host saw answer: the build it made and the process it started, by their digests; each null where it didn't see.</param>
+/// <param name="Sequence">Where the go comes among the goes the host started for this: a later go has a greater one. The host's own count, never when anything was delivered.</param>
+/// <param name="Cleanup">An <see cref="AppCleanup"/>: whether the host put away what it started.</param>
+internal sealed record AppHostGo(string InvocationId, string Commit, string Tree, string Profile, string Identity, AppObserved Observed, long Sequence, string Cleanup)
+{
+    /// <summary>What <paramref name="report"/> says of the go the host ran for <paramref name="request"/>, as the host's <paramref name="sequence"/>th.</summary>
+    public static AppHostGo Of(AppSessionRequest request, AppSessionReport report, long sequence) =>
+        new(report.InvocationId, report.Build?.Commit ?? "", report.Build?.Tree ?? "", request.Pinned.Spec.Profile, request.Pinned.Identity, report.Observed, sequence, report.Cleanup);
+}
+
+/// <summary>
 /// What is asked about: the run, task and go at the task, what the go is for, the commit and its tree, the base, and
 /// the target and landing where it is of something to land.
 /// </summary>
 /// <param name="Builds">The digest of what is built and to be started, by profile; a profile that isn't there has no build that is known, and nothing is proven of it.</param>
 /// <param name="Invocations">The goes of the driver the host started for this, where it says; evidence of any other go is not of this. Null where the host doesn't say.</param>
+/// <param name="Goes">The goes of a driver the host started for this, each as the host says it answered (<see cref="AppHostGo"/>). Evidence counts only as a go that is listed here; null where the host says nothing, and then nothing counts.</param>
 internal sealed record AppTarget(string RunId, string TaskId, string AttemptId, string Purpose, string Commit, string Tree, string Base, string? Target, string? LandingId,
-    IReadOnlyDictionary<string, string>? Builds = null, IReadOnlyList<string>? Invocations = null)
+    IReadOnlyDictionary<string, string>? Builds = null, IReadOnlyList<string>? Invocations = null, IReadOnlyList<AppHostGo>? Goes = null)
 {
     /// <summary>What keeps this from being an identity, in words; null when it is one.</summary>
     public string? Problem =>
