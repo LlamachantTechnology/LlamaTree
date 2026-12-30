@@ -46,12 +46,13 @@ internal interface IGitHubPageStore
 
     /// <summary>
     /// Forgets everything kept for <paramref name="scope"/>, the number of its last reading too: for a pull request that was unlinked
-    /// and is read by nobody any more. <paramref name="byPerson"/> when the person is doing it here and now (they need no lease for it).
+    /// and is read by nobody any more. <paramref name="by"/> when the person is doing it here and now (they need no lease for it): what
+    /// the window's controls made when the person acted, never made by the caller.
     /// </summary>
-    void Forget(string scope, bool byPerson);
+    void Forget(string scope, JournalPerson? by);
 
     public const string Late = "late", NotOwner = "notOwner", NotSaved = "notSaved";
-    /// <summary>Not kept because the person paused or stopped the watch the pages are of, or a recovery holds it: whoever reads for it stops.</summary>
+    /// <summary>Not kept because the person paused, stopped or forgot the watch the pages are of, a recovery holds it, or the journal keeps no such watch: whoever reads for it stops and looks at what the journal says.</summary>
     public const string Fenced = "fenced";
 }
 
@@ -81,7 +82,7 @@ internal sealed class MemoryPageStore : IGitHubPageStore
             if (kept.TryGetValue(scope, out var have)) kept[scope] = have with { Pages = [] };
     }
 
-    public void Forget(string scope, bool byPerson)
+    public void Forget(string scope, JournalPerson? by)
     {
         lock (kept) kept.Remove(scope);
     }
@@ -90,7 +91,10 @@ internal sealed class MemoryPageStore : IGitHubPageStore
 /// <summary>
 /// Keeps pages across restarts: the pages themselves in the profile's temporary store (they hold other people's
 /// words, and go when their time is up), and in the journal one cursor per link that names them by the store's id
-/// and their digest with the number of the reading, written under the watcher's lease. A reading that ends after a
+/// and their digest with the number of the reading, written under the watcher's lease and for the watch the pages are
+/// of (the scope is its link's fingerprint): the journal keeps it only while that watch is kept and the person has not
+/// paused, stopped or forgotten it. So pages are kept for a watched pull request and for nothing else, and a reading
+/// made for no watch is not kept (<see cref="IGitHubPageStore.Fenced"/>). A reading that ends after a
 /// later one was kept is refused there (<see cref="JournalCode.Late"/>). Nothing GitHub sent is in the journal:
 /// not a validator, not an address, not a word. When the pull request is unlinked the cursor is removed. (Before the
 /// journal could remove one, a cursor was left with the value "v1 none none": one still there is read as no pages.)
@@ -188,7 +192,7 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
         {
             JournalCode.Late => IGitHubPageStore.Late,
             JournalCode.LeaseLost => IGitHubPageStore.NotOwner,
-            JournalCode.PausedByPerson or JournalCode.StoppedByPerson or JournalCode.PersonOnly => IGitHubPageStore.Fenced,
+            JournalCode.PausedByPerson or JournalCode.StoppedByPerson or JournalCode.ForgottenByPerson or JournalCode.PersonOnly or JournalCode.Unknown => IGitHubPageStore.Fenced,
             _ => IGitHubPageStore.NotSaved,
         };
     }
@@ -204,13 +208,14 @@ internal sealed class JournalPageStore(EngineeringJournal? journal, EngineeringT
 
     /// <summary>
     /// Forgets the pages and removes the cursor (<see cref="EngineeringJournal.DropCursor"/>): as the person where the person is
-    /// unlinking here, who needs no lease and is not refused for a watch they stopped; under the lease where this window holds it and
-    /// is clearing up after the person stopped the watch elsewhere. A window with neither removes no cursor: whoever can, does.
+    /// unlinking here (<paramref name="by"/>), who needs no lease and is not refused for a watch they stopped; under the lease where
+    /// this window holds it and the journal keeps nothing of the watch any more (the person forgot it). For a watch the person stopped
+    /// and that is still kept, the journal lets only the person remove it: the window the person unlinked in did.
     /// </summary>
-    public void Forget(string scope, bool byPerson)
+    public void Forget(string scope, JournalPerson? by)
     {
         Drop(scope);
-        var how = byPerson ? new JournalWrite(Actor: ReferenceActor.Person) : Owner?.Lease is { } lease ? new JournalWrite(Under: lease) : null;
+        var how = by != null ? JournalWrite.ByPerson(by) : Owner?.Lease is { } lease ? new JournalWrite(Under: lease) : null;
         if (how == null) return;
         try { Journal.DropCursor(CursorName(scope), how); }
         catch (JournalUnavailableException) { }

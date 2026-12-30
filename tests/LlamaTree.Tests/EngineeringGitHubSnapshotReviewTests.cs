@@ -224,8 +224,7 @@ public partial class EngineeringGitHubSnapshotTests
         var scene = new PrScene();
         var clock = new JournalClock(T0);
         var store = new EngineeringTempStore(elsewhere.Path, clock);
-        var owner = new PullRequestWatchOwner(Journals.Open(elsewhere, clock), "window-1");
-        Assert.Null(owner.Take());
+        var owner = Watched(elsewhere, clock);
         GitHubReads Fresh() => Reads(scene, new JournalPageStore(owner, store), time: clock, secret: GitHubHostSecret.Kept(elsewhere.Path));
         Read(await Fresh().ReadAsync(Request(1)));
         var kept = new JournalPageStore(Journals.Open(elsewhere, clock), store).Load(Link.Fingerprint);

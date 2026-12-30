@@ -40,7 +40,7 @@ public sealed partial class EngineeringGitHubWatchTests
         b.Start();
         Assert.NotNull((await a.RefreshAsync()).Snapshot);
         b.Unlink(Person);
-        Assert.True(Journals.Open(data, clock).Forget(EngineeringJournal.WatchRecord, Link.Fingerprint, new JournalWrite(Actor: ReferenceActor.Person)).Ok);
+        Assert.True(Journals.Open(data, clock).Forget(EngineeringJournal.WatchRecord, Link.Fingerprint, JournalWrite.ByPerson(Journals.Me)).Ok);
         Assert.Null(Kept());
         var asked = scene.GitHub.Seen.Count;
         clock.Pass(TimeSpan.FromMinutes(2));
@@ -59,11 +59,40 @@ public sealed partial class EngineeringGitHubWatchTests
         Assert.Equal((PrWatchState.Stopped, PrWatchReason.Forgotten, asked), (a.Status.State, a.Status.Reason, scene.GitHub.Seen.Count));
         Assert.Null(Kept());
 
-        // Linked anew, it is a new watch, and that one is first kept.
+        // A window started again with the link still in its list does not keep it either: the journal says the person forgot it.
         ownerA!.Release();
+        Ended(Watch(window: "window-3").Start(), PrWatchState.Stopped, PrWatchReason.Forgotten);
+        Assert.Null(Kept());
+        Assert.True(Journals.Open(data, clock).Read().State.WatchForgotten(Link.Fingerprint));
+
+        // Linked again by the person, it is a new watch, and that one is kept anew.
         var anew = Watch(window: "window-1");
-        Watching(anew.Start());
-        Assert.Equal(WatchState.Watching, Kept()!.State);
+        Watching(anew.Start(Person));
+        Assert.Equal((WatchState.Watching, PrPolicy.Observe), (Kept()!.State, Kept()!.Policy));
+        Assert.False(Journals.Open(data, clock).Read().State.WatchForgotten(Link.Fingerprint));
+    }
+
+    [Fact]
+    public void A_window_started_again_is_known_by_its_secret_and_has_the_lease_at_once_where_another_waits_its_whole_length()
+    {
+        const string secret = "made-at-random-by-the-host-0123456789";
+        var first = new PullRequestWatchOwner(Journals.Open(data, clock), "window-1", secret: secret);
+        Assert.Null(first.Take());
+
+        // The same window started again: the lease is its own at once, under a new number, and what its earlier start had under way is fenced out.
+        var again = new PullRequestWatchOwner(Journals.Open(data, clock), "window-1", secret: secret);
+        Assert.Null(again.Take());
+        Assert.False(first.Renew());
+
+        // The same name with another secret, or with none, is anyone: it has the lease once it has itself seen it unchanged for its whole length.
+        var other = new PullRequestWatchOwner(Journals.Open(data, clock), "window-1", secret: "another-made-at-random-9876543210");
+        var none = new PullRequestWatchOwner(Journals.Open(data, clock), "window-1");
+        Assert.Equal((JournalCode.LeaseHeld, JournalCode.LeaseHeld), (other.Take(), none.Take()));
+        clock.Pass(TimeSpan.FromMinutes(9));
+        Assert.Equal(JournalCode.LeaseHeld, other.Take());
+        clock.Pass(TimeSpan.FromMinutes(2));
+        Assert.Null(other.Take());
+        Assert.False(again.Renew());
     }
 
     [Fact]
@@ -76,8 +105,8 @@ public sealed partial class EngineeringGitHubWatchTests
         clock.Pass(TimeSpan.FromMinutes(2));
         Ended(await watch.RefreshAsync(), PrWatchState.Paused, PrWatchReason.AccessLost);
         var journal = Journals.Open(data, clock);
-        Assert.True(journal.Watch(Link, WatchState.Stopped, PrPolicy.Observe, "unlinked: in a test", new JournalWrite(Actor: ReferenceActor.Person)).Ok);
-        Assert.True(journal.Forget(EngineeringJournal.WatchRecord, Link.Fingerprint, new JournalWrite(Actor: ReferenceActor.Person)).Ok);
+        Assert.True(journal.Watch(Link, WatchState.Stopped, PrPolicy.Observe, "unlinked: in a test", JournalWrite.ByPerson(Journals.Me)).Ok);
+        Assert.True(journal.Forget(EngineeringJournal.WatchRecord, Link.Fingerprint, JournalWrite.ByPerson(Journals.Me)).Ok);
 
         Ended(watch.Resume(), PrWatchState.Stopped, PrWatchReason.Forgotten);
         Assert.Null(Kept());
@@ -195,10 +224,10 @@ public sealed partial class EngineeringGitHubWatchTests
         var paused = Kept()!;
         Assert.Equal((WatchState.Paused, null, PrPolicy.RepairLocally), (paused.State, paused.By, paused.Policy));
 
-        // More is the person's to allow, and the journal would write the pause as theirs with it: so it is not written, and says so.
+        // More is the person's to allow, and is written by itself: the pause is still LlamaTree's, for the reason it had.
         var more = watch.SetPolicy(Person, PrPolicy.PublishRepairs);
-        Assert.Equal((PullRequestWatch.PolicyNotAlone, PrPolicy.RepairLocally, PrWatchState.Paused, PrWatchReason.AccessLost), (more.NotKept, more.Policy, more.State, more.Reason));
-        Assert.Equal((paused.State, paused.Policy, paused.Why, paused.By), (Kept()!.State, Kept()!.Policy, Kept()!.Why, Kept()!.By));
+        Assert.Equal((null, PrPolicy.PublishRepairs, PrWatchState.Paused, PrWatchReason.AccessLost), (more.NotKept, more.Policy, more.State, more.Reason));
+        Assert.Equal((paused.State, PrPolicy.PublishRepairs, paused.Why, paused.By), (Kept()!.State, Kept()!.Policy, Kept()!.Why, Kept()!.By));
 
         // Less is written, and nothing else with it: the pause is still LlamaTree's, for the reason it had.
         var less = watch.SetPolicy(Person, PrPolicy.Observe);

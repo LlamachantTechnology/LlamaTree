@@ -128,9 +128,9 @@ public sealed partial class EngineeringGitHubWatchTests
         Assert.Null(ended.Snapshot);
         var cursors = Journal().Read().State.Cursors;
         Assert.DoesNotContain(cursors, c => c.Name.StartsWith("github.pages."));
-        // Unlinked, nothing of it is named any more. Paused, what was asked is still counted in the journal, so a restart does not give the watch its requests back.
-        if (unlink) Assert.Empty(cursors);
-        else Assert.Matches($"^v2 {scene.GitHub.Seen.Count} 0 - (-|credential-[0-9a-f]{{16}})$", cursors.Single(c => c.Name.StartsWith("github.watch.")).Value);
+        // Unlinked, nothing of it is named any more. Paused, the journal keeps nothing for the watch, its counting too: what was asked stays counted in the window.
+        Assert.Empty(cursors);
+        Assert.Equal(scene.GitHub.Seen.Count, reader.Requests);
         if (timeToRenew) Assert.Equal(asked, scene.GitHub.Seen.Count);
         // The lease is the reading window's still: it reads the project's other pull requests.
         Assert.NotNull(owner!.Lease);
@@ -148,6 +148,8 @@ public sealed partial class EngineeringGitHubWatchTests
         {
             Watching(reader.Resume(Person));
             Assert.Equal(PrFreshness.Current, (await reader.RefreshAsync(manual: true).WaitAsync(Soon)).Freshness);
+            // Set going again, the count is written with the next write the journal takes: all of it, the reading the pause cut short too.
+            Assert.Matches($"^v2 {scene.GitHub.Seen.Count} 0 - credential-[0-9a-f]{{16}}$", Journal().Read().State.Cursors.Single(c => c.Name.StartsWith("github.watch.")).Value);
         }
     }
 
@@ -193,12 +195,17 @@ public sealed partial class EngineeringGitHubWatchTests
         Assert.Empty(scene.Conditional.Where(p => !p.EndsWith("/pulls/7")));
     }
 
-    [Fact]
-    public async Task What_a_watch_asked_is_kept_while_the_person_has_it_paused_so_a_restart_does_not_give_it_back()
+    // The journal keeps nothing for a watch the person paused, its counting too. Paused in the window that reads, the count is written
+    // just before the pause; paused from another, a restart gives back what the reading the pause cut short had asked, and no more.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task What_a_watch_asked_before_the_person_paused_it_is_kept_over_a_restart_but_for_a_reading_another_windows_pause_cut_short(bool pausedHere)
     {
         var first = Watch(out var owner);
         first.Start();
         await first.RefreshAsync();
+        var whole = scene.GitHub.Seen.Count;
         var other = Watch(window: "window-2");
         other.Start();
         var done = false;
@@ -206,18 +213,20 @@ public sealed partial class EngineeringGitHubWatchTests
         {
             if (done || !path.Contains("/reviews")) return;
             done = true;
-            other.Pause(Person);
+            (pausedHere ? first : other).Pause(Person);
         };
         Ended(await first.RefreshAsync(manual: true).WaitAsync(Soon), PrWatchState.Paused, PrWatchReason.ByPerson);
         var asked = scene.GitHub.Seen.Count;
-        Assert.Equal(asked, first.Requests);
+        Assert.True(asked > whole);
+        Assert.Equal(asked, first.Requests);   // in the window that asked, nothing is lost
         first.Shutdown();
         owner!.Release();
 
         var next = Watch(new PullRequestWatchOptions { MaxRequests = asked }, window: "window-3");
         Ended(next.Start(), PrWatchState.Paused, PrWatchReason.ByPerson);
         Watching(next.Resume(Person));
-        Assert.Equal(asked, next.Requests);
+        Assert.Equal(pausedHere ? asked : whole, next.Requests);
+        if (!pausedHere) return;
         Ended(await next.RefreshAsync(manual: true).WaitAsync(Soon), PrWatchState.Stopped, PrWatchReason.BudgetExhausted);
         Assert.Equal(asked, scene.GitHub.Seen.Count);
     }

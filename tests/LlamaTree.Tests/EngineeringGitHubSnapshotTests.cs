@@ -146,9 +146,8 @@ public partial class EngineeringGitHubSnapshotTests
         var scene = new PrScene();
         var clock = new JournalClock(T0);
         // Pages are kept under the watcher's lease, which this start of LlamaTree and the next both hold in turn (the same window's name).
-        var owner = new PullRequestWatchOwner(Journals.Open(temp, clock), "window-1");
+        var owner = Watched(temp, clock);
         JournalPageStore Store() => new(owner, new EngineeringTempStore(temp.Path, clock));
-        Assert.Null(owner.Take());
         var first = Read(await Reads(scene, Store(), time: clock, secret: GitHubHostSecret.Kept(temp.Path)).ReadAsync(Request(1)));
         var full = scene.Full.Count;
 

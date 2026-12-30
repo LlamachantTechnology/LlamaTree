@@ -18,6 +18,16 @@ namespace LlamaTree.Tests;
 /// </summary>
 public partial class EngineeringGitHubSnapshotTests
 {
+    /// <summary>The window that reads, as pages are kept for it: the fixtures' pull request is watched in the journal, and the window holds the watcher's lease.</summary>
+    private static PullRequestWatchOwner Watched(TempFolder data, JournalClock clock, bool lease = true)
+    {
+        var journal = Journals.Open(data, clock);
+        Assert.True(journal.Watch(Link, WatchState.Watching, PrPolicy.Observe).Ok);
+        var owner = new PullRequestWatchOwner(journal, "window-1");
+        if (lease) Assert.Null(owner.Take());
+        return owner;
+    }
+
     private static GitHubReads ReadsAs(PrScene scene, IGitCredentials credentials, IGitHubPageStore? store = null, GitHubReadOptions? options = null) =>
         new(new GitHubClient(scene.GitHub, credentials, new JournalClock(T0)), store, options);
 
@@ -257,6 +267,14 @@ public partial class EngineeringGitHubSnapshotTests
         var journal = Journals.Open(temp, clock);
         var owner = new PullRequestWatchOwner(journal, "window-1");
 
+        // Under the lease, for a pull request that is not watched, nothing is kept either: pages are kept for a watch.
+        Assert.Null(owner.Take());
+        var unwatched = await Reads(new PrScene(), new JournalPageStore(owner, new EngineeringTempStore(temp.Path, clock)), time: clock).ReadAsync(Request(1));
+        Assert.Equal((PrReadOutcome.NotKept, IGitHubPageStore.Fenced, null), (unwatched.Outcome, unwatched.Reason, unwatched.Snapshot));
+        Assert.Empty(Journals.Open(temp, clock).Read().State.Cursors);
+        owner.Release();
+        Assert.True(journal.Watch(Link, WatchState.Watching, PrPolicy.Observe).Ok);
+
         // With no owner, and with one that does not hold the lease, nothing is written.
         foreach (var store in new[] { new JournalPageStore(journal, new EngineeringTempStore(temp.Path, clock)), new JournalPageStore(owner, new EngineeringTempStore(temp.Path, clock)) })
         {
@@ -440,8 +458,7 @@ public partial class EngineeringGitHubSnapshotTests
         using var temp = new TempFolder();
         var scene = new PrScene();
         var clock = new JournalClock(T0);
-        var owner = new PullRequestWatchOwner(Journals.Open(temp, clock), "window-1");
-        Assert.Null(owner.Take());
+        var owner = Watched(temp, clock);
         var secret = GitHubHostSecret.Kept(temp.Path);
         JournalPageStore Store() => new(owner, new EngineeringTempStore(temp.Path, clock));
         var first = Read(await Reads(scene, Store(), time: clock, secret: secret).ReadAsync(Request(1)));

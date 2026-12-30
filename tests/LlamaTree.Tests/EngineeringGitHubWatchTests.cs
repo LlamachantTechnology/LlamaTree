@@ -47,7 +47,7 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
     private DateTimeOffset Now => clock.GetUtcNow();
 
     /// <summary>The person, acting in the window.</summary>
-    private static readonly PrPersonAct Person = PrPersonAct.ByThePerson("in a test");
+    private static readonly PrPersonAct Person = PrPersonAct.ByThePerson(Journals.Me, "in a test");
 
     /// <summary>A watch as one window has it: its own client, journal and lease, over the one GitHub and the one data folder.</summary>
     /// <summary>How soon after a reading the person may ask for another, in the watches made here: at once, unless a test says otherwise (null for what a host has).</summary>
@@ -636,10 +636,10 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
         var one = Watch(out var owner);
         one.Start();
         await one.RefreshAsync();
-        // The window slept; another took the lease after its length had passed with no sign of life.
-        clock.Pass(TimeSpan.FromMinutes(11));
+        // The window slept; another, which saw the lease unchanged for its whole length, took it.
         var other = Watch(window: "window-2");
-        Watching(other.Start());
+        Watching(other.Start(), PrWatchReason.NotOwner);
+        clock.Pass(TimeSpan.FromMinutes(11));
         Assert.Equal(2, (await other.RefreshAsync()).Sequence);
         var asked = scene.GitHub.Seen.Count;
 
@@ -687,7 +687,7 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
     }
 
     [Fact]
-    public async Task A_watch_held_back_whose_lease_ran_out_is_held_all_the_same_and_reads_at_once_when_the_person_sets_it_going()
+    public async Task A_watch_held_back_whose_lease_ran_out_is_held_all_the_same_and_reads_once_the_person_set_it_going_and_the_lease_was_seen_to_run_out()
     {
         var first = Watch(out var owner);
         first.Start();
@@ -706,9 +706,13 @@ public sealed partial class EngineeringGitHubWatchTests : IDisposable
         Ended(second.Resume(), PrWatchState.Paused, PrWatchReason.Held);
         Assert.Equal((asked, WatchState.Held), (scene.GitHub.Seen.Count, Kept()!.State));
 
-        Watching(second.Resume(Person));
-        Assert.Equal(("window-2", WatchState.Watching), (Journals.Open(data, clock).Read().State.Leases.Single().Holder, Kept()!.State));
+        // Set going by the person, which is kept at once. The lease the copy has is nobody's, but that is not taken from the time of day:
+        // this window reads once it has itself seen it unchanged for its whole length.
+        Watching(second.Resume(Person), PrWatchReason.NotOwner);
+        Assert.Equal(("window-1", WatchState.Watching, asked), (Journals.Open(data, clock).Read().State.Leases.Single().Holder, Kept()!.State, scene.GitHub.Seen.Count));
+        clock.Pass(TimeSpan.FromMinutes(11));
         Assert.Equal(PrFreshness.Current, (await second.RefreshAsync()).Freshness);
+        Assert.Equal("window-2", Journals.Open(data, clock).Read().State.Leases.Single().Holder);
     }
 
     [Fact]

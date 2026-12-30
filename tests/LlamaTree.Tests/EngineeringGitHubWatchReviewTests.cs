@@ -440,14 +440,17 @@ public sealed partial class EngineeringGitHubWatchTests
         var watch = Watch();
         watch.Start();
         var first = await watch.RefreshAsync();
+        var two = Journal();
         var taken = false;
         scene.Before = path =>
         {
             if (taken || !path.Contains("/statuses")) return;
             taken = true;
-            // This window stood still for longer than the lease lasts, and another took it.
+            // Another window asks, is told the lease is held (this reading renewed it as it began), and from then on has seen it.
+            Assert.Equal(JournalCode.LeaseHeld, two.Acquire(PullRequestWatchOwner.LeaseName, "window-2", TimeSpan.FromMinutes(10)).Code);
+            // This window stood still for longer than the lease lasts, and the other, which saw it unchanged all that time, took it.
             clock.Pass(TimeSpan.FromMinutes(11));
-            Assert.True(Journal().Acquire(PullRequestWatchOwner.LeaseName, "window-2", TimeSpan.FromMinutes(10)).Ok);
+            Assert.True(two.Acquire(PullRequestWatchOwner.LeaseName, "window-2", TimeSpan.FromMinutes(10)).Ok);
         };
 
         var ended = await watch.RefreshAsync(manual: true).WaitAsync(Soon);
@@ -461,12 +464,15 @@ public sealed partial class EngineeringGitHubWatchTests
         Assert.Equal(1, Journal().Read().State.Cursor(JournalPageStore.CursorName(Link.Fingerprint))!.Sequence);
         Assert.Equal("window-2", Journal().Read().State.Leases.Single().Holder);
 
-        // It asks for the lease again when a reading is due, and reads once the other has gone.
+        // It asks for the lease again when a reading is due, and reads once it has itself seen the other's lease unchanged for its whole length.
         var asked = scene.GitHub.Seen.Count;
         clock.Pass(TimeSpan.FromSeconds(61));
         Watching(await watch.RefreshAsync(), PrWatchReason.NotOwner);
         Assert.Equal(asked, scene.GitHub.Seen.Count);
-        clock.Pass(TimeSpan.FromMinutes(11));
+        clock.Pass(TimeSpan.FromMinutes(9));
+        Watching(await watch.RefreshAsync(), PrWatchReason.NotOwner);
+        Assert.Equal(asked, scene.GitHub.Seen.Count);
+        clock.Pass(TimeSpan.FromMinutes(2));
         var back = await watch.RefreshAsync();
         Watching(back);
         Assert.Equal(PrFreshness.Current, back.Freshness);
