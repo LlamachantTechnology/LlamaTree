@@ -2,142 +2,186 @@ using System.Security.Cryptography;
 using System.Text;
 using LlamaTree.Git;
 using LlamaTree.Teams.Engineering.Facts;
+using LlamaTree.Teams.Engineering.Journal;
 
 namespace LlamaTree.Teams.Engineering.PullRequests;
 
 /// <summary>
 /// A pull request's candidate C combined with the target B it is into, both as pinned (<see cref="PullRequestPins"/>):
-/// made in Git's object store, as a run's own candidate is (<see cref="CandidateBuilder.CombineAsync"/>), so no
-/// folder, index or branch of anyone's is involved, and written out to look at or test only into a folder of its own
-/// that is thrown away (<see cref="WriteOutAsync"/>). The combination is a commit of its own, kept where nothing is
-/// published from and saying so in its message: what is published is only ever a candidate
-/// (<see cref="PublishRefusalAsync"/>). On a conflict it says where, what each of the three inputs has there, and
-/// which of it a task may settle within what the person granted; a resolution is taken only as a proposal explained
-/// by a diff. Before work is scheduled, before a candidate's result is accepted and before publication is prepared,
-/// the head and base are held against what was last read from GitHub (the three "Before…" here).
+/// made in Git's object store, so no folder, index or branch of anyone's is involved, and written out to look at or
+/// test only into a folder of its own that is thrown away (<see cref="WriteOutAsync"/>). The combination is a commit
+/// of its own, kept where nothing is published from and saying so in its message. On a conflict it says where, what
+/// each of the three inputs has there, and which of it a task may settle within what the person granted; a
+/// resolution is taken only as a proposal explained by a diff. Before work is scheduled, before a candidate's result
+/// is accepted and before publication is prepared, the head and base are held against what was last read from
+/// GitHub (the three "Before…" here; the last is the one way anything is ever allowed to be sent).
+/// <para>
+/// Every operation here asks first whether the repository's settings are trusted, and runs nothing where they
+/// aren't. Whether they are or not, every git command is started so that no program of the repository's, of a
+/// tree's or of the person's own settings can run (<see cref="PullRequestHeads.GitAsync"/>): no hook, and files are
+/// merged and written with no attributes at all, so no merge driver and no filter.
+/// </para>
+/// <para>
+/// What an operation makes under an id is held by the window it was given until that window is told the run was
+/// saved (<see cref="PullRequestHeads.Saved"/>): until then no sweep removes it, whatever it is told is referenced.
+/// </para>
 /// </summary>
 internal static partial class PullRequestCombinations
 {
     /// <summary>What the message of every commit made here to be tested carries: found again whatever became of the ref that kept it.</summary>
     public const string Marker = "LlamaTree-Disposable:";
 
-    /// <summary>Files no task settles a conflict in, whatever was granted: what runs in CI and what tells git how to treat files.</summary>
-    public static readonly IReadOnlyList<string> AlwaysProtected = [".github/", ".gitmodules", ".gitattributes"];
+    /// <summary>How many of a carried change's commits are kept by author and message, and how much of each message.</summary>
+    public const int MaxSquashed = 50, MaxMessage = 2000;
 
-    private const string Zero = "0000000000000000000000000000000000000000";
-    private const int MaxSent = 10000;
+    private const string Zero = PullRequestHeads.Zero;
 
-    private static readonly string[] GeneratedNames = ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "packages.lock.json", "cargo.lock", "go.sum", "poetry.lock", "gemfile.lock", "composer.lock"];
-    private static readonly string[] GeneratedEndings = [".g.cs", ".designer.cs", ".generated.cs", ".min.js", ".min.css", ".map", ".snap"];
-    private static readonly string[] GeneratedFolders = ["bin", "obj", "dist", "build", "node_modules", "vendor", "generated"];
-
-    private static Task<GitResult> Git(string repo, IEnumerable<string> args, CancellationToken ct, int? max = null, IReadOnlyDictionary<string, string?>? environment = null) =>
-        PullRequestHeads.GitAsync(repo, args, ct, max: max, environment: environment);
+    private static Task<GitResult> Git(string repo, IEnumerable<string> args, CancellationToken ct, int? max = null, IReadOnlyDictionary<string, string?>? environment = null,
+        string? stdin = null, IReadOnlyList<(string Key, string Value)>? settings = null, TimeSpan? timeout = null) =>
+        PullRequestHeads.GitAsync(repo, args, ct, timeout, max, environment, stdin, settings: settings);
 
     private static string Message(string runId, string id) =>
         $"LlamaTree engineering run: a pull request's candidate combined with its target, to be tested. Not to be published.\n\n{Marker} {runId}/{id}";
 
-    /// <summary>Whether <paramref name="path"/> is a file a tool makes: by its name, or because the person said so.</summary>
-    public static bool Generated(string path, ResolutionGrant? grant = null)
-    {
-        var parts = path.ToLowerInvariant().Split('/');
-        return GeneratedNames.Contains(parts[^1]) || GeneratedEndings.Any(e => parts[^1].EndsWith(e, StringComparison.Ordinal)) || parts[..^1].Any(GeneratedFolders.Contains)
-            || grant?.Generated is { Count: > 0 } said && CandidateBuilder.Within(path, said, StringComparison.OrdinalIgnoreCase);
-    }
+    /// <summary>Why nothing is run in <paramref name="repo"/> for <paramref name="action"/> (<see cref="PullRequestHeads.GateAsync"/>); null when it may be.</summary>
+    private static async Task<(string Status, string Why)?> Closed(string repo, string action) =>
+        await PullRequestHeads.GateAsync(repo, action) is var gate && gate.Status != null ? (gate.Status, gate.Why ?? "") : null;
 
-    /// <summary>Whether <paramref name="path"/> is one no task settles. Held without regard to case: a file that is protected is protected however it is spelled.</summary>
-    public static bool Protected(string path, ResolutionGrant? grant = null) =>
-        CandidateBuilder.Within(path, AlwaysProtected, StringComparison.OrdinalIgnoreCase) || grant?.Protected is { Count: > 0 } said && CandidateBuilder.Within(path, said, StringComparison.OrdinalIgnoreCase);
+    private static async Task<bool> InsideAsync(string repo, string ancestor, string commit, CancellationToken ct) =>
+        (await Git(repo, ["merge-base", "--is-ancestor", ancestor, commit], ct)).ExitCode == 0;
 
-    /// <summary>Why a person has to look at a conflict of <paramref name="kind"/> in <paramref name="path"/> (<see cref="HumanReview"/>); none when a task may settle it under <paramref name="grant"/>.</summary>
-    public static IReadOnlyList<string> Reasons(string path, string kind, ResolutionGrant? grant)
+    /// <summary>
+    /// Merges two commits in Git's object store with no attributes read from anywhere a commit or a folder could
+    /// put them (<paramref name="empty"/>: the tree with nothing in it), so by git's own rules for text and binaries
+    /// and by no driver. The tree, and on a conflict the paths.
+    /// </summary>
+    private static async Task<(int Exit, string? Tree, IReadOnlyList<string> Conflicts, string Error)> MergeTreeAsync(string repo, string empty, string ours, string theirs, string? common, CancellationToken ct)
     {
-        var why = new List<string>();
-        switch (kind)
-        {
-            case ConflictKind.Content or ConflictKind.AddAdd: break;
-            case ConflictKind.Delete: why.Add(HumanReview.AmbiguousDelete); break;
-            case ConflictKind.Binary: why.Add(HumanReview.Binary); break;
-            case ConflictKind.Submodule: why.Add(HumanReview.Submodule); break;
-            default: why.Add(HumanReview.Structural); break;
-        }
-        if (Generated(path, grant)) why.Add(HumanReview.Generated);
-        if (Protected(path, grant)) why.Add(HumanReview.Protected);
-        // A grant of no files is a grant of nothing: never "anywhere".
-        if (grant is not { Scope.Count: > 0 }) why.Add(HumanReview.NoGrant);
-        else if (!CandidateBuilder.Within(path, grant.Scope)) why.Add(HumanReview.OutsideScope);
-        return why;
+        string[] onto = common == null ? [] : ["--merge-base=" + common];
+        var merge = await Git(repo, ["--attr-source=" + empty, "merge-tree", "--write-tree", "--name-only", "--no-messages", .. onto, ours, theirs], ct, max: 1 << 20);
+        var lines = merge.Text.Split('\n').Select(l => l.TrimEnd('\r')).ToList();
+        return merge.ExitCode is 0 or 1 && GitIds.Full(lines[0]) && !merge.Truncated
+            ? (merge.ExitCode, lines[0], [.. lines.Skip(1).TakeWhile(l => l.Length > 0).Distinct(StringComparer.Ordinal)], "")
+            : (merge.ExitCode is 0 or 1 ? 2 : merge.ExitCode, null, [], merge.ExitCode == 129 ? "This git can't merge without a working folder and without the folder's attributes: that needs git 2.41 or later." : merge.Error.Trim());
     }
 
     // ---------------------------------------------------------------- combining
 
     /// <summary>
     /// Combines <paramref name="candidate"/> with the base of <paramref name="pins"/>, for the head of those pins.
-    /// The candidate has to build on that head (<see cref="CandidateBuilder.CheckOutputAsync"/>). GitHub's test
-    /// merge, when one is named, is told apart and never an input. Never throws for what git does.
+    /// The candidate has to be a change to that head and nothing else (<see cref="HistoryAsync"/>). GitHub's test
+    /// merge, when one is named, is told apart and never an input. An id keeps what it was first given: asked again
+    /// for the same candidate the answer is the one there was, for another it is refused. Never throws for what git
+    /// does.
     /// </summary>
+    /// <param name="window">The window this is done in: it holds the id until the run is saved.</param>
     /// <param name="id">A fresh id (<see cref="PullRequestRefs.Id"/>): an earlier combination keeps its own.</param>
     /// <param name="testMerge">M as last read from GitHub, when there is one.</param>
     /// <param name="grant">What was granted for settling conflicts: it decides only what is said of each conflict.</param>
-    public static async Task<PullRequestCombination> PrepareWas(string repo, string runId, string id, PullRequestPins pins, string candidate, PrTestMerge? testMerge = null, ResolutionGrant? grant = null, CancellationToken ct = default)
+    /// <param name="terms">What the run says of the candidate's history: the merges that were approved, the refs that are its own.</param>
+    public static async Task<PullRequestCombination> PrepareAsync(PullRequestHeads window, string repo, string runId, string id, PullRequestPins pins, string candidate, PrTestMerge? testMerge = null,
+        ResolutionGrant? grant = null, CandidateTerms? terms = null, CancellationToken ct = default)
     {
         var (head, target) = (pins.Head.Commit, pins.Base.Commit);
         var none = new PullRequestCombination(id, runId, CombinationState.Unknown, head, candidate, null, target, pins.Base.Tree, null, null, [], null, testMerge?.Commit, [], null, null, [], "");
         PullRequestCombination As(string state, string note) => none with { State = state, Note = note };
 
-        if (!PullRequestRefs.Run(runId) || !PullRequestRefs.Id(id)) return As(CombinationState.Refused, "A combination is named by the app's own ids.");
+        if (!PullRequestRefs.Run(runId) || !PullRequestRefs.Id(id) || pins.RunId != runId) return As(CombinationState.Refused, "A combination is named by the app's own ids, and is of the run its pins are of.");
         if (!GitIds.Full(candidate)) return As(CombinationState.Refused, "A candidate is named by its full commit id.");
+        if (await Closed(repo, "combine the pull request's candidate with its target") is { } gate)
+            return As(gate.Status == HeadsStatus.Untrusted ? CombinationState.Untrusted : CombinationState.Unknown, gate.Why!);
+        if (!window.Keep(runId, id)) return As(CombinationState.Refused, "Another window is at this very combination.");
         if (testMerge is { } m && (candidate == m.Commit || target == m.Commit || head == m.Commit))
             return As(CombinationState.Refused, "That is GitHub's own test merge of the pull request. It is never what is combined, tested as the combination, or published: a candidate is a change made on the pull request's head.");
-        if (await CandidateBuilder.CheckOutputAsync(repo, head, candidate, []) is { } apart)
-            return As(CombinationState.Refused, "The candidate is not a change to the pull request's head as it was pinned. " + apart);
+        if ((await HistoryAsync(repo, runId, head, candidate, terms, ct)).Problem is { } apart)
+            return As(CombinationState.Refused, "The candidate is not a change to the pull request's head as it was pinned, and nothing else. " + apart);
         if (await CandidateBuilder.TreeOfAsync(repo, candidate) is not { } candidateTree) return As(CombinationState.Unknown, "Git couldn't read the candidate.");
         // The candidate is kept for as long as this combination is: by itself, whatever the combination comes to.
-        if (await PullRequestHeads.PinWas(repo, runId, PullRequestRefs.CandidateName(id), candidate, ct) == null) return As(CombinationState.Unknown, "Git couldn't keep the candidate for the run.");
+        var pinned = await PullRequestHeads.PinAsync(repo, runId, PullRequestRefs.CandidateName(id), candidate, ct);
+        if (pinned.Pin == null)
+            return pinned.Problem == HeadsStatus.AlreadyPinned
+                ? As(CombinationState.Refused, $"The combination {id} already keeps another candidate. What a name was given doesn't move: another candidate is combined under an id of its own.")
+                : As(CombinationState.Unknown, "Git couldn't keep the candidate for the run.");
         none = none with { CandidateTree = candidateTree };
 
-        // The target first, then the candidate: what the pull request's merge into its base would be.
-        var combined = await CandidateBuilder.CombineAsync(repo, [target, candidate], message: Message(runId, id));
-        if (combined.Status == CombineStatus.Conflict)
-        {
-            var (paths, auto) = await ConflictsAsync(repo, target, candidate, grant, combined.Conflicts, ct);
-            var common = await Git(repo, ["merge-base", target, candidate], ct);
+        if (await InsideAsync(repo, target, candidate, ct))
+            return none with { State = CombinationState.UpToDate, Tree = candidateTree, Note = "The candidate already holds the target, so there is nothing to combine: the candidate itself is what is tested." };
+        if (await InsideAsync(repo, candidate, target, ct)) return As(CombinationState.Taken, "The target already holds the candidate.");
+
+        var common = await Git(repo, ["merge-base", target, candidate], ct);
+        var onto = common.Ok && GitIds.Full(common.Text.Trim()) ? common.Text.Trim() : null;
+        if (onto == null) return As(CombinationState.Unknown, "The candidate and the target build on nothing in common, so they aren't combined.");
+        // Before anything is merged: where the repository's attributes would have git merge some other way.
+        var attributes = await MergeAttributesAsync(repo, target, candidate, onto, ct);
+        if (attributes.Problem != null) return As(CombinationState.Unknown, attributes.Problem);
+        if (attributes.OwnFile)
             return none with
             {
-                State = CombinationState.Conflict, Conflicts = paths, AutoTree = auto, MergeBase = common.Ok && GitIds.Full(common.Text.Trim()) ? common.Text.Trim() : null,
+                State = CombinationState.Refused, Review = [HumanReview.MergeAttribute],
+                Note = "This repository's own attributes file (info/attributes in its folder) says how files are merged. That is in no commit, so what it would make of this merge is a person's to see: nothing is merged here.",
+            };
+        if (attributes.Custom.Count > 0)
+        {
+            var handed = attributes.Custom.Select(p => new ConflictPath(p, ConflictKind.Other, Reasons(p, ConflictKind.Other, grant, [HumanReview.MergeAttribute]), null, null, null, Found: [HumanReview.MergeAttribute])).ToList();
+            return none with
+            {
+                State = CombinationState.Conflict, Conflicts = handed, MergeBase = onto, Review = [.. handed.SelectMany(p => p.Human).Distinct(StringComparer.Ordinal)],
+                Note = $"Both sides change {string.Join(", ", attributes.Custom.Take(10))}{(attributes.Custom.Count > 10 ? "…" : "")}, and the repository's committed attributes hand the merging of that to something else than git's own way with text. Nothing is merged here, by that or without it: a person has to look.",
+            };
+        }
+        if (await EmptyTreeAsync(repo, ct) is not { } empty) return As(CombinationState.Unknown, "Git couldn't be told to merge without attributes, so nothing is merged.");
+
+        // The target first, then the candidate: what the pull request's merge into its base would be.
+        var merged = await MergeTreeAsync(repo, empty, target, candidate, null, ct);
+        if (merged.Exit == 1)
+        {
+            var (paths, auto) = await ConflictsAsync(repo, empty, target, candidate, grant, merged.Conflicts, ct);
+            return none with
+            {
+                State = CombinationState.Conflict, Conflicts = paths, AutoTree = auto, MergeBase = onto,
                 Review = [.. paths.SelectMany(p => p.Human).Distinct(StringComparer.Ordinal)],
                 Note = $"The candidate and the target change the same thing in {string.Join(", ", paths.Take(10).Select(p => p.Path))}{(paths.Count > 10 ? "…" : "")}. There is no combination to test.",
             };
         }
-        if (combined.Status != CombineStatus.Clean || combined.Commit is not { } commit) return As(CombinationState.Unknown, "The candidate couldn't be combined with the target: " + combined.Error);
-        if (commit == candidate)
-            return none with { State = CombinationState.UpToDate, Tree = candidateTree, Note = "The candidate already holds the target, so there is nothing to combine: the candidate itself is what is tested." };
-        if (commit == target) return As(CombinationState.Taken, "The target already holds the candidate.");
+        if (merged.Exit != 0 || merged.Tree is not { } tree) return As(CombinationState.Unknown, "The candidate couldn't be combined with the target: " + merged.Error);
 
         // A commit of its own: not the candidate, not GitHub's, and with exactly the two it was made of as parents.
-        if (commit == testMerge?.Commit || await PullRequestHeads.ParentsAsync(repo, commit, ct) is not [var first, var second] || first != target || second != candidate)
-            return As(CombinationState.Unknown, "The combination that was made is not a merge of the target and the candidate, in that order.");
         var kept = PullRequestRefs.Disposable(runId, id);
-        var keep = await Git(repo, ["update-ref", "--no-deref", kept, commit, Zero], ct);
-        if (!keep.Ok) return As(CombinationState.Unknown, "Git couldn't keep the combination to be tested: " + keep.Error.Trim());
+        var commit = await PullRequestHeads.ObjectAtAsync(repo, kept, ct);
+        if (commit != null)
+        {
+            // Asked again: the combination there was, when it is of these very two and came to this very tree.
+            if (await PullRequestHeads.ParentsAsync(repo, commit, ct) is not [var one, var two] || one != target || two != candidate || await CandidateBuilder.TreeOfAsync(repo, commit) != tree)
+                return As(CombinationState.Refused, $"The combination {id} was already made of something else. What a name was given doesn't move: this is combined under an id of its own.");
+        }
+        else
+        {
+            var made = await Git(repo, ["commit-tree", "--no-gpg-sign", tree, "-p", target, "-p", candidate, "-m", Message(runId, id)], ct, environment: CandidateBuilder.Identity);
+            if (!made.Ok || !GitIds.Full(made.Text.Trim())) return As(CombinationState.Unknown, "Git couldn't record the combination: " + made.Error.Trim());
+            commit = made.Text.Trim();
+            if (commit == testMerge?.Commit || commit == candidate || commit == target) return As(CombinationState.Unknown, "The combination that was made is not a commit of its own.");
+            var keep = await Git(repo, ["update-ref", "--no-deref", kept, commit, Zero], ct);
+            if (!keep.Ok) return As(CombinationState.Unknown, "Git couldn't keep the combination to be tested: " + keep.Error.Trim());
+        }
         return none with
         {
-            State = CombinationState.Clean, Commit = commit, Tree = combined.Tree, Parents = [target, candidate], Ref = kept,
+            State = CombinationState.Clean, Commit = commit, Tree = tree, Parents = [target, candidate], Ref = kept,
             Note = $"The candidate {GitIds.Short(candidate)} and the target {GitIds.Short(target)} merge by themselves, as {GitIds.Short(commit)}: a commit made to be tested, which is never published.",
         };
     }
 
     /// <summary>
-    /// The paths in conflict between <paramref name="ours"/> and <paramref name="theirs"/>, each with its kind and
-    /// what the three inputs have there, and the tree git wrote with the conflicts marked. Where git's own account
-    /// can't be read, the paths as <paramref name="known"/> names them, every one a person's to look at.
+    /// The paths in conflict between <paramref name="ours"/> and <paramref name="theirs"/>, each with its kind, what
+    /// the three inputs have there and what was found of the path itself, and the tree git wrote with the conflicts
+    /// marked. Where git's own account can't be read, the paths as <paramref name="known"/> names them, every one a
+    /// person's to look at.
     /// </summary>
-    private static async Task<(IReadOnlyList<ConflictPath> Paths, string? AutoTree)> ConflictsAsync(string repo, string ours, string theirs, ResolutionGrant? grant, IReadOnlyList<string> known, CancellationToken ct)
+    private static async Task<(IReadOnlyList<ConflictPath> Paths, string? AutoTree)> ConflictsAsync(string repo, string empty, string ours, string theirs, ResolutionGrant? grant, IReadOnlyList<string> known, CancellationToken ct)
     {
         (IReadOnlyList<ConflictPath>, string?) Unread() => ([.. known.Select(p => new ConflictPath(p, ConflictKind.Other, [.. Reasons(p, ConflictKind.Other, grant)], null, null, null))], null);
         // The tree, a NUL; each "mode object stage TAB path" NUL; an empty one; then for each thing git says, how many
         // paths, the paths, what kind of thing in a few fixed words, and the sentence, each ending in a NUL.
-        var merge = await Git(repo, ["merge-tree", "--write-tree", "-z", ours, theirs], ct, max: 8 << 20);
+        var merge = await Git(repo, ["--attr-source=" + empty, "merge-tree", "--write-tree", "-z", ours, theirs], ct, max: 8 << 20);
         if (merge.ExitCode != 1 || merge.Truncated) return Unread();
         var parts = merge.Text.Split('\0');
         if (parts.Length < 2 || !GitIds.Full(parts[0])) return Unread();
@@ -162,6 +206,24 @@ internal static partial class PullRequestCombinations
             i += count + 3;
         }
         if (stages.Count == 0) return Unread();
+
+        // What the committed attributes of either side say of these paths, and whether a side keeps one by Git LFS.
+        var found = stages.Keys.ToDictionary(p => p, _ => new SortedSet<string>(StringComparer.Ordinal), StringComparer.Ordinal);
+        foreach (var side in new[] { ours, theirs })
+        {
+            if (await AttributesAsync(repo, side, stages.Keys, ["linguist-generated", "filter", "merge"], ct) is not { } attributes) return Unread();
+            foreach (var (path, attribute, value) in attributes)
+            {
+                if (!found.TryGetValue(path, out var of)) continue;
+                if (attribute == "linguist-generated" && value is "set" or "true") of.Add(HumanReview.Generated);
+                if (attribute == "filter" && value == "lfs") of.Add(HumanReview.Lfs);
+                if (attribute == "merge" && !PlainMerge(value)) of.Add(HumanReview.MergeAttribute);
+            }
+        }
+        foreach (var (path, at) in stages)
+            foreach (var blob in at.Where(s => s is { Mode: "100644" or "100755" }).Select(s => s!.Value.Blob).Distinct(StringComparer.Ordinal))
+                if (await LfsPointerAsync(repo, blob, ct)) found[path].Add(HumanReview.Lfs);
+
         return ([.. stages.OrderBy(s => s.Key, StringComparer.Ordinal).Select(s =>
         {
             var kinds = said.GetValueOrDefault(s.Key) ?? [];
@@ -174,7 +236,8 @@ internal static partial class PullRequestCombinations
                 : Says("rename") ? ConflictKind.Rename
                 : modes.Any(m => m is not ("100644" or "100755")) || kinds.Any(k => k.StartsWith("CONFLICT", StringComparison.Ordinal) && !k.Contains("contents", StringComparison.Ordinal)) || o == null || t == null ? ConflictKind.Other
                 : b == null ? ConflictKind.AddAdd : ConflictKind.Content;
-            return new ConflictPath(s.Key, kind, [.. Reasons(s.Key, kind, grant)], b?.Blob, o?.Blob, t?.Blob);
+            IReadOnlyList<string> of = [.. found[s.Key]];
+            return new ConflictPath(s.Key, kind, [.. Reasons(s.Key, kind, grant, of)], b?.Blob, o?.Blob, t?.Blob, o?.Mode, t?.Mode, of);
         })], parts[0]);
     }
 
@@ -183,13 +246,14 @@ internal static partial class PullRequestCombinations
     /// <summary>
     /// Whether a task may be given the conflicts of <paramref name="combination"/> to settle under <paramref name="grant"/>:
     /// only when one was granted and every path in conflict is a text file, within it, that no rule keeps for a
-    /// person (a delete against a change, a binary, a submodule, a generated or protected file, anything outside the
-    /// grant). One such path and the whole is a person's: a task is not given half of a conflict.
+    /// person (a delete against a change, a binary, a submodule, a generated or protected file, one kept by Git LFS,
+    /// one whose merging the attributes hand to a driver, anything outside the grant). One such path and the whole
+    /// is a person's: a task is not given half of a conflict.
     /// </summary>
     public static ResolutionPlan Plan(PullRequestCombination combination, ResolutionGrant? grant)
     {
         if (combination.State != CombinationState.Conflict || combination.Conflicts.Count == 0) return new(false, [], [], "There is no conflict to settle.");
-        var paths = combination.Conflicts.Select(p => p with { Human = [.. Reasons(p.Path, p.Kind, grant)] }).ToList();
+        var paths = combination.Conflicts.Select(p => p with { Human = [.. Reasons(p.Path, p.Kind, grant, p.Found)] }).ToList();
         var human = paths.Where(p => p.Human.Count > 0).ToList();
         return human.Count == 0
             ? new(true, [.. paths.Select(p => p.Path)], [], $"A task may propose how to settle {paths.Count} file{(paths.Count == 1 ? "" : "s")}, and may change nothing else. What it proposes is shown as a diff before anything is made of it.")
@@ -199,20 +263,35 @@ internal static partial class PullRequestCombinations
 
     /// <summary>
     /// Takes the tree of <paramref name="resolved"/> as a proposal for settling the conflicts of <paramref name="combination"/>.
-    /// It is taken only when a task was permitted at all (<see cref="Plan"/>), it changes the conflicted files and
-    /// nothing beside them (everything else is exactly as git merged it), no file is left with conflict markers, and
-    /// no file is simply one side's whole: taking a side wholesale is a decision, and a person's. Then it is a commit
-    /// to be tested, with the target and the candidate as parents, kept as any combination is, and
-    /// <see cref="PullRequestCombination.Explanation"/> is the diff that shows what was chosen against both. Anything
-    /// else leaves the conflict as it was, with why in <see cref="PullRequestCombination.Review"/>.
+    /// It is taken only when a task was permitted at all (<see cref="Plan"/>) and, for every file in conflict:
+    /// it is changed from what git left, and nothing beside the files in conflict is; it is still a file of the kind
+    /// one of the two sides has (never a link, never another kind); it is not one side's whole, nor one side's with
+    /// only blanks and line endings changed (taking a side wholesale is a decision, and a person's); and no line of
+    /// it has the form of a conflict marker of any size (<see cref="MarkerForm"/>) unless one of the three inputs
+    /// has that very line. Then it is a commit to be tested, with the target and the candidate as parents, kept as
+    /// any combination is, and <see cref="PullRequestCombination.Explanation"/> is the diff that shows what was
+    /// chosen against both. Anything else leaves the conflict as it was, with why in
+    /// <see cref="PullRequestCombination.Review"/>.
+    /// <para>
+    /// A proposal is kept under an id, and what an id was given doesn't move. The first is kept under the
+    /// combination's own id. A second, different one is refused there and has to be given <paramref name="id"/>, an
+    /// id of its own: the first stays as it was, for whatever names it. The same proposal again is the answer there was.
+    /// </para>
     /// </summary>
-    public static async Task<PullRequestCombination> ResolveWas(string repo, PullRequestCombination combination, string resolved, ResolutionGrant? grant, CancellationToken ct = default)
+    public static async Task<PullRequestCombination> ResolveAsync(PullRequestHeads window, string repo, PullRequestCombination combination, string resolved, ResolutionGrant? grant, string? id = null, CancellationToken ct = default)
     {
         PullRequestCombination Not(string note, params string[] review) => combination with { Note = note, Review = [.. combination.Review.Concat(review).Distinct(StringComparer.Ordinal)] };
+        id ??= combination.Id;
         if (combination.State != CombinationState.Conflict || combination.AutoTree is not { } auto) return Not("There is no conflict here that a resolution could be proposed for.");
+        if (!PullRequestRefs.Run(combination.RunId) || !PullRequestRefs.Id(combination.Id) || !PullRequestRefs.Id(id)) return Not("A proposal is named by the app's own ids.");
+        if (await Closed(repo, "take a proposed resolution") is { } gate) return Not(gate.Why!);
+        if (!window.Keep(combination.RunId, id)) return Not("Another window is at this very combination.");
         var plan = Plan(combination, grant);
         if (!plan.TaskPermitted) return Not(plan.Why, [.. plan.Human.SelectMany(p => p.Human)]);
         if (!GitIds.Full(resolved) || await CandidateBuilder.TreeOfAsync(repo, resolved) is not { } tree) return Not("The proposed resolution is not a commit that is here.");
+        // What git left is read from git again, not taken from what was written down of it.
+        if (await EmptyTreeAsync(repo, ct) is not { } empty || await MergeTreeAsync(repo, empty, combination.Target, combination.Candidate, null, ct) is var again && (again.Exit != 1 || again.Tree != auto))
+            return Not("The conflict is not what git makes of the target and the candidate now, so nothing is taken as settling it.", HumanReview.Unexplained);
 
         var diff = await Git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", auto, tree, "--"], ct, max: 4 << 20);
         if (!diff.Ok || diff.Truncated) return Not("Git couldn't list what the proposed resolution changes.", HumanReview.Unexplained);
@@ -220,33 +299,53 @@ internal static partial class PullRequestCombinations
         var beside = changed.Where(p => !plan.TaskScope.Contains(p, StringComparer.Ordinal)).Order(StringComparer.Ordinal).ToList();
         if (beside.Count > 0)
             return Not($"The proposed resolution changes {beside.Count} file{(beside.Count == 1 ? "" : "s")} that were not in conflict ({string.Join(", ", beside.Take(10))}{(beside.Count > 10 ? "…" : "")}). That is more than settling the conflict: a person has to look.", HumanReview.ScopeExpansion);
+        async Task<string?> TextAsync(string? blob) => blob != null && await Git(repo, ["cat-file", "blob", blob], ct, max: 8 << 20) is { Ok: true, Truncated: false } text ? text.Text : null;
         foreach (var path in combination.Conflicts)
         {
             if (!changed.Contains(path.Path)) return Not($"{path.Path} is as git left it, with the conflict still marked in it.", HumanReview.MarkersLeft);
-            var blob = await Git(repo, ["rev-parse", "--verify", "-q", "--end-of-options", tree + ":" + path.Path], ct);
-            if (!blob.Ok || !GitIds.Full(blob.Text.Trim())) return Not($"The proposed resolution deletes {path.Path}. A file in conflict is not settled by removing it: a person has to look.", HumanReview.AmbiguousDelete);
-            if (blob.Text.Trim() == path.Ours || blob.Text.Trim() == path.Theirs)
-                return Not($"The proposed resolution takes {path.Path} whole from one side ({(blob.Text.Trim() == path.Ours ? "the target's" : "the candidate's")}), which drops what the other side did there. That is a person's to decide.", HumanReview.OneSideWhole);
-            var text = await Git(repo, ["cat-file", "blob", blob.Text.Trim()], ct, max: 8 << 20);
-            if (!text.Ok || text.Truncated) return Not($"{path.Path} as proposed can't be read to see that no conflict is left marked in it.", HumanReview.Unexplained);
-            var lines = text.Text.Split('\n');
-            if (lines.Any(l => l.StartsWith("<<<<<<< ", StringComparison.Ordinal)) && lines.Any(l => l.StartsWith(">>>>>>> ", StringComparison.Ordinal)))
+            var entry = await Git(repo, ["ls-tree", "-z", tree, "--", path.Path], ct);
+            if (!entry.Ok) return Not($"{path.Path} as proposed can't be read.", HumanReview.Unexplained);
+            if (entry.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries) is not [var line] || line.Split('\t', 2) is not [var info, var name] || name != path.Path || info.Split(' ') is not [var mode, var type, var blob])
+                return Not($"The proposed resolution deletes {path.Path}, or puts something else than a file there. A file in conflict is not settled by removing it: a person has to look.", HumanReview.AmbiguousDelete);
+            if (type != "blob" || mode is not ("100644" or "100755") || mode != path.OursMode && mode != path.TheirsMode)
+                return Not($"The proposed resolution changes what kind of file {path.Path} is ({mode}): a link, or a file that may or may not be run, where neither side has that. That is not settling what the two sides wrote: a person has to look.", HumanReview.ModeChange);
+            if (blob == path.Ours || blob == path.Theirs)
+                return Not($"The proposed resolution takes {path.Path} whole from one side ({(blob == path.Ours ? "the target's" : "the candidate's")}), which drops what the other side did there. That is a person's to decide.", HumanReview.OneSideWhole);
+            if (await TextAsync(blob) is not { } text || await TextAsync(path.Ours) is not { } ours || await TextAsync(path.Theirs) is not { } theirs)
+                return Not($"{path.Path} as proposed, or as a side has it, can't be read to see what was made of the two.", HumanReview.Unexplained);
+            var before = path.Base == null ? "" : await TextAsync(path.Base) ?? "";
+            if (Normal(text) == Normal(ours) || Normal(text) == Normal(theirs))
+                return Not($"The proposed resolution takes {path.Path} whole from one side ({(Normal(text) == Normal(ours) ? "the target's" : "the candidate's")}) but for blanks and line endings, which drops what the other side did there. That is a person's to decide.", HumanReview.OneSideWhole);
+            // A line in the form of a marker that none of the three had is one git, or whoever settled it, left there.
+            var had = ours.Split('\n').Concat(theirs.Split('\n')).Concat(before.Split('\n')).Select(l => l.TrimEnd('\r')).ToHashSet(StringComparer.Ordinal);
+            if (text.Split('\n').Select(l => l.TrimEnd('\r')).Any(l => MarkerForm(l) && !had.Contains(l)))
                 return Not($"{path.Path} as proposed still has a conflict marked in it.", HumanReview.MarkersLeft);
         }
 
-        var made = await Git(repo, ["commit-tree", "--no-gpg-sign", tree, "-p", combination.Target, "-p", combination.Candidate, "-m", Message(combination.RunId, combination.Id)], ct, environment: CandidateBuilder.Identity);
-        if (!made.Ok || !GitIds.Full(made.Text.Trim())) return Not("Git couldn't record the proposed resolution: " + made.Error.Trim());
-        var commit = made.Text.Trim();
+        var kept = PullRequestRefs.Disposable(combination.RunId, id);
+        var commit = await PullRequestHeads.ObjectAtAsync(repo, kept, ct);
+        if (commit != null)
+        {
+            if (await PullRequestHeads.ParentsAsync(repo, commit, ct) is not [var one, var two] || one != combination.Target || two != combination.Candidate || await CandidateBuilder.TreeOfAsync(repo, commit) != tree)
+                return Not($"Another proposal is already kept as {id}. What a name was given doesn't move: a second proposal is given an id of its own, and the first stays as it was.");
+        }
+        else
+        {
+            var made = await Git(repo, ["commit-tree", "--no-gpg-sign", tree, "-p", combination.Target, "-p", combination.Candidate, "-m", Message(combination.RunId, id)], ct, environment: CandidateBuilder.Identity);
+            if (!made.Ok || !GitIds.Full(made.Text.Trim())) return Not("Git couldn't record the proposed resolution: " + made.Error.Trim());
+            commit = made.Text.Trim();
+        }
         // Against both parents at once: what was chosen where the two differed.
         var shown = await Git(repo, ["diff-tree", "--cc", "--no-commit-id", "-p", "--no-ext-diff", "--no-textconv", commit], ct, max: 1 << 20);
         if (!shown.Ok || shown.Truncated || shown.Text.Trim().Length == 0)
             return Not("The proposed resolution can't be shown as a diff against both sides" + (shown.Truncated ? ": it is too much to show." : "."), HumanReview.Unexplained);
-        var kept = PullRequestRefs.Disposable(combination.RunId, combination.Id);
-        var keep = await Git(repo, ["update-ref", "--no-deref", kept, commit, Zero], ct);
-        if (!keep.Ok) return Not("Git couldn't keep the proposed resolution to be tested: " + keep.Error.Trim());
+        if (id != combination.Id && (await PullRequestHeads.PinAsync(repo, combination.RunId, PullRequestRefs.CandidateName(id), combination.Candidate, ct)).Pin == null)
+            return Not($"The id {id} already keeps another candidate. What a name was given doesn't move.");
+        if (await PullRequestHeads.ObjectAtAsync(repo, kept, ct) == null && await Git(repo, ["update-ref", "--no-deref", kept, commit, Zero], ct) is { Ok: false } keep)
+            return Not("Git couldn't keep the proposed resolution to be tested: " + keep.Error.Trim());
         return combination with
         {
-            State = CombinationState.Resolved, Commit = commit, Tree = tree, Parents = [combination.Target, combination.Candidate], Ref = kept, Review = [], Explanation = shown.Text,
+            Id = id, State = CombinationState.Resolved, Commit = commit, Tree = tree, Parents = [combination.Target, combination.Candidate], Ref = kept, Review = [], Explanation = shown.Text,
             Note = $"A resolution was proposed for {combination.Conflicts.Count} file{(combination.Conflicts.Count == 1 ? "" : "s")} and nothing else, as {GitIds.Short(commit)}: a commit made to be tested, which is never published. The diff shows what it chose against both sides.",
         };
     }
@@ -256,126 +355,41 @@ internal static partial class PullRequestCombinations
     /// <paramref name="combination"/>: a commit of its own with the candidate first and the target second as parents
     /// and the tree that was combined (or proposed and explained), kept as the run's own under
     /// <see cref="PullRequestRefs.MergeName"/>. It is not the combination that was tested (another commit, another
-    /// place, another message) and it is a new candidate: it is tested and decided as one, from nothing.
+    /// place, another message) and it is a new candidate: it is tested and decided as one, from nothing. What the
+    /// combination is, is read from git and held against what was approved. Asked again with the same approval, the
+    /// answer is the merge there was: a name once given to a commit never moves.
     /// </summary>
-    public static async Task<ApprovedMerge> ApproveMergeWas(string repo, PullRequestCombination combination, MergeApproval approval, CancellationToken ct = default)
+    public static async Task<ApprovedMerge> ApproveMergeAsync(PullRequestHeads window, string repo, PullRequestCombination combination, MergeApproval approval, CancellationToken ct = default)
     {
         static ApprovedMerge Not(string message) => new(MergeStatus.Refused, message);
-        if (combination.State is not (CombinationState.Clean or CombinationState.Resolved) || combination.Commit == null || combination.Tree is not { } tree)
+        if (combination.State is not (CombinationState.Clean or CombinationState.Resolved) || combination.Commit is not { } tested || combination.Tree is not { } tree)
             return Not(combination.State == CombinationState.UpToDate ? "The candidate already holds the target: there is nothing to merge." : "There is no combination here to make a merge of.");
         if (approval.Combination != combination.Fingerprint) return Not("That approval is of another combination than this one, or of this one before it changed.");
         if (!FactRules.Id(approval.Reference)) return Not("The approval doesn't name the decision it was given by.");
+        if (!PullRequestRefs.Run(combination.RunId) || !PullRequestRefs.Id(combination.Id)) return Not("A combination is named by the app's own ids.");
+        if (await Closed(repo, "make the approved merge") is { } gate) return new(gate.Status == HeadsStatus.Untrusted ? MergeStatus.Untrusted : MergeStatus.Failed, gate.Why!);
+        if (!window.Keep(combination.RunId, combination.Id)) return Not("Another window is at this very combination.");
+        // The combination as git keeps it: the commit under its ref, of these two parents, with this tree.
+        if (await PullRequestHeads.ObjectAtAsync(repo, PullRequestRefs.Disposable(combination.RunId, combination.Id), ct) != tested
+            || await PullRequestHeads.ParentsAsync(repo, tested, ct) is not [var first, var second] || first != combination.Target || second != combination.Candidate
+            || await CandidateBuilder.TreeOfAsync(repo, tested) != tree)
+            return Not("What git keeps as that combination is not what was approved, so no merge is made of it.");
+
+        var name = PullRequestRefs.MergeName(combination.Id);
+        if (await PullRequestHeads.ObjectAtAsync(repo, CandidateBuilder.RefOf(combination.RunId, name), ct) is { } there)
+        {
+            if (await PullRequestHeads.ParentsAsync(repo, there, ct) is [var c, var b] && c == combination.Candidate && b == combination.Target && await CandidateBuilder.TreeOfAsync(repo, there) == tree)
+                return new(MergeStatus.Made, $"The merge {GitIds.Short(there)} was made for this approval already: it is the new candidate, tested and decided as a candidate of its own.", there, tree, [c, b], CandidateBuilder.RefOf(combination.RunId, name));
+            return Not("Another merge is already kept for this combination. What a name was given doesn't move.");
+        }
         var made = await Git(repo, ["commit-tree", "--no-gpg-sign", tree, "-p", combination.Candidate, "-p", combination.Target, "-m",
             $"Merge the target ({GitIds.Short(combination.Target)}) into the pull request's branch\n\nApproved as {approval.Reference}."], ct, environment: CandidateBuilder.Identity);
         if (!made.Ok || !GitIds.Full(made.Text.Trim())) return new(MergeStatus.Failed, "Git couldn't record the merge: " + made.Error.Trim());
         var commit = made.Text.Trim();
-        if (commit == combination.Commit) return new(MergeStatus.Failed, "The merge that was made is the combination that was tested, which is never published.");
-        if (await PullRequestHeads.PinWas(repo, combination.RunId, PullRequestRefs.MergeName(combination.Id), commit, ct) is not { } pinned) return new(MergeStatus.Failed, "Git couldn't keep the merge for the run.");
-        return new(MergeStatus.Made, $"The merge {GitIds.Short(commit)} is a new candidate. Nothing shown of {GitIds.Short(combination.Candidate)}, or of the combination {GitIds.Short(combination.Commit)}, is shown of it: it is tested and decided as a candidate of its own.",
+        if (commit == tested) return new(MergeStatus.Failed, "The merge that was made is the combination that was tested, which is never published.");
+        if ((await PullRequestHeads.PinAsync(repo, combination.RunId, name, commit, ct)).Pin is not { } pinned) return new(MergeStatus.Failed, "Git couldn't keep the merge for the run.");
+        return new(MergeStatus.Made, $"The merge {GitIds.Short(commit)} is a new candidate. Nothing shown of {GitIds.Short(combination.Candidate)}, or of the combination {GitIds.Short(tested)}, is shown of it: it is tested and decided as a candidate of its own.",
             commit, pinned.Tree, pinned.Parents, pinned.Ref);
-    }
-
-    // ---------------------------------------------------------------- what is never published
-
-    /// <summary>
-    /// Why <paramref name="commit"/> may not be published onto a branch that is at <paramref name="head"/>, by the
-    /// rules that keep what was made to be tested from ever being sent; null when none of them refuses it (which
-    /// permits nothing by itself: what publishes has its own conditions). Refused: GitHub's test merge; any commit a
-    /// ref under <see cref="PullRequestRefs.DisposableRoot"/> points at; any commit that carries <see cref="Marker"/>;
-    /// and any commit that would be sent with it (those it holds and <paramref name="head"/> doesn't) that is one of
-    /// these. What can't be checked is refused.
-    /// </summary>
-    public static async Task<string?> PublishRefusalWas(string repo, string commit, string head, PrTestMerge? testMerge = null, CancellationToken ct = default)
-    {
-        const string Never = "A commit made to be tested is never published: only a candidate is.";
-        if (!GitIds.Full(commit) || !GitIds.Full(head)) return "What is published, and what it is published onto, are named by full commit ids.";
-        if (commit == testMerge?.Commit) return "That is GitHub's own test merge of the pull request. " + Never;
-        var disposable = await Git(repo, ["for-each-ref", "--format=%(objectname)", PullRequestRefs.DisposableRoot], ct, max: 4 << 20);
-        var sent = await Git(repo, ["rev-list", $"--max-count={MaxSent + 1}", commit, "^" + head, "--"], ct, max: 4 << 20);
-        if (!disposable.Ok || disposable.Truncated || !sent.Ok || sent.Truncated) return "Whether that commit was made only to be tested couldn't be checked, so it isn't published.";
-        var all = sent.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (all.Length > MaxSent) return $"More than {MaxSent} commits would be sent, which is more than is checked.";
-        var tested = disposable.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet(StringComparer.Ordinal);
-        if (tested.Contains(commit) || all.Any(tested.Contains)) return "That commit is, or holds, a combination that was made here to be tested. " + Never;
-        if (testMerge != null && all.Contains(testMerge.Commit, StringComparer.Ordinal)) return "That commit holds GitHub's own test merge of the pull request. " + Never;
-        var marked = await Git(repo, ["rev-list", "--max-count=1", "--fixed-strings", "--grep=" + Marker, commit, "^" + head, "--"], ct);
-        if (!marked.Ok) return "Whether that commit was made only to be tested couldn't be checked, so it isn't published.";
-        return marked.Text.Trim().Length > 0 ? "That commit is, or holds, one that says of itself that it was made to be tested. " + Never : null;
-    }
-
-    // ---------------------------------------------------------------- looking again
-
-    /// <summary>
-    /// How the pull request as it is now (<paramref name="now"/>) stands to <paramref name="pins"/>; null when both
-    /// its head and its base are where they were pinned.
-    /// </summary>
-    private static async Task<Revalidation?> MovedAsync(string stage, string repo, PullRequestPins pins, HeadsObservation now, PullRequestCombination? combination, CancellationToken ct)
-    {
-        if (!GitIds.Full(now.Head) || !GitIds.Full(now.Base)) return new(stage, RevalidationState.Refused, false, "What was read of the pull request doesn't name its head and base by full commit ids.");
-        var (headMoved, baseMoved) = (now.Head != pins.Head.Commit, now.Base != pins.Base.Commit);
-        if (!headMoved && !baseMoved) return null;
-        var state = RevalidationState.BaseMoved;
-        if (headMoved)
-        {
-            var here = await Git(repo, ["cat-file", "-e", now.Head + "^{commit}"], ct);
-            var builds = here.Ok ? await Git(repo, ["merge-base", "--is-ancestor", pins.Head.Commit, now.Head], ct) : null;
-            state = builds == null || builds.ExitCode is not (0 or 1) ? RevalidationState.HeadMoved : builds.Ok ? RevalidationState.HeadAdvanced : RevalidationState.Rewritten;
-        }
-        var what = state switch
-        {
-            RevalidationState.BaseMoved => $"The branch the pull request is into moved ({GitIds.Short(pins.Base.Commit)} then, {GitIds.Short(now.Base)} now): what the candidate was combined with is not what it would be merged into.",
-            RevalidationState.HeadAdvanced => $"The pull request's branch has new commits on it ({GitIds.Short(pins.Head.Commit)} then, {GitIds.Short(now.Head)} now).",
-            RevalidationState.Rewritten => $"The pull request's branch was rewritten: it no longer holds {GitIds.Short(pins.Head.Commit)}, which the work was made on. Nothing decided on the earlier diff is decided of what is there now.",
-            _ => $"The pull request's branch is somewhere else ({GitIds.Short(now.Head)}), and that commit isn't here to say whether it was added to or rewritten: taken for rewritten until it is fetched.",
-        } + (headMoved && baseMoved ? " The branch it is into moved as well." : "");
-        var why = what + " What was shown before is kept as it was, as history; the pull request has to be fetched and combined afresh.";
-        return new(stage, state, false, why, FreshCombination: true, NewDecision: headMoved, History: combination?.Supersede(what));
-    }
-
-    /// <summary>
-    /// Before work on <paramref name="pins"/> is scheduled: the pull request is still where it was pinned, or the
-    /// work isn't started on what is no longer there.
-    /// </summary>
-    public static async Task<Revalidation> BeforeSchedulingAsync(string repo, PullRequestPins pins, HeadsObservation now, CancellationToken ct = default) =>
-        await MovedAsync(RevalidationStage.Scheduling, repo, pins, now, null, ct)
-        ?? new(RevalidationStage.Scheduling, RevalidationState.Current, true, "The pull request is where it was pinned: work starts from its head.");
-
-    /// <summary>
-    /// Before a candidate's result is accepted: the pull request is still where it was pinned, and
-    /// <paramref name="candidate"/> builds on the pinned head and changes only <paramref name="scope"/>
-    /// (<see cref="CandidateBuilder.CheckOutputAsync"/>; a repair always has a scope, and none here would mean anywhere).
-    /// </summary>
-    /// <param name="combination">A combination made earlier for these pins, when there is one: it becomes history when something moved.</param>
-    public static async Task<Revalidation> BeforeAcceptingWas(string repo, PullRequestPins pins, string candidate, IReadOnlyList<string> scope, HeadsObservation now, PullRequestCombination? combination = null, CancellationToken ct = default)
-    {
-        if (await MovedAsync(RevalidationStage.Accepting, repo, pins, now, combination, ct) is { } moved) return moved;
-        return await CandidateBuilder.CheckOutputAsync(repo, pins.Head.Commit, candidate, scope) is { } apart
-            ? new(RevalidationStage.Accepting, RevalidationState.Refused, false, apart)
-            : new(RevalidationStage.Accepting, RevalidationState.Current, true, "The pull request is where it was pinned, and the candidate is a change to its head within what it may change.");
-    }
-
-    /// <summary>
-    /// Before publication of <paramref name="publish"/> is prepared: the pull request is still where it was pinned;
-    /// its branch is one that can be sent to at all; <paramref name="combination"/> is of that very candidate, head
-    /// and base, still stands, and came to something that was tested (a conflict, or a resolution that is still a
-    /// proposal, is settled first as an approved merge, which is a new candidate); and what would be sent is nothing
-    /// that was made only to be tested (<see cref="PublishRefusalAsync"/>).
-    /// </summary>
-    public static async Task<Revalidation> BeforePublicationWas(string repo, PullRequestPins pins, PullRequestCombination combination, string publish, HeadsObservation now, CancellationToken ct = default)
-    {
-        static Revalidation No(string why) => new(RevalidationStage.Publication, RevalidationState.Refused, false, why);
-        if (await MovedAsync(RevalidationStage.Publication, repo, pins, now, combination, ct) is { } moved) return moved;
-        if (!pins.Source.Publishable) return No(pins.Source.NotPublishable ?? "Nothing can be sent to this pull request's branch.");
-        if (combination.State == CombinationState.Superseded) return No("That combination no longer stands: " + combination.SupersededWhy);
-        if (combination.Head != pins.Head.Commit || combination.Target != pins.Base.Commit || combination.RunId != pins.RunId) return No("That combination was made for another head or base than the ones pinned.");
-        if (combination.Candidate != publish) return No(publish == combination.Commit ? "That is the combination that was made to be tested, not the candidate. A commit made to be tested is never published: only a candidate is."
-            : "What is to be published is not the candidate that was combined with the target.");
-        if (combination.State is not (CombinationState.Clean or CombinationState.UpToDate))
-            return No(combination.State is CombinationState.Conflict or CombinationState.Resolved
-                ? "The candidate and the target are in conflict. A resolution is a proposal: to bring the target into the pull request's branch it is approved as a merge, which is a new candidate and is tested as one."
-                : "There is no combination of that candidate with the target that could have been tested: " + combination.Note);
-        if (await PublishRefusalWas(repo, publish, now.Head, now.Merge, ct) is { } never) return No(never);
-        return new(RevalidationStage.Publication, RevalidationState.Current, true, "The pull request is where it was pinned, and the candidate is the one that was combined with its target.");
     }
 
     // ---------------------------------------------------------------- a change carried over a rewrite
@@ -385,32 +399,69 @@ internal static partial class PullRequestCombinations
     /// <paramref name="newer"/>, after a rewrite: one new commit on the new head, kept as the run's own under
     /// <see cref="PullRequestRefs.CarriedName"/>, with the diff it makes there. It is a new candidate with a new
     /// diff, and nothing decided of the earlier one is decided of it (<see cref="CarriedChange.NeedsDecision"/>).
+    /// The commits it was made of become one: who wrote each and what each said is in
+    /// <see cref="CarriedChange.Squashed"/> and, shortened, in the new commit's message. Where the rewritten branch
+    /// already has all of the change, nothing is made (<see cref="CarryStatus.NothingToCarry"/>).
     /// </summary>
     /// <param name="id">The id the carried commit is kept under: the newer preparation's.</param>
-    public static async Task<CarriedChange> CarryWas(string repo, string runId, string id, PullRequestPins earlier, string candidate, PullRequestPins newer, CancellationToken ct = default)
+    public static async Task<CarriedChange> CarryAsync(PullRequestHeads window, string repo, string runId, string id, PullRequestPins earlier, string candidate, PullRequestPins newer,
+        CandidateTerms? terms = null, CancellationToken ct = default)
     {
         static CarriedChange Not(string status, string message, IReadOnlyList<string>? conflicts = null) => new(status, message, Conflicts: conflicts);
         if (!PullRequestRefs.Run(runId) || !PullRequestRefs.Id(id)) return Not(CarryStatus.Refused, "A carried change is named by the app's own ids.");
         var (from, onto) = (earlier.Head.Commit, newer.Head.Commit);
         if (!GitIds.Full(candidate) || candidate == from) return Not(CarryStatus.Refused, "There is no change to carry: the candidate is the earlier head itself, or isn't named by its full id.");
-        if (await CandidateBuilder.CheckOutputAsync(repo, from, candidate, []) is { } apart) return Not(CarryStatus.Refused, "The candidate is not a change to the earlier head. " + apart);
+        if (await Closed(repo, "carry the change over") is { } gate) return Not(gate.Status == HeadsStatus.Untrusted ? CarryStatus.Untrusted : CarryStatus.Failed, gate.Why!);
+        if (!window.Keep(runId, id)) return Not(CarryStatus.Refused, "Another window is at this very preparation.");
+        var (apart, chain) = await HistoryAsync(repo, runId, from, candidate, terms, ct);
+        if (apart != null) return Not(CarryStatus.Refused, "The candidate is not a change to the earlier head, and nothing else. " + apart);
 
-        var merge = await Git(repo, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "--merge-base=" + from, onto, candidate], ct, max: 1 << 20);
-        var lines = merge.Text.Split('\n').Select(l => l.TrimEnd('\r')).ToList();
-        if (merge.ExitCode == 1 && lines.Count > 1 && GitIds.Full(lines[0]))
-            return Not(CarryStatus.Conflict, "The change doesn't apply to the pull request's branch as it was rewritten: the two change the same thing. It has to be made again there.", [.. lines.Skip(1).TakeWhile(l => l.Length > 0).Distinct(StringComparer.Ordinal)]);
-        if (merge.ExitCode == 129) return Not(CarryStatus.Unsupported, "This git can't carry a change over without a working folder: that needs git 2.40 or later.");
-        if (merge.ExitCode != 0 || !GitIds.Full(lines[0])) return Not(CarryStatus.Failed, "Git couldn't carry the change over: " + merge.Error.Trim());
+        var attributes = await MergeAttributesAsync(repo, onto, candidate, from, ct);
+        if (attributes.Problem != null) return Not(CarryStatus.Failed, attributes.Problem);
+        if (attributes.OwnFile || attributes.Custom.Count > 0)
+            return Not(CarryStatus.Refused, "The repository's attributes hand the merging of what both changed to something else than git's own way with text, so the change isn't carried over here: a person has to look.", attributes.Custom);
+        if (await EmptyTreeAsync(repo, ct) is not { } empty) return Not(CarryStatus.Failed, "Git couldn't be told to merge without attributes, so nothing is carried.");
+        var merged = await MergeTreeAsync(repo, empty, onto, candidate, from, ct);
+        if (merged.Exit == 1)
+            return Not(CarryStatus.Conflict, "The change doesn't apply to the pull request's branch as it was rewritten: the two change the same thing. It has to be made again there.", merged.Conflicts);
+        if (merged.Exit == 129) return Not(CarryStatus.Unsupported, merged.Error);
+        if (merged.Exit != 0 || merged.Tree is not { } tree) return Not(CarryStatus.Failed, "Git couldn't carry the change over: " + merged.Error);
+        if (tree == newer.Head.Tree || tree == await CandidateBuilder.TreeOfAsync(repo, onto))
+            return Not(CarryStatus.NothingToCarry, $"The pull request's branch as it was rewritten already has everything {GitIds.Short(candidate)} changed. There is nothing to carry over, and nothing to decide.");
 
-        var made = await Git(repo, ["commit-tree", "--no-gpg-sign", lines[0], "-p", onto, "-m", $"LlamaTree engineering run: the change of {GitIds.Short(candidate)}, carried over to a rewritten branch. To be shown and decided again."], ct, environment: CandidateBuilder.Identity);
-        if (!made.Ok || !GitIds.Full(made.Text.Trim())) return Not(CarryStatus.Failed, "Git couldn't record the carried change: " + made.Error.Trim());
-        var commit = made.Text.Trim();
+        // The commits that become one, oldest first: who wrote each and what it said.
+        static string Line(string text) => new string([.. text.Select(c => char.IsControl(c) ? ' ' : c)]).Trim();
+        var squashed = new List<CarriedCommit>();
+        foreach (var one in chain.Reverse().Take(MaxSquashed))
+        {
+            var said = await Git(repo, ["log", "-1", "--format=%an <%ae>%x00%B", one.Commit, "--"], ct, max: 1 << 20);
+            if (!said.Ok || said.Text.Split('\0', 2) is not [var author, var message]) return Not(CarryStatus.Failed, "The commits the change was made of can't be read, so who wrote them would be lost: nothing is carried.");
+            message = message.Trim();
+            squashed.Add(new CarriedCommit(one.Commit, Line(author), message.Length > MaxMessage ? message[..MaxMessage] + "…" : message));
+        }
+        var note = $"The change of {GitIds.Short(candidate)} ({chain.Count} commit{(chain.Count == 1 ? "" : "s")}) is carried over as one";
+
+        var name = PullRequestRefs.CarriedName(id);
+        var commit = await PullRequestHeads.ObjectAtAsync(repo, CandidateBuilder.RefOf(runId, name), ct);
+        if (commit != null)
+        {
+            if (await PullRequestHeads.ParentsAsync(repo, commit, ct) is not [var parent] || parent != onto || await CandidateBuilder.TreeOfAsync(repo, commit) != tree)
+                return Not(CarryStatus.Refused, $"The preparation {id} already keeps another carried change. What a name was given doesn't move.");
+        }
+        else
+        {
+            var body = string.Join("\n", squashed.Take(20).Select(s => $"Carried: {GitIds.Short(s.Commit)} by {s.Author}: {Line(s.Message.Split('\n')[0])}"));
+            var made = await Git(repo, ["commit-tree", "--no-gpg-sign", tree, "-p", onto, "-m",
+                $"LlamaTree engineering run: the change of {GitIds.Short(candidate)}, carried over to a rewritten branch. To be shown and decided again.\n\n{body}"], ct, environment: CandidateBuilder.Identity);
+            if (!made.Ok || !GitIds.Full(made.Text.Trim())) return Not(CarryStatus.Failed, "Git couldn't record the carried change: " + made.Error.Trim());
+            commit = made.Text.Trim();
+        }
         if (await DiffAsync(repo, onto, commit, ct) is not { } diff || await DiffAsync(repo, from, candidate, ct) is not { } before)
             return Not(CarryStatus.Failed, "The carried change can't be shown as a diff, so there is nothing to decide on.");
-        if (await PullRequestHeads.PinWas(repo, runId, PullRequestRefs.CarriedName(id), commit, ct) is not { } pinned) return Not(CarryStatus.Failed, "Git couldn't keep the carried change for the run.");
+        if ((await PullRequestHeads.PinAsync(repo, runId, name, commit, ct)).Pin is not { } pinned) return Not(CarryStatus.Failed, "Git couldn't keep the carried change for the run.");
         static string Digest(string text) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
-        return new(CarryStatus.Carried, $"The change is carried over as {GitIds.Short(commit)}, on {GitIds.Short(onto)}. It is a new candidate with a diff of its own: what was decided of {GitIds.Short(candidate)} is not decided of it.",
-            commit, pinned.Tree, pinned.Ref, diff, Digest(diff), Digest(before));
+        return new(CarryStatus.Carried, $"{note}, {GitIds.Short(commit)}, on {GitIds.Short(onto)}: who wrote its commits and what they said is kept with it, not in commits of their own. It is a new candidate with a diff of its own: what was decided of {GitIds.Short(candidate)} is not decided of it.",
+            commit, pinned.Tree, pinned.Ref, diff, Digest(diff), Digest(before), Squashed: squashed);
     }
 
     private static async Task<string?> DiffAsync(string repo, string from, string to, CancellationToken ct) =>
@@ -420,49 +471,92 @@ internal static partial class PullRequestCombinations
 
     /// <summary>
     /// Writes the files of <paramref name="commit"/> into <paramref name="folder"/>, a new or empty folder that is
-    /// not inside the checkout: through an index of its own, so the repository's index, folder, branches and list of
-    /// worktrees aren't involved, and no checkout hook runs. The folder is nobody's: it is thrown away
-    /// (<see cref="Discard"/>) when what it was made for is done. Null when written; else why not.
+    /// in no checkout of this repository (not the one it is asked from, not another worktree of it, not the
+    /// repository's own folder): through an index of its own kept in a folder made for it, so the repository's
+    /// index, folder, branches and list of worktrees aren't involved, and no hook runs. The files are the commit's
+    /// own bytes: no filter of the tree's, the repository's or the person's is run (so a file kept by Git LFS is
+    /// its pointer, and <see cref="WrittenCopy.LfsPointers"/> counts them), and no line ending is converted. Where
+    /// the repository has attributes of its own in no commit (info/attributes), nothing is written, because git
+    /// can't be told to leave those out. On a failure what was written is removed again. The folder is nobody's: it
+    /// is thrown away (<see cref="Discard"/>) when what it was made for is done.
     /// </summary>
-    public static async Task<string?> WriteOutWas(string repo, string commit, string folder, CancellationToken ct = default)
+    public static async Task<WrittenCopy> WriteOutAsync(string repo, string commit, string folder, CancellationToken ct = default)
     {
-        if (!GitIds.Full(commit) || await CandidateBuilder.TreeOfAsync(repo, commit) is not { } tree) return "That commit isn't in the repository.";
+        static WrittenCopy No(string why) => new(why);
+        if (!GitIds.Full(commit)) return No("That commit isn't in the repository.");
+        if (await Closed(repo, "write a commit's files out") is { } gate) return No(gate.Why!);
+        if (await CandidateBuilder.TreeOfAsync(repo, commit) is not { } tree) return No("That commit isn't in the repository.");
         string full;
         try { full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)); }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return "That is not a folder's path."; }
-        if (File.Exists(full) || Directory.Exists(full) && Directory.EnumerateFileSystemEntries(full).Any()) return "That folder isn't empty: a copy is written only into a folder of its own.";
-        if (await GitService.GetTopLevelAsync(repo) is not { } top) return "That isn't a repository with a folder of its own.";
-        if (Inside(full, top)) return "A copy is never written inside the checkout.";
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return No("That is not a folder's path."); }
+        if (File.Exists(full) || Directory.Exists(full) && Directory.EnumerateFileSystemEntries(full).Any()) return No("That folder isn't empty: a copy is written only into a folder of its own.");
 
-        var index = full + ".index";
-        var env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index, ["GIT_WORK_TREE"] = full };
+        // Every checkout of this repository and the repository's own folder, by the names they finally have.
+        if (JournalPaths.Repository(repo) is not { } where) return No("That isn't a repository with a folder of its own.");
+        var trees = await Git(repo, ["worktree", "list", "--porcelain"], ct, max: 1 << 20);
+        if (!trees.Ok || trees.Truncated) return No("Git couldn't list the checkouts of this repository, so no copy is written.");
+        var theirs = trees.Text.Split('\n').Select(l => l.TrimEnd('\r')).Where(l => l.StartsWith("worktree ", StringComparison.Ordinal)).Select(l => l["worktree ".Length..])
+            .Append(where.WorkTree).Append(where.CommonDir).ToList();
+        if (string.Equals(Path.GetFileName(where.CommonDir), ".git", StringComparison.OrdinalIgnoreCase) && Path.GetDirectoryName(where.CommonDir) is { Length: > 0 } main) theirs.Add(main);
         try
         {
+            if (theirs.Any(f => JournalPaths.Inside(full, f))) return No("A copy is never written inside a checkout of this repository, or inside the repository's own folder.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return No("Where that folder lies couldn't be made out, so no copy is written."); }
+
+        if (await OwnAttributesAsync(repo, ct) is not { } own) return No("The repository's own attributes file couldn't be read, so no copy is written.");
+        if (own.Count > 0) return No("This repository has attributes of its own in no commit (info/attributes in its folder). Git can't be told to leave them out, and they could change the files as they are written or start a program: no copy is written.");
+        if (await EmptyTreeAsync(repo, ct) is not { } empty) return No("Git couldn't be told to write files without attributes, so no copy is written.");
+
+        var made = !Directory.Exists(full);
+        DirectoryInfo? mine = null;
+        try
+        {
+            mine = Directory.CreateTempSubdirectory("lt-index-");
+            var env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = Path.Combine(mine.FullName, "index"), ["GIT_WORK_TREE"] = full };
             Directory.CreateDirectory(full);
             var read = await Git(repo, ["read-tree", tree], ct, environment: env);
-            var written = read.Ok ? await PullRequestHeads.GitAsync(repo, ["checkout-index", "-a", "-u"], ct, TimeSpan.FromMinutes(10), environment: env) : read;
-            return written.Ok ? null : "The commit's files couldn't be written out: " + written.Error.Trim();
+            // With attributes read from the tree that has none: no filter, no conversion, whatever a .gitattributes in the commit says.
+            var written = read.Ok
+                ? await Git(repo, ["--attr-source=" + empty, "checkout-index", "-a", "-u"], ct, environment: env, settings: [("core.autocrlf", "false"), ("core.safecrlf", "false")], timeout: TimeSpan.FromMinutes(10))
+                : read;
+            if (!written.Ok)
+            {
+                Unwrite(full, made);
+                return No(written.ExitCode == 129 ? "This git can't write files without the commit's own attributes: that needs git 2.41 or later." : "The commit's files couldn't be written out: " + written.Error.Trim());
+            }
+            var pointers = 0;
+            var listed = await Git(repo, ["ls-tree", "-r", "-l", "-z", tree], ct, max: 32 << 20);
+            if (listed.Ok && !listed.Truncated)
+                foreach (var entry in listed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+                    if (entry.Split('\t', 2) is [var info, var path] && info.Split(' ', StringSplitOptions.RemoveEmptyEntries) is [var mode, "blob", _, var size] && mode.StartsWith("100", StringComparison.Ordinal)
+                        && long.TryParse(size, out var bytes) && bytes is > 100 and <= 1024 && Path.Combine(full, path) is var file && File.Exists(file)
+                        && File.ReadAllText(file).StartsWith("version https://git-lfs.github.com/spec/", StringComparison.Ordinal)) pointers++;
+            return new(null, "The files are the commit's own bytes: no filter was run and no line ending converted."
+                + (pointers > 0 ? $" {pointers} of them {(pointers == 1 ? "is a Git LFS pointer" : "are Git LFS pointers")}: the pointer{(pointers == 1 ? "" : "s")}, not the file{(pointers == 1 ? "" : "s")} kept elsewhere." : ""), pointers);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return "The folder couldn't be made: " + ex.Message; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Unwrite(full, made);
+            return No("The folder couldn't be made or written: " + ex.Message);
+        }
         finally
         {
-            try { File.Delete(index); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            if (mine != null) Discard(mine.FullName);
         }
     }
 
-    /// <summary>Whether <paramref name="path"/> is <paramref name="folder"/> or under it, as the folders really are.</summary>
-    private static bool Inside(string path, string folder)
+    /// <summary>Takes away what a go at writing out left: the folder when it was made for it, else only what is in it (it was empty before).</summary>
+    private static void Unwrite(string folder, bool made)
     {
-        static string Real(string p)
+        if (made) { Discard(folder); return; }
+        try
         {
-            // What isn't there yet has no real name of its own: its nearest folder that is there has.
-            var (at, rest) = (Path.TrimEndingDirectorySeparator(Path.GetFullPath(p)), "");
-            while (!Directory.Exists(at) && Path.GetDirectoryName(at) is { Length: > 0 } up) (at, rest) = (up, Path.Combine(Path.GetFileName(at), rest));
-            return Path.TrimEndingDirectorySeparator(Path.Combine(OriginPaths.Real(at), rest));
+            foreach (var entry in Directory.EnumerateFileSystemEntries(folder))
+                if (Directory.Exists(entry) && !File.GetAttributes(entry).HasFlag(FileAttributes.ReparsePoint)) Discard(entry);
+                else { File.SetAttributes(entry, FileAttributes.Normal); File.Delete(entry); }
         }
-        var (a, b) = (Real(path), Real(folder));
-        var how = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
-        return a.Equals(b, how) || a.StartsWith(b + Path.DirectorySeparatorChar, how);
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
     /// <summary>Throws a folder <see cref="WriteOutAsync"/> made away. A link inside it is removed, not followed.</summary>
@@ -478,15 +572,56 @@ internal static partial class PullRequestCombinations
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
-    // ---------------------------------------------------------------- against an explicit target, as a landing is prepared
+    // ---------------------------------------------------------------- against the pinned base, as a landing is prepared
+
+    /// <summary>How a prepared landing words what it found when the target is a pull request's base, and what its combination says of itself.</summary>
+    private static LandingWords Words(string runId, string id, string empty) => new()
+    {
+        Message = $"LlamaTree engineering run: a result combined with a pull request's base, to be checked. Not to be published.\n\n{Marker} {runId}/landing-{id}",
+        AttributeSource = empty,
+        Environment = PullRequestHeads.SafeEnvironment(),
+        Unread = "The pull request is no longer where it was pinned, or couldn't be read again. Observe it, fetch it and prepare this afresh.",
+        Conflict = files => $"The pull request's base and the result change the same lines in {files}. Nothing checked can be offered: the conflict is settled first, and what comes of that is a new candidate.",
+        NotCombined = "The result couldn't be combined with the pull request's base: ",
+        TakenExactly = "The pull request's base already holds the result: it is at exactly the result's commit.",
+        Taken = "The pull request's base already holds the result.",
+        Unchanged = decision => "The result already holds the pull request's base, so the result itself is what would be merged, unchanged. That it is the same commit says only that: "
+            + (decision != null ? $"what the run showed of it stands as it was. {decision.Text}. Checks: {decision.ChecksText}. Reviews: {decision.ReviewsText}." : "what the run showed of it isn't known here."),
+        KeptMoving = "The pull request kept moving while this was being checked, three times over, so nothing was checked against it as it is now. Try again when it rests.",
+        NoChecks = "The run has no checks to run on the result combined with the pull request's base.",
+        Combined = l => $"The result combined with the pull request's base as it was ({l.Tip?[..Math.Min(10, l.Tip.Length)]}) passes the run's checks, held against the tests of both. That combination was made to be checked and is never published, and nobody has reviewed the two together.",
+        NotPassed = (tip, note) => $"The result combined with the pull request's base as it was ({tip}) doesn't pass the run's checks: {note} Nothing is offered. The run's own result stands as it was.",
+    };
 
     /// <summary>
-    /// What <see cref="EngineeringLandings.PrepareAsync"/> does for the branch checked out in a folder, for a target
-    /// that is given: <paramref name="candidate"/> combined with the commit <paramref name="target"/>, checked by the
-    /// run's own checks and held against the tests of both. No folder is read: the target is the pinned base,
-    /// whatever anyone has checked out.
+    /// What <see cref="EngineeringLandings.PrepareAsync"/> does for the branch checked out in a folder, for a pull
+    /// request's pinned base: <paramref name="candidate"/> combined with the base of <paramref name="pins"/>,
+    /// checked by the run's own checks and held against the tests of both. No folder is read. The pull request is
+    /// read again through <paramref name="current"/> when a round begins and once its checks are in: where it is no
+    /// longer at the pinned head and base (or can't be read), nothing checked is offered. The candidate is held to
+    /// the one rule for a candidate's history first, and nothing is run where the repository isn't trusted. What is
+    /// combined here says of itself that it is not to be published, and is said in words of a pull request's own.
     /// </summary>
-    /// <param name="branch">The branch the target is, to show; null when it has none.</param>
-    public static Task<(EngineeringLanding Landing, List<EngineeringEvidence> Evidence)> LandingWas(EngineeringRun run, string candidate, string target, string? branch, CheckRunner checks, string id, DateTime now, CancellationToken ct = default) =>
-        EngineeringLandings.PrepareAtAsync(run, candidate, () => Task.FromResult<(string? Tip, string? Branch)>((target, branch)), checks, id, now, ct);
+    /// <param name="current">The pull request as it is now, asked each time; null when it can't be read.</param>
+    public static async Task<(EngineeringLanding Landing, List<EngineeringEvidence> Evidence)> LandingAsync(EngineeringRun run, PullRequestPins pins, string candidate, Func<Task<HeadsObservation?>> current,
+        CheckRunner checks, string id, DateTime now, CandidateTerms? terms = null, CancellationToken ct = default)
+    {
+        (EngineeringLanding, List<EngineeringEvidence>) No(string why) => (new EngineeringLanding { Id = id, At = now, Result = candidate, Outcome = LandingOutcome.Unknown, Note = why }, []);
+        if (pins.RunId != run.RunId || !PullRequestRefs.Run(run.RunId)) return No("Those pins are of another run.");
+        if (await Closed(run.RepoIdentity, "check the result combined with the pull request's base") is { } gate) return No(gate.Why!);
+        if ((await HistoryAsync(run.RepoIdentity, run.RunId, pins.Head.Commit, candidate, terms, ct)).Problem is { } apart)
+            return No("The result is not a change to the pull request's head as it was pinned, and nothing else. " + apart);
+        var common = await Git(run.RepoIdentity, ["merge-base", pins.Base.Commit, candidate], ct);
+        var attributes = await MergeAttributesAsync(run.RepoIdentity, pins.Base.Commit, candidate, common.Ok && GitIds.Full(common.Text.Trim()) ? common.Text.Trim() : null, ct);
+        if (attributes.Problem != null) return No(attributes.Problem);
+        if (attributes.OwnFile || attributes.Custom.Count > 0)
+            return No("The repository's attributes hand the merging of what both changed to something else than git's own way with text, so the two aren't combined here: a person has to look.");
+        if (await EmptyTreeAsync(run.RepoIdentity, ct) is not { } empty) return No("Git couldn't be told to merge without attributes, so nothing is combined.");
+
+        const string Heads = "refs/heads/";
+        var branch = pins.Source.BaseRef.StartsWith(Heads, StringComparison.Ordinal) ? pins.Source.BaseRef[Heads.Length..] : pins.Source.BaseRef;
+        async Task<(string? Tip, string? Branch)> Target() =>
+            await current() is { } seen && seen.Head == pins.Head.Commit && seen.Base == pins.Base.Commit ? (pins.Base.Commit, branch) : (null, branch);
+        return await EngineeringLandings.PrepareAtAsync(run, candidate, Target, checks, id, now, ct, words: Words(run.RunId, id, empty));
+    }
 }

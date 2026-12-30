@@ -1,0 +1,229 @@
+using LlamaTree.Git.GitHub;
+using LlamaTree.Teams.Engineering.Facts;
+
+namespace LlamaTree.Teams.Engineering.PullRequests;
+
+/// <summary>
+/// That one commit may be sent to one branch, as it stood at one look: the only thing whoever publishes goes by.
+/// There is one way to come by one, <see cref="PullRequestCombinations.BeforePublicationAsync"/>, which looks at
+/// everything again in git and at the pull request as it was just read; nothing else can make one, and nothing
+/// written down earlier (a combination's state, whether a source said it could be sent to) is taken on its word.
+/// <para>
+/// It permits, and it does nothing: it is not a push, and it can't keep anyone from pushing something else. What it
+/// says is of the moment it was made; whoever sends holds the host to <see cref="ExpectedOld"/>.
+/// </para>
+/// </summary>
+internal sealed class MaySend
+{
+    private MaySend(string commit, string branch, string expectedOld, string remote) => (Commit, Branch, ExpectedOld, Remote) = (commit, branch, expectedOld, remote);
+
+    /// <summary>The candidate, by its full id: this commit and no other.</summary>
+    public string Commit { get; }
+    /// <summary>The pull request's branch, written in full (refs/heads/…).</summary>
+    public string Branch { get; }
+    /// <summary>Where that branch has to be still for the commit to be sent: the pull request's head as pinned and as just read.</summary>
+    public string ExpectedOld { get; }
+    /// <summary>The checkout's remote the pull request was fetched through. Where a push to it goes is the sender's to resolve.</summary>
+    public string Remote { get; }
+
+    /// <summary>What whoever sends still has to do, because nothing here can.</summary>
+    private static readonly string[] Left =
+    [
+        "Where a push to this remote and branch goes is not looked at here: a push address (remote.<name>.pushurl), a rewritten one (url.<base>.pushInsteadOf) and the branch's own push settings are the sender's to resolve, and to hold against the repository the pull request's branch is in.",
+        "Send exactly this commit to exactly this branch, and only while the branch is still at the expected commit (a lease on that value): never forced without it, and never from a ref of LlamaTree's own.",
+        "Whether the account may push there, and what the host's rules for the branch require, are asked of the host by the sender.",
+        "Whether the pull request is still open, and whether it is a draft, is not looked at here.",
+        "This is of one moment. If anything is waited for before sending, the pull request is observed again and this is asked again.",
+    ];
+
+    /// <summary>The whole of <see cref="PullRequestCombinations.BeforePublicationAsync"/>.</summary>
+    internal static async Task<PublicationCheck> AskAsync(string repo, PullRequestPins pins, PullRequestCombination combination, string publish, IReadOnlyList<string> scope, PrBinding binding,
+        HeadsObservation now, CandidateTerms? terms, CancellationToken ct)
+    {
+        const string Never = "A commit made to be tested is never published: only a candidate is.";
+        IReadOnlyList<string> remarks = now.Merge == null && now.MergeKnown ? [.. Left, "GitHub named no test merge of its own at this look, so none could be told apart from the candidate by its id."] : Left;
+        PublicationCheck No(string why) => new(new Revalidation(RevalidationStage.Publication, RevalidationState.Refused, false, why), null, remarks);
+
+        if (!GitIds.Full(publish)) return No("What is published is named by its full commit id.");
+        if (!PullRequestRefs.Run(pins.RunId) || !PullRequestRefs.Id(pins.Id) || !PullRequestRefs.Id(combination.Id)) return No("Pins and a combination are named by the app's own ids.");
+        if (await PullRequestHeads.GateAsync(repo, "prepare publication") is var gate && gate.Status != null) return No(gate.Why!);
+        // What was read of the pull request has to say what GitHub's own merge is: without that it can't be told apart.
+        if (!now.MergeKnown)
+            return No("What was read of the pull request doesn't say what GitHub's own test merge is, so nothing could be told apart from it. Publication is prepared only on a snapshot of the pull request that says.");
+        if (binding.Head != now.Head || binding.Base != now.Base) return No("The pull request as it was linked and as it was just read are not at the same head and base: observe it again.");
+        if (await PullRequestCombinations.MovedAsync(RevalidationStage.Publication, repo, pins, now, combination, ct) is { } moved) return new(moved, null, remarks);
+
+        // Whose the branch is, from what was just read of the pull request, not from what was written down when it was pinned.
+        var source = PullRequestSource.Of(binding, pins.Source.Remote);
+        if (!source.Publishable) return No(source.NotPublishable ?? "Nothing can be sent to this pull request's branch.");
+        if (source.Problem is { } unnamed) return No(unnamed);
+        if (binding.Link.RunId != pins.RunId || source.HeadRef != pins.Source.HeadRef || source.BaseRef != pins.Source.BaseRef || source.Kind != pins.Source.Kind)
+            return No("The pull request as it was just read is not the one these pins are of (another run, branch or base).");
+
+        // The pins and the candidate, as git keeps them.
+        if (await PullRequestHeads.ObjectAtAsync(repo, CandidateBuilder.RefOf(pins.RunId, PullRequestRefs.HeadName(pins.Id)), ct) != pins.Head.Commit
+            || await PullRequestHeads.ObjectAtAsync(repo, CandidateBuilder.RefOf(pins.RunId, PullRequestRefs.BaseName(pins.Id)), ct) != pins.Base.Commit)
+            return No("What git keeps as the pinned head and base is not what these pins say, so nothing is published on them.");
+        if (combination.State == CombinationState.Superseded) return No("That combination no longer stands: " + combination.SupersededWhy);
+        if (combination.Head != pins.Head.Commit || combination.Target != pins.Base.Commit || combination.RunId != pins.RunId) return No("That combination was made for another head or base than the ones pinned.");
+        if (publish == now.Merge?.Commit) return No("That is GitHub's own test merge of the pull request. " + Never);
+        var candidate = await PullRequestHeads.ObjectAtAsync(repo, CandidateBuilder.RefOf(pins.RunId, PullRequestRefs.CandidateName(combination.Id)), ct);
+        var tested = await PullRequestHeads.ObjectAtAsync(repo, PullRequestRefs.Disposable(pins.RunId, combination.Id), ct);
+        if (publish == tested || publish == combination.Commit) return No("That is the combination that was made to be tested, not the candidate. " + Never);
+        if (candidate == null || publish != candidate || publish != combination.Candidate) return No("What is to be published is not the candidate that was combined with the target: only the commit this combination keeps as its candidate is.");
+
+        // What the candidate would bring with it, and what it changes.
+        var (apart, chain) = await PullRequestCombinations.HistoryAsync(repo, pins.RunId, pins.Head.Commit, publish, terms, ct);
+        if (apart != null) return No(apart);
+        if (now.Merge != null && chain.Any(c => c.Commit == now.Merge.Commit)) return No("That commit holds GitHub's own test merge of the pull request. " + Never);
+        if (await PullRequestCombinations.ScopeProblemAsync(repo, chain, scope, ct) is { } outside) return No(outside);
+
+        // Where the two stand to each other, asked of git now: the candidate holds the base, or there is a
+        // combination of exactly these two here that is what git makes of them by itself.
+        if (!await PullRequestCombinations.HoldsAsync(repo, pins.Base.Commit, publish, ct))
+        {
+            const string Conflict = "The candidate and the target are in conflict. A resolution is a proposal: to bring the target into the pull request's branch it is approved as a merge, which is a new candidate and is tested as one.";
+            if (tested == null) return No((await PullRequestCombinations.MergesAsync(repo, pins.Base.Commit, publish, ct)).Conflict ? Conflict : "There is no combination of that candidate with the target that could have been tested.");
+            if (await PullRequestHeads.ParentsAsync(repo, tested, ct) is not [var first, var second] || first != pins.Base.Commit || second != publish)
+                return No("What git keeps as that combination is not of the pinned base and this candidate.");
+            var merges = await PullRequestCombinations.MergesAsync(repo, pins.Base.Commit, publish, ct);
+            if (merges.Problem != null) return No("Whether the candidate and the target merge by themselves couldn't be asked again: " + merges.Problem);
+            if (merges.Conflict || merges.Tree != await CandidateBuilder.TreeOfAsync(repo, tested)) return No(Conflict);
+        }
+
+        return new(new Revalidation(RevalidationStage.Publication, RevalidationState.Current, true, "The pull request is where it was pinned, and the candidate is the one that was combined with its target: a change to its head and nothing else, within what it may change."),
+            new MaySend(publish, source.HeadRef, pins.Head.Commit, pins.Source.Remote), remarks);
+    }
+}
+
+internal static partial class PullRequestCombinations
+{
+    /// <summary>Whether <paramref name="commit"/> holds <paramref name="ancestor"/>.</summary>
+    internal static Task<bool> HoldsAsync(string repo, string ancestor, string commit, CancellationToken ct) => InsideAsync(repo, ancestor, commit, ct);
+
+    /// <summary>What git makes of <paramref name="ours"/> and <paramref name="theirs"/> by its own rules alone, asked now: a tree, a conflict, or why it can't be asked.</summary>
+    internal static async Task<(string? Problem, bool Conflict, string? Tree)> MergesAsync(string repo, string ours, string theirs, CancellationToken ct)
+    {
+        var common = await Git(repo, ["merge-base", ours, theirs], ct);
+        var attributes = await MergeAttributesAsync(repo, ours, theirs, common.Ok && GitIds.Full(common.Text.Trim()) ? common.Text.Trim() : null, ct);
+        if (attributes.Problem != null) return (attributes.Problem, false, null);
+        if (attributes.OwnFile || attributes.Custom.Count > 0) return (null, true, null);
+        if (await EmptyTreeAsync(repo, ct) is not { } empty) return ("git couldn't be told to merge without attributes.", false, null);
+        var merged = await MergeTreeAsync(repo, empty, ours, theirs, null, ct);
+        return merged.Exit switch { 0 => (null, false, merged.Tree), 1 => (null, true, null), _ => (merged.Error, false, null) };
+    }
+
+    // ---------------------------------------------------------------- what is never published
+
+    /// <summary>
+    /// A question, and no more than that: why <paramref name="commit"/> is not what the combination
+    /// <paramref name="combinationId"/> of <paramref name="runId"/> could ever have published onto a branch at
+    /// <paramref name="head"/>; null when it is. It keeps nothing from being pushed, and a null permits nothing by
+    /// itself: what permits is <see cref="BeforePublicationAsync"/>, which asks this and more. The rule is said by
+    /// what may be published, not by a list of what may not: exactly the commit this combination keeps as its
+    /// candidate, with a history that is a change to the head and nothing else (<see cref="HistoryAsync"/>). So
+    /// GitHub's test merge, a combination made to be tested, what a landing was checked as, anything kept here for
+    /// another purpose, and any commit made on one of those, is refused, as is whatever can't be checked.
+    /// </summary>
+    public static async Task<string?> PublishRefusalAsync(string repo, string runId, string combinationId, string commit, string head, PrTestMerge? testMerge = null, CandidateTerms? terms = null, CancellationToken ct = default)
+    {
+        const string Never = "A commit made to be tested is never published: only a candidate is.";
+        if (!GitIds.Full(commit) || !GitIds.Full(head)) return "What is published, and what it is published onto, are named by full commit ids.";
+        if (!PullRequestRefs.Run(runId) || !PullRequestRefs.Id(combinationId)) return "A combination is named by the app's own ids.";
+        if (await Closed(repo, "say what may be published") is { } gate) return gate.Why;
+        if (commit == testMerge?.Commit) return "That is GitHub's own test merge of the pull request. " + Never;
+        if (commit == await PullRequestHeads.ObjectAtAsync(repo, PullRequestRefs.Disposable(runId, combinationId), ct)) return "That commit is a combination that was made here to be tested. " + Never;
+        var (apart, chain) = await HistoryAsync(repo, runId, head, commit, terms, ct);
+        if (apart != null) return apart;
+        if (testMerge != null && chain.Any(c => c.Commit == testMerge.Commit)) return "That commit holds GitHub's own test merge of the pull request. " + Never;
+        return commit == await PullRequestHeads.ObjectAtAsync(repo, CandidateBuilder.RefOf(runId, PullRequestRefs.CandidateName(combinationId)), ct) ? null
+            : "That commit is not the one this combination keeps as its candidate. Only that commit is ever published.";
+    }
+
+    // ---------------------------------------------------------------- looking again
+
+    /// <summary>
+    /// How the pull request as it is now (<paramref name="now"/>) stands to <paramref name="pins"/>; null when both
+    /// its head and its base are where they were pinned.
+    /// </summary>
+    internal static async Task<Revalidation?> MovedAsync(string stage, string repo, PullRequestPins pins, HeadsObservation now, PullRequestCombination? combination, CancellationToken ct)
+    {
+        if (!GitIds.Full(now.Head) || !GitIds.Full(now.Base)) return new(stage, RevalidationState.Refused, false, "What was read of the pull request doesn't name its head and base by full commit ids.");
+        var (headMoved, baseMoved) = (now.Head != pins.Head.Commit, now.Base != pins.Base.Commit);
+        if (!headMoved && !baseMoved) return null;
+        var state = RevalidationState.BaseMoved;
+        if (headMoved)
+        {
+            var here = await Git(repo, ["cat-file", "-e", now.Head + "^{commit}"], ct);
+            var builds = here.Ok ? await Git(repo, ["merge-base", "--is-ancestor", pins.Head.Commit, now.Head], ct) : null;
+            state = builds == null || builds.ExitCode is not (0 or 1) ? RevalidationState.HeadMoved : builds.Ok ? RevalidationState.HeadAdvanced : RevalidationState.Rewritten;
+        }
+        var what = state switch
+        {
+            RevalidationState.BaseMoved => $"The branch the pull request is into moved ({GitIds.Short(pins.Base.Commit)} then, {GitIds.Short(now.Base)} now): what the candidate was combined with is not what it would be merged into.",
+            RevalidationState.HeadAdvanced => $"The pull request's branch has new commits on it ({GitIds.Short(pins.Head.Commit)} then, {GitIds.Short(now.Head)} now).",
+            RevalidationState.Rewritten => $"The pull request's branch was rewritten: it no longer holds {GitIds.Short(pins.Head.Commit)}, which the work was made on. Nothing decided on the earlier diff is decided of what is there now.",
+            _ => $"The pull request's branch is somewhere else ({GitIds.Short(now.Head)}), and that commit isn't here to say whether it was added to or rewritten: taken for rewritten until it is fetched.",
+        } + (headMoved && baseMoved ? " The branch it is into moved as well." : "");
+        var why = what + " What was shown before is kept as it was, as history; the pull request has to be fetched and combined afresh.";
+        return new(stage, state, false, why, FreshCombination: true, NewDecision: headMoved, History: combination?.Supersede(what));
+    }
+
+    /// <summary>
+    /// Before work on <paramref name="pins"/> is scheduled: the repository is trusted and the pull request is still
+    /// where it was pinned, or the work isn't started on what is no longer there.
+    /// </summary>
+    public static async Task<Revalidation> BeforeSchedulingAsync(string repo, PullRequestPins pins, HeadsObservation now, CancellationToken ct = default) =>
+        await Closed(repo, "schedule work on the pull request") is { } gate ? new(RevalidationStage.Scheduling, RevalidationState.Refused, false, gate.Why)
+        : await MovedAsync(RevalidationStage.Scheduling, repo, pins, now, null, ct)
+        ?? new(RevalidationStage.Scheduling, RevalidationState.Current, true, "The pull request is where it was pinned: work starts from its head.");
+
+    /// <summary>
+    /// Before a candidate's result is accepted: the pull request is still where it was pinned;
+    /// <paramref name="candidate"/> is a change to the pinned head and nothing else (<see cref="HistoryAsync"/>: no
+    /// commit of the person's own, no merge nobody approved, nothing made here to be tested); and what its commits
+    /// change is within <paramref name="scope"/>, which has to name something (none is none allowed), and touches
+    /// no protected file (<see cref="Protected"/>), whatever the scope.
+    /// </summary>
+    /// <param name="combination">A combination made earlier for these pins, when there is one: it becomes history when something moved.</param>
+    public static async Task<Revalidation> BeforeAcceptingAsync(string repo, PullRequestPins pins, string candidate, IReadOnlyList<string> scope, HeadsObservation now, PullRequestCombination? combination = null,
+        CandidateTerms? terms = null, CancellationToken ct = default)
+    {
+        static Revalidation No(string why) => new(RevalidationStage.Accepting, RevalidationState.Refused, false, why);
+        if (await Closed(repo, "accept a result for the pull request") is { } gate) return No(gate.Why);
+        if (await MovedAsync(RevalidationStage.Accepting, repo, pins, now, combination, ct) is { } moved) return moved;
+        var (apart, chain) = await HistoryAsync(repo, pins.RunId, pins.Head.Commit, candidate, terms, ct);
+        if (apart != null) return No(apart);
+        return await ScopeProblemAsync(repo, chain, scope, ct) is { } outside ? No(outside)
+            : new(RevalidationStage.Accepting, RevalidationState.Current, true, "The pull request is where it was pinned, and the candidate is a change to its head and nothing else, within what it may change.");
+    }
+
+    /// <summary>
+    /// The one look before publication, and the one way anything is allowed to be sent: it returns either why not,
+    /// or a <see cref="MaySend"/> that names the commit, the branch and where that branch has to be still. It takes
+    /// nothing on the word of what was written down earlier. All of this is asked again, of git and of what was
+    /// just read of the pull request:
+    /// <list type="bullet">
+    /// <item>the repository is trusted;</item>
+    /// <item><paramref name="now"/> is a reading that says what GitHub's own test merge is (a snapshot: a link alone
+    /// doesn't), and agrees with <paramref name="binding"/>; the pull request is where it was pinned;</item>
+    /// <item>its branch is one of the repository it is into, as <paramref name="binding"/> says now, and the one pinned;</item>
+    /// <item>the pinned head and base are what git keeps under their names;</item>
+    /// <item><paramref name="publish"/> is exactly the commit git keeps as this combination's candidate: not GitHub's
+    /// merge, not the combination, not what a landing was checked as, not anything made on one of them;</item>
+    /// <item>its history is a change to the head and nothing else (<see cref="HistoryAsync"/>);</item>
+    /// <item>what its commits change is within <paramref name="scope"/>, the run's real scope, which has to name
+    /// something, and touches no protected file;</item>
+    /// <item>the candidate holds the base already, or git keeps a combination of exactly the base and the candidate
+    /// here and it is what git makes of the two by itself now (a conflict, or a resolution that is still a
+    /// proposal, is settled first as an approved merge, which is a new candidate).</item>
+    /// </list>
+    /// It doesn't push and can't keep anything from being pushed; <see cref="PublicationCheck.Remarks"/> says what
+    /// whoever sends still has to do itself.
+    /// </summary>
+    /// <param name="binding">The pull request as it is linked, read again now.</param>
+    /// <param name="now">A snapshot of the pull request read now (<see cref="HeadsObservation.Of(PrSnapshot)"/>).</param>
+    public static Task<PublicationCheck> BeforePublicationAsync(string repo, PullRequestPins pins, PullRequestCombination combination, string publish, IReadOnlyList<string> scope, PrBinding binding,
+        HeadsObservation now, CandidateTerms? terms = null, CancellationToken ct = default) =>
+        MaySend.AskAsync(repo, pins, combination, publish, scope, binding, now, terms, ct);
+}

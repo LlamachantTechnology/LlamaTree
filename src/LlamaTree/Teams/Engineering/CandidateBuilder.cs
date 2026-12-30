@@ -102,10 +102,10 @@ internal static partial class CandidateBuilder
     /// builds on. Only when the ref is as expected: <paramref name="expectedOld"/> is what it must point at now, null
     /// for a ref that mustn't exist yet. Null when done; else why not.
     /// </summary>
-    public static async Task<string?> RetainAsync(string repo, string runId, string name, string commit, string? expectedOld = null)
+    public static async Task<string?> RetainAsync(string repo, string runId, string name, string commit, string? expectedOld = null, IReadOnlyDictionary<string, string?>? environment = null)
     {
         if (!IsSha(commit) || (expectedOld != null && !IsSha(expectedOld))) return "A run keeps commits by their full ids.";
-        var r = await GitService.RunAsync(repo, ["update-ref", "--no-deref", RefOf(runId, name), commit, expectedOld ?? Zero]);
+        var r = await GitService.RunAsync(repo, ["update-ref", "--no-deref", RefOf(runId, name), commit, expectedOld ?? Zero], environment: environment);
         return r.Ok ? null : "Git couldn't keep that commit for the run: " + r.Error.Trim();
     }
 
@@ -250,7 +250,10 @@ internal static partial class CandidateBuilder
     /// <see cref="RetainAsync"/> before relying on it.
     /// </summary>
     /// <param name="message">What a merge made here says of itself, where it is not a run's own candidate; null for that.</param>
-    public static async Task<Candidate> CombineAsync(string repo, IReadOnlyList<string> tips, TimeSpan? timeout = null, string? message = null)
+    /// <param name="environment">Variables every git command here is started with, beside its own; null for none, as it always was.</param>
+    /// <param name="attributeSource">A tree-ish git reads the attributes of the merged files from, in place of the working folder's and the index's (git 2.41 or later); null for those, as it always was.</param>
+    public static async Task<Candidate> CombineAsync(string repo, IReadOnlyList<string> tips, TimeSpan? timeout = null, string? message = null, string? attributeSource = null,
+        IReadOnlyDictionary<string, string?>? environment = null)
     {
         Candidate Not(CombineStatus status, string error, IReadOnlyList<string>? used = null) => new(status, null, null, used ?? [], [], Error: error);
         var all = tips.Distinct(StringComparer.Ordinal).ToList();
@@ -263,7 +266,7 @@ internal static partial class CandidateBuilder
             var inside = false;
             foreach (var other in all.Where(o => o != tip))
             {
-                var r = await GitService.RunAsync(repo, ["merge-base", "--is-ancestor", tip, other]);
+                var r = await GitService.RunAsync(repo, ["merge-base", "--is-ancestor", tip, other], environment: environment);
                 if (r.ExitCode is not (0 or 1)) return Not(CombineStatus.Failed, "Git couldn't compare two pieces: " + r.Error.Trim());
                 inside = r.Ok;
                 if (inside) break;
@@ -274,13 +277,15 @@ internal static partial class CandidateBuilder
         var commit = used[0];
         foreach (var next in used.Skip(1))
         {
-            var merge = await GitService.RunAsync(repo, ["merge-tree", "--write-tree", "--name-only", "--no-messages", commit, next], maxOutputBytes: 1 << 20,
-                timeout: timeout ?? TimeSpan.FromMinutes(2));
+            string[] attributes = attributeSource == null ? [] : ["--attr-source=" + attributeSource];
+            var merge = await GitService.RunAsync(repo, [.. attributes, "merge-tree", "--write-tree", "--name-only", "--no-messages", commit, next], maxOutputBytes: 1 << 20,
+                environment: environment, timeout: timeout ?? TimeSpan.FromMinutes(2));
             var lines = merge.Text.Split('\n').Select(l => l.TrimEnd('\r')).ToList();
             switch (merge.ExitCode)
             {
                 case 0 when IsSha(lines[0]):
-                    var made = await GitService.RunAsync(repo, ["commit-tree", "--no-gpg-sign", lines[0], "-p", commit, "-p", next, "-m", message ?? "LlamaTree engineering run: combined"], environment: Identity);
+                    var made = await GitService.RunAsync(repo, ["commit-tree", "--no-gpg-sign", lines[0], "-p", commit, "-p", next, "-m", message ?? "LlamaTree engineering run: combined"],
+                        environment: environment == null ? Identity : new Dictionary<string, string?>(environment.Concat(Identity)));
                     if (!made.Ok || !IsSha(made.Text.Trim())) return Not(CombineStatus.Failed, "Git couldn't record the combined commit: " + made.Error.Trim(), used);
                     commit = made.Text.Trim();
                     break;

@@ -62,7 +62,7 @@ internal static partial class PullRequestRefs
     /// <summary>The longest ref's name that is given to git: a longer one is refused, whatever git would make of it.</summary>
     public const int MaxRef = 255;
 
-    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_]{0,39}$")]
+    [GeneratedRegex(@"^[a-z0-9][a-z0-9_]{0,39}$")]
     private static partial Regex IdPattern();
 
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
@@ -74,7 +74,7 @@ internal static partial class PullRequestRefs
     [GeneratedRegex(@"^refs/pull/[1-9][0-9]{0,9}/head$")]
     private static partial Regex PullHead();
 
-    [GeneratedRegex(@"^pr-([A-Za-z0-9][A-Za-z0-9_]{0,39})-(head|base|candidate|merge|carried)$")]
+    [GeneratedRegex(@"^pr-([a-z0-9][a-z0-9_]{0,39})-(head|base|candidate|merge|carried)$")]
     private static partial Regex Kept();
 
     /// <summary>Whether <paramref name="id"/> can name a preparation or a combination: small letters, digits and "_", so that it is found again in a ref's name, and so that two ids are never one file or one ref on a disk that doesn't tell capitals apart.</summary>
