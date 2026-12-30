@@ -196,7 +196,7 @@ internal static class PrActs
 /// <param name="What">A <see cref="PrActs"/>.</param>
 /// <param name="Act">A <see cref="JournalActs"/>: given to <see cref="JournalPerson.AtControls(string, string, string?, TimeProvider?)"/>.</param>
 /// <param name="Subject">The subject, as the journal checks it: given to the same.</param>
-/// <param name="Policy">The policy the act is written with, where it is written with one: what the journal kept when this was asked for, or what the person chose.</param>
+/// <param name="Policy">The policy the act is written with, where it is written with one (linking again, and a policy the person chose); null for a pause, a resume and an ending.</param>
 internal sealed record PrAsk(string What, string Act, string Subject, string? Policy);
 
 /// <summary>

@@ -212,8 +212,11 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         else return JournalCode.LeaseLost;
         try
         {
-            // The person's act is written with the policy it was made for: the journal takes it for that very change and no other.
-            var answer = Owner.Journal.Watch(Link, state, policy ?? by?.Ask.Policy ?? journalPolicy ?? First(), state == WatchState.Watching ? null : Kept(reason!), how);
+            // The person pauses a kept watch, or sets it going, and nothing else of it: what it may do stays as the journal keeps it.
+            // Linking again is a whole keep, written with the policy the act was made for.
+            var answer = by?.Ask.Act == JournalActs.SetState
+                ? Owner.Journal.SetWatchState(Link.Fingerprint, state, state == WatchState.Watching ? null : Kept(reason!), by.By, expected)
+                : Owner.Journal.Watch(Link, state, policy ?? by?.Ask.Policy ?? journalPolicy ?? First(), state == WatchState.Watching ? null : Kept(reason!), how);
             // What the person forgot is kept anew by the person alone: the journal says so to anyone else.
             return answer.Ok ? null : answer.Code == JournalCode.ForgottenByPerson ? Gone : answer.Code ?? JournalCode.Unknown;
         }
@@ -243,7 +246,11 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     }
 
     /// <summary>The reason a watch the journal keeps held is shown with.</summary>
-    internal static string HeldAs(WatchEntry kept) => PrWatchReason.Held;
+    /// <remarks>
+    /// By what the journal says of the hold (<see cref="WatchEntry.Held"/>). An entry written before the journal said it is told as it
+    /// was then: held for a lost journal when it is marked the person's alone while held.
+    /// </remarks>
+    internal static string HeldAs(WatchEntry kept) => (kept.Held ?? (kept.PersonOnly ? WatchHeld.LostJournal : WatchHeld.Recovered)) == WatchHeld.LostJournal ? PrWatchReason.WatchesLost : PrWatchReason.Held;
 
     private static bool Fence(string? code) => code is JournalCode.PausedByPerson or JournalCode.StoppedByPerson or JournalCode.ForgottenByPerson or JournalCode.PersonOnly;
 
@@ -437,7 +444,7 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         {
             case WatchState.Held:
                 // Held by a recovery, or kept held after a loss (which the journal marks as the person's alone from the first).
-                if (off || !resume || by == null) return Halt(PrWatchState.Paused, kept.PersonOnly ? PrWatchReason.WatchesLost : PrWatchReason.Held, at);
+                if (off || !resume || by == null) return Halt(PrWatchState.Paused, HeldAs(kept), at);
                 write = true;
                 break;
             case WatchState.Stopped:
@@ -460,10 +467,11 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         }
         if (off) return Halt(PrWatchState.Stopped, PrWatchReason.Off, at);
         // What the person did is kept whoever holds the lease, and before the lease is asked for.
-        if (write && by != null)
+        // Setting a watch going keeps none: one the journal has nothing of is first kept below, under the lease, as for anyone.
+        if (write && by != null && (kept != null || by.What == PrActs.Relink))
         {
-            // The act was made for the policy the journal kept when the control asked (Asks). Kept with another now, the act is of something else: the person acts again.
-            if ((by.Ask.Policy != journalPolicy ? JournalCode.StaleRevision : Keep(WatchState.Watching, null, by)) is { } refused) return Halt(PrWatchState.Paused, Status.Reason is { } was && PrWatchReason.Pauses.Contains(was) ? was : PrWatchReason.Journal, Status.StoppedAt, refused);
+            // A linking again was made for the policy the journal kept when the control asked (Asks). Kept with another now, the act is of something else: the person acts again.
+            if ((by.Ask.Policy != null && by.Ask.Policy != journalPolicy ? JournalCode.StaleRevision : Keep(WatchState.Watching, null, by)) is { } refused) return Halt(PrWatchState.Paused, Status.Reason is { } was && PrWatchReason.Pauses.Contains(was) ? was : PrWatchReason.Journal, Status.StoppedAt, refused);
             write = false;
         }
         if (Owner.Take() is { } not)
@@ -529,9 +537,11 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
 
     /// <summary>
     /// What the window's control makes its <see cref="JournalPerson"/> of, for one act of the person's on this watch
-    /// (<paramref name="what"/>, a <see cref="PrActs"/>): the journal's name for the act and its subject, with the policy the journal
-    /// keeps for the watch now where the act is written with one. Asked for when the person acts, and used at once: an act made for a
-    /// policy the journal no longer keeps is not written (<see cref="JournalCode.StaleRevision"/> in <see cref="PrWatchStatus.NotKept"/>).
+    /// (<paramref name="what"/>, a <see cref="PrActs"/>): the journal's name for the act and its subject. A pause and a resume name the
+    /// link and the state alone (<see cref="EngineeringJournal.SetWatchState"/>), so nothing is read for them and what another window
+    /// makes of the policy meanwhile wastes no click. Linking again is a whole keep and names the policy the journal keeps now, which
+    /// is read here: asked for when the person acts and used at once, since one made for a policy the journal no longer keeps is not
+    /// written (<see cref="JournalCode.StaleRevision"/> in <see cref="PrWatchStatus.NotKept"/>).
     /// </summary>
     /// <param name="policy">For <see cref="PrActs.Policy"/>: the policy the person chose.</param>
     public PrAsk Asks(string what, string? policy = null)
@@ -548,10 +558,9 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
         }
         switch (what)
         {
-            case PrActs.Pause:
-                var paused = Kept();
-                return new(what, JournalActs.Watch, JournalActs.WatchTo(link, WatchState.Paused, paused), paused);
-            case PrActs.Resume or PrActs.Relink:
+            case PrActs.Pause or PrActs.Resume:
+                return new(what, JournalActs.SetState, JournalActs.StateOf(link, what == PrActs.Pause ? WatchState.Paused : WatchState.Watching), null);
+            case PrActs.Relink:
                 var going = Kept();
                 return new(what, JournalActs.Watch, JournalActs.WatchTo(link, WatchState.Watching, going), going);
             case PrActs.Unlink or PrActs.Forget:
@@ -953,8 +962,9 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     /// The journal is read first, and the pause is written only while the journal is still as it was read: a window that has not heard
     /// that the person unlinked the pull request elsewhere (or forgot it) does not undo that by pausing. Then the watch stands as the
     /// journal says, stopped, and nothing is written. Written once: what the person did is good for one change, so where the journal
-    /// changed between the reading and the writing (<see cref="JournalCode.StaleRevision"/>), or keeps another policy than the act was
-    /// made for, the pause holds for this window only and <see cref="PrWatchStatus.NotKept"/> says so; the person pauses again.
+    /// changed between the reading and the writing (<see cref="JournalCode.StaleRevision"/>) the pause holds for this window only and
+    /// <see cref="PrWatchStatus.NotKept"/> says so; the person pauses again. What the watch may do stays as the journal keeps it. A
+    /// pause keeps no watch: for one the journal has nothing of yet it holds here and is <see cref="JournalCode.Unknown"/> there.
     /// </para>
     /// </summary>
     public PrWatchStatus Pause(PrPersonAct by)
@@ -971,7 +981,6 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
                 revision = view.State.Revision;
                 var kept = view.State.Watch(Link.Fingerprint);
                 if (kept?.State == WatchState.Stopped || kept == null && view.State.WatchForgotten(Link.Fingerprint)) return Own() ?? Status;
-                if (kept != null && kept.Policy != by.Ask.Policy) return Halt(PrWatchState.Paused, PrWatchReason.ByPerson, notKept: JournalCode.StaleRevision);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
