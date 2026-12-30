@@ -41,8 +41,8 @@ public class EngineeringGitHubTriageReviewTests
         // And it takes nothing away either: seen to fail locally with its control, it is the change's.
         Assert.Equal((PrFailureKind.Product, true), (Test(Sort(forged, reproduced: true)).Kind, Test(Sort(forged, reproduced: true)).Eligible));
 
-        // GitHub's own word for a run that could not be started. The reader does not hand it over yet: here it is put where it will be.
-        var startup = Test(Sort(Red(), change: d => d with { Checks = [.. d.Checks.Select(c => c.Name == "test" ? c with { RunConclusion = "startupFailure" } : c)] }));
+        // GitHub's own word for a run that could not be started, as the reading has it.
+        var startup = Test(Sort(new ChecksCase().Run("9001", 1, Done, PrConclusion.StartupFailure).Job("11", "build", "9001", 1, Done, Ok).Job("12", "test", "9001", 1, Done, Bad).ProjectExpects("build", "test")));
         Assert.Equal((PrFailureKind.Configuration, false, PrRepairHold.Kind), (startup.Kind, startup.Eligible, startup.Hold));
         Assert.Contains(PrTriageEvidence.RunStartupFailure, startup.Evidence);
         // What the run came to is carried on the check from the reading.

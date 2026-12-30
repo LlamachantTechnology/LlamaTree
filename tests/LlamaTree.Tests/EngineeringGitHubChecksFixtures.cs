@@ -35,19 +35,27 @@ internal sealed class ChecksCase
 
     /// <summary>The workflow runs as the other half of the reading has them: with GitHub's number for the workflow, which the snapshot does not keep.</summary>
     public List<GitHubWorkflowRun> WorkflowRuns { get; } = [];
-    /// <summary>Where each run comes among the runs of its workflow, where a test says it is known.</summary>
-    public List<PrRunOrder> Order { get; } = [];
     /// <summary>Whose checks the person accepts for what the project expects by name; null for the default.</summary>
     public IReadOnlyList<string>? Accepted { get; set; }
     /// <summary>What the reader says of what GitHub requires, when it is not simply read or refused.</summary>
     public PrSourceStatus? PolicyStatus { get; set; }
+    /// <summary>What the reader says of the project's list, when it is not simply kept or not.</summary>
+    public PrSourceStatus? ProjectStatus { get; set; }
     public PrLink? Link { get; set; } = PrScene.Link;
     public int Number { get; set; } = 7;
     public string NodeId { get; set; } = "PR_kwDO7";
+    /// <summary>The link the reading says it is of; null for a reading kept from before it said.</summary>
+    public string? ObservedLink { get; set; } = PrScene.Link.Fingerprint;
+    /// <summary>Whether the reading has the digests of names as GitHub gave them. Without, it is one kept from before they were read.</summary>
+    public bool Digests { get; set; } = true;
+    /// <summary>Who each check the project expects has to come from, where the person said.</summary>
+    public List<PrExpectedProducer> Producers { get; } = [];
+
+    private string? Digest(string name, string? given = null) => Digests ? PrCheck.DigestOfName(given ?? name) : null;
 
     public ChecksCase Run(string runId, int attempt, string status, string? conclusion, string workflow = "CI", string @event = "pull_request", string? commit = null, string? workflowId = null, bool tied = true)
     {
-        Attempts.Add(new(runId, attempt, workflow, @event, commit ?? Head, status, conclusion));
+        Attempts.Add(new(runId, attempt, workflow, @event, commit ?? Head, status, conclusion) { WorkflowId = tied ? workflowId ?? "wf-" + workflow : null });
         if (tied) WorkflowRuns.Add(new(runId, attempt, workflowId ?? "wf-" + workflow, workflow, @event, commit ?? Head, status, conclusion));
         return this;
     }
@@ -57,17 +65,18 @@ internal sealed class ChecksCase
         Check(id, name, status, conclusion, Actions, ActionsApp, runId, attempt, commit);
 
     /// <summary>A check run, of whichever app.</summary>
-    public ChecksCase Check(string id, string name, string status, string? conclusion, string producer = OtherCi, string? appId = OtherApp, string? runId = null, int? attempt = null, string? commit = null)
+    public ChecksCase Check(string id, string name, string status, string? conclusion, string producer = OtherCi, string? appId = OtherApp, string? runId = null, int? attempt = null, string? commit = null,
+        string? given = null, int? started = null, string suite = "600")
     {
-        Checks.Add(new(PrCheckSource.CheckRun, id, producer, name, commit ?? Head, status, conclusion, runId, attempt));
-        Runs.Add(new(id, name, commit ?? Head, status, conclusion, appId, producer, "600", 0));
+        Checks.Add(new(PrCheckSource.CheckRun, id, producer, name, commit ?? Head, status, conclusion, runId, attempt) { NameDigest = Digest(name, given) });
+        Runs.Add(new(id, name, commit ?? Head, status, conclusion, appId, producer, suite, 0) { NameDigest = Digest(name, given), StartedAt = started is { } minute ? At.AddMinutes(minute) : null });
         return this;
     }
 
     public ChecksCase Status(string id, string context, string status, string? conclusion, bool? effective = true, string creator = "3001")
     {
-        Checks.Add(new(PrCheckSource.CommitStatus, id, "user:" + creator, context, Head, status, conclusion, null, null));
-        Statuses.Add(new(id, context, status, conclusion, new GitHubAuthor(creator, "user" + creator, "User"), At, effective));
+        Checks.Add(new(PrCheckSource.CommitStatus, id, "user:" + creator, context, Head, status, conclusion, null, null) { NameDigest = Digest(context) });
+        Statuses.Add(new(id, context, status, conclusion, new GitHubAuthor(creator, "user" + creator, "User"), At, effective) { NameDigest = Digest(context) });
         return this;
     }
 
@@ -85,21 +94,31 @@ internal sealed class ChecksCase
         return this;
     }
 
-    public ChecksCase HostRequires(string context, string? appId = null, string from = "protection")
+    public ChecksCase HostRequires(string context, string? appId = null, string from = "protection", string? given = null)
     {
-        Policy = Policy! with { Protected = true, RequiredChecks = [.. Policy.RequiredChecks, new(context, appId, from)] };
+        Policy = Policy! with { Protected = true, RequiredChecks = [.. Policy.RequiredChecks, new(context, appId, from) { NameDigest = Digest(context, given) }] };
         return this;
     }
 
     public ChecksCase ProjectExpects(params string[] names)
     {
-        Project = new([.. Project?.Checks ?? [], .. names]);
+        Project = new([.. Project?.Checks ?? [], .. names]) { Producers = [.. Producers] };
         return this;
     }
 
-    public ChecksCase Ordered(string runId, long number)
+    /// <summary>The project expects <paramref name="name"/>, and says who it has to come from.</summary>
+    public ChecksCase ProjectExpectsFrom(string name, string producer)
     {
-        Order.Add(new(runId, number));
+        Producers.Add(new(name, producer));
+        return ProjectExpects(name);
+    }
+
+    /// <summary>GitHub's number for the run among the runs of its workflow, as the reading has it. Said twice with two numbers, the reading's two halves say two things.</summary>
+    public ChecksCase Ordered(string runId, int number)
+    {
+        var again = Attempts.Any(a => a.RunId == runId && a.RunNumber != null);
+        if (!again) for (var i = 0; i < Attempts.Count; i++) if (Attempts[i].RunId == runId) Attempts[i] = Attempts[i] with { RunNumber = number };
+        for (var i = 0; i < WorkflowRuns.Count; i++) if (WorkflowRuns[i].RunId == runId) WorkflowRuns[i] = WorkflowRuns[i] with { RunNumber = number };
         return this;
     }
 
@@ -109,9 +128,9 @@ internal sealed class ChecksCase
         return this;
     }
 
-    public ChecksCase Suite(string id, string status, string? conclusion, string app = OtherCi, int? runs = 0)
+    public ChecksCase Suite(string id, string status, string? conclusion, string app = OtherCi, int? runs = 0, string? appId = null)
     {
-        Suites.Add(new(id, Head, status, conclusion, app, runs));
+        Suites.Add(new(id, Head, status, conclusion, app, runs) { AppId = appId });
         return this;
     }
 
@@ -125,9 +144,9 @@ internal sealed class ChecksCase
         [
             .. PrSource.Observed.Select(s => Short.GetValueOrDefault(s) ?? PrScene.Whole(s)),
             PolicyStatus ?? (PolicyRead ? PrScene.Whole(PrSource.Policy) : new PrSourceStatus(PrSource.Policy, PrSourceState.Denied, "http403", "What GitHub requires of the branch is not known.")),
-            Project != null ? PrScene.Whole(PrSource.ProjectList) : new PrSourceStatus(PrSource.ProjectList, PrSourceState.NotRead, "noList", null),
+            ProjectStatus ?? (Project != null ? PrScene.Whole(PrSource.ProjectList) : new PrSourceStatus(PrSource.ProjectList, PrSourceState.NotRead, "noList", null)),
         ],
-        [], [.. Checks], [.. Attempts], [], sequence, At, Project?.Digest);
+        [], [.. Checks], [.. Attempts], [], sequence, At, ProjectStatus != null ? null : Project?.Digest);
 
     public PrObservation Observation()
     {
@@ -135,11 +154,11 @@ internal sealed class ChecksCase
         var pull = new GitHubPull(Number, NodeId, Lifecycle == PrLifecycle.Open ? "open" : "closed", Lifecycle == PrLifecycle.Merged, false, "A fix", "https://github.com/up/repo/pull/7",
             new GitHubPullSide("fix", Head, "alice", new GitHubRepoRef(Alice.Id, Alice.Node, Alice.Owner, Alice.Name)), new GitHubPullSide("main", Base, "up", side));
         return new(new GitHubPullState(pull, null, true), [.. Runs], [.. Suites], [.. Annotations], [.. Statuses], [.. WorkflowRuns], [], [], [], [], [], PolicyRead ? Policy : null, ProjectHanded ?? Project,
-            [AnnotationsRead ? PrScene.Whole(PrDetail.Annotations) : new PrSourceStatus(PrDetail.Annotations, PrSourceState.Truncated, "checkLimit", "Not all of them were read.")]);
+            [AnnotationsRead ? PrScene.Whole(PrDetail.Annotations) : new PrSourceStatus(PrDetail.Annotations, PrSourceState.Truncated, "checkLimit", "Not all of them were read.")]) { Link = ObservedLink };
     }
 
     public PrChecksAsk Ask(string freshness = PrFreshness.Current, string? head = null, string? @base = null, DateTimeOffset? now = null, PrChecksRules? rules = null, bool observed = true) =>
-        new(Snapshot(), observed ? Observation() : null, freshness, head, @base, now, rules ?? (Accepted == null ? null : new(AcceptedProducers: Accepted)), Link, Order.Count > 0 ? [.. Order] : null);
+        new(Snapshot(), observed ? Observation() : null, freshness, head, @base, now, rules ?? (Accepted == null ? null : new(AcceptedProducers: Accepted)), Link);
 
     public PrChecksDecision Decide(PrChecksRules? rules = null) => PullRequestChecks.Decide(Ask(rules: rules));
 

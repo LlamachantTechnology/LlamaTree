@@ -48,11 +48,13 @@ internal static class PrCheckState
     public const string ProducerUnknown = "producerUnknown";
     /// <summary>Several results stand under one name or one identity, and they are not the same.</summary>
     public const string Mixed = "mixed";
+    /// <summary>For something required: a check that shows under its name is there, and its name is not known to be, letter for letter, the one required (it differs by what does not show, or the reading is one kept from before names were told apart).</summary>
+    public const string NameUnknown = "nameUnknown";
     /// <summary>A word of GitHub's that this LlamaTree doesn't know, or several commit statuses of which the latest isn't known.</summary>
     public const string Unknown = "unknown";
 
     public static readonly IReadOnlyList<string> All = [Passed, Failed, Pending, Rerunning, Missing, NotSeen, Skipped, Neutral, Cancelled, TimedOut, ActionRequired, StaleOnHost, OtherCommit, OlderAttempt,
-        WrongProducer, ProducerUnknown, Mixed, Unknown];
+        WrongProducer, ProducerUnknown, Mixed, NameUnknown, Unknown];
 }
 
 /// <summary>Who holds the pull request to a check.</summary>
@@ -109,6 +111,8 @@ internal static class PrChecksReason
     public const string RuleNotUnderstood = "ruleNotUnderstood";
     /// <summary>The project's list that was handed over is not the one the snapshot was read against.</summary>
     public const string ProjectListMismatch = "projectListMismatch";
+    /// <summary>The project's list is not whole (a producer of no known form, or for a check it does not expect): it is not gone by, and nothing is said to have passed.</summary>
+    public const string ProjectListInvalid = "projectListInvalid";
     /// <summary>Both lists are known (or the project keeps none) and nothing is required: nothing is said to have passed.</summary>
     public const string NothingRequired = "nothingRequired";
     public const string AllRequiredPassed = "allRequiredPassed";

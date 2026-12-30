@@ -25,7 +25,7 @@ public class EngineeringGitHubEndToEndTests
         return reading;
     }
 
-    private static PrChecksDecision Decide(PrReading reading) => PullRequestChecks.Decide(new(reading.Snapshot, reading.Observation, PrFreshness.Current, Link: Link));
+    private static PrChecksDecision Decide(PrReading reading) => PullRequestChecks.Decide(new(reading.Snapshot, reading.Observation, PrFreshness.Current));
 
     private static JsonObject Requires(params (string Context, long? App)[] checks) => new()
     {
@@ -121,12 +121,12 @@ public class EngineeringGitHubEndToEndTests
     [Theory]
     [InlineData("test\u200b")]
     [InlineData("test ")]
-    public async Task A_check_whose_name_differs_from_the_required_one_only_by_what_the_reader_takes_out_is_taken_for_it(string name)
+    public async Task A_check_whose_name_differs_from_the_required_one_only_by_what_the_reader_takes_out_does_not_meet_it(string name)
     {
         // GitHub compares the names of required checks as they are. The reader takes out what can't be seen and what
-        // is at the ends, so by the time a name is here "test\u200b" and "test " are both "test", and this check is
-        // held to meet the requirement named "test". Pinned as it is: a difference from GitHub's own gate that the
-        // reader would have to close (by handing over that a name was changed), and which is reported, not hidden.
+        // is at the ends, so by the time a name is shown here "test\u200b" and "test " are both "test". Beside the
+        // name it hands over the digest of the name as GitHub gave it, and it is by that the check is known not to be
+        // the "test" that is required.
         var scene = Scene();
         scene.Route($"{R}/commits/{HeadA}/check-runs?per_page=100&filter=all", () => new JsonObject { ["total_count"] = 2, ["check_runs"] = new JsonArray(CheckRun(11, "build", HeadA, "completed", "success"), CheckRun(12, name, HeadA, "completed", "success")) });
         scene.Route($"{R}/actions/runs?head_sha={HeadA}&per_page=100", () => new JsonObject { ["total_count"] = 1, ["workflow_runs"] = new JsonArray(Run(9001, 1, HeadA, "completed", "success")) });
@@ -137,7 +137,10 @@ public class EngineeringGitHubEndToEndTests
         var decision = Decide(reading);
 
         Assert.Equal("test", reading.Observation!.CheckRuns.Single(c => c.Id == "12").Name);
-        Assert.Equal(HostedFact.Passing, decision.State);
-        Assert.True(decision.Required.Single(r => r.Name == "test").Holds);
+        Assert.Equal((HostedFact.Unknown, PrChecksReason.Required(PrCheckState.NameUnknown)), (decision.State, decision.Reason));
+        Assert.Equal((PrCheckState.NameUnknown, false), (decision.Required.Single(r => r.Name == "test").State, decision.Required.Single(r => r.Name == "test").Holds));
+        // The requirement written with the very same letters is met by it.
+        scene.Route($"{R}/rules/branches/main?per_page=100", () => new JsonArray(Requires(("build", 15368), (name, null))));
+        Assert.Equal(HostedFact.Passing, Decide(await Read(scene)).State);
     }
 }

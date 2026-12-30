@@ -182,7 +182,10 @@ public class EngineeringGitHubChecksReviewTests
             ("which status is the latest", ask with { Observation = o with { Statuses = [.. o.Statuses.Select(x => x with { Effective = null })] } }),
             ("work queued", ask with { Observation = o with { Suites = [new("601", HeadA, PrCheckStatus.Queued, null, OtherCi, 0)] } }),
             ("the workflow a run is of", ask with { Observation = o with { Runs = [.. o.Runs.Select(r => r with { WorkflowId = "wf-other" })] } }),
-            ("the order of the runs", ask with { RunOrder = [new("9001", 5)] }),
+            ("the order of the runs", ask with { Observation = o with { Runs = [.. o.Runs.Select(r => r with { RunNumber = 5 })] } }),
+            ("when a check began", ask with { Observation = o with { CheckRuns = [.. o.CheckRuns.Select(r => r.Id == "50" ? r with { StartedAt = At.AddMinutes(3) } : r)] } }),
+            ("the name GitHub requires, letter for letter", ask with { Observation = o with { HostPolicy = o.HostPolicy! with { RequiredChecks = [.. o.HostPolicy.RequiredChecks.Select(c => c.Context == "scan" ? c with { NameDigest = PrCheck.DigestOfName("scan\u200b") } : c)] } } }),
+            ("the link the reading says it is of", ask with { Observation = o with { Link = null } }),
             ("whose checks are accepted", ask with { Rules = new(AcceptedProducers: ["app:77"]) }),
             ("the link", ask with { Link = PrScene.Link with { LocalRepository = "repo-identity-2" } }),
         ];

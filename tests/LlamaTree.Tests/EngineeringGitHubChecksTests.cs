@@ -315,6 +315,8 @@ public class EngineeringGitHubChecksTests
         data.Add("observationOfAnotherPull", HostedFact.Unknown, PrChecksReason.ObservationMismatch);
         data.Add("observationOfAnotherRepository", HostedFact.Unknown, PrChecksReason.ObservationMismatch);
         data.Add("noLink", HostedFact.Unknown, PrChecksReason.ObservationMismatch);
+        data.Add("readingOfAnotherLink", HostedFact.Unknown, PrChecksReason.ObservationMismatch);
+        data.Add("readingOfAnotherLinkAndNoLink", HostedFact.Unknown, PrChecksReason.ObservationMismatch);
         data.Add("linkOfAnother", HostedFact.Unknown, PrChecksReason.ObservationMismatch);
         return data;
     }
@@ -343,7 +345,10 @@ public class EngineeringGitHubChecksTests
             case "ruleOfWorkflows": c.PolicyStatus = new(PrSource.Policy, PrSourceState.Unsupported, "unknownRule", "The branch has rules of kinds LlamaTree does not read."); ask = c.Rule("workflows").Ask(); break;
             case "observationOfAnotherPull": ask = ask with { Observation = new ChecksCase { Number = 8, NodeId = "PR_kwDO8" }.Observation() }; break;
             case "observationOfAnotherRepository": ask = ask with { Observation = ask.Observation! with { Pull = ask.Observation.Pull with { Pull = ask.Observation.Pull.Pull with { Base = ask.Observation.Pull.Pull.Base with { Repo = new(Alice.Id, Alice.Node, Alice.Owner, Alice.Name) } } } } }; break;
-            case "noLink": ask = ask with { Link = null }; break;
+            // With no link handed over, a reading that does not itself say which link it is of is held against nothing.
+            case "noLink": ask = ask with { Link = null, Observation = ask.Observation! with { Link = null } }; break;
+            case "readingOfAnotherLink": ask = ask with { Observation = ask.Observation! with { Link = (PrScene.Link with { Number = 8 }).Fingerprint } }; break;
+            case "readingOfAnotherLinkAndNoLink": ask = ask with { Link = null, Observation = ask.Observation! with { Link = (PrScene.Link with { Number = 8 }).Fingerprint } }; break;
             case "linkOfAnother": ask = ask with { Link = PrScene.Link with { Number = 8 } }; break;
             case "projectListIsAnother": c.ProjectExpects("build"); c.ProjectHanded = new(["lint"]); ask = c.Ask(); break;
             case "projectListNotHandedOver": c.ProjectExpects("build"); ask = c.Ask(); ask = ask with { Observation = ask.Observation! with { ProjectExpectations = null } }; break;
