@@ -134,15 +134,15 @@ public class EngineeringGitHubCredentialTests
         // built the way GitService.RunOutsideRepositoryAsync builds it. The machine's own credential helper is never run.
         using var checkout = new TempRepo();
         var neutral = Directory.CreateTempSubdirectory("ct-neutral-").FullName;
-        var previous = Environment.GetEnvironmentVariable("GIT_DIR");
         var started = new List<(System.Diagnostics.ProcessStartInfo Info, string Stdin, TimeSpan Timeout)>();
         try
         {
-            // Even started from inside a checkout's hook, with GIT_DIR naming that checkout.
-            Environment.SetEnvironmentVariable("GIT_DIR", Path.Combine(checkout.Root, ".git"));
             var credentials = StoredGitCredentials.OverGit((args, stdin, environment, timeout) =>
             {
-                started.Add((GitService.CreateStartInfo(neutral, args, true, GitService.OutsideRepositoryEnvironment(neutral, environment)), stdin, timeout));
+                // Even were LlamaTree itself started with GIT_DIR naming a checkout (from a hook, say). Given here beside what
+                // the lookup asks for and not set on this process, whose other tests run git at the same time.
+                var asked = new Dictionary<string, string?>(environment) { ["GIT_DIR"] = Path.Combine(checkout.Root, ".git"), ["GIT_WORK_TREE"] = checkout.Root };
+                started.Add((GitService.CreateStartInfo(neutral, args, true, GitService.OutsideRepositoryEnvironment(neutral, asked)), stdin, timeout));
                 return Task.FromResult(new GitResult(0, System.Text.Encoding.UTF8.GetBytes("protocol=https\nhost=github.com\nusername=someone\npassword=" + FakeCredentials.Token + "\n"), ""));
             });
 
@@ -167,7 +167,6 @@ public class EngineeringGitHubCredentialTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("GIT_DIR", previous);
             Directory.Delete(neutral, true);
         }
     }

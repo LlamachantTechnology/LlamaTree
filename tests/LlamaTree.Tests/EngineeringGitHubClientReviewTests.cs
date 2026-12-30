@@ -36,6 +36,26 @@ public class EngineeringGitHubClientReviewTests
         }
     }
 
+    [Theory]
+    [InlineData("{\"id\":1,\"id\":2}")]
+    [InlineData("{\"a\":{\"b\":1,\"b\":[]}}")]
+    [InlineData("[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]")]
+    [InlineData("{\"number\":7")]
+    [InlineData("")]
+    [InlineData("\ufeff{}")]
+    public async Task An_answer_with_a_name_twice_or_nested_too_deep_or_cut_short_is_a_status_with_or_without_a_credential(string body)
+    {
+        foreach (var token in new[] { FakeCredentials.Token, null })
+        {
+            var client = new GitHubClient(new FakeGitHub { Always = (_, _) => Task.FromResult(FakeGitHub.Answer(body)) }, new FakeCredentials(token));
+            Assert.Equal(GitHubStatus.Invalid, (await client.RepositoryAsync("github.com", "up", "repo")).Status);
+            Assert.Equal(GitHubStatus.Invalid, (await client.PullRequestAsync("github.com", "up", "repo", 7)).Status);
+            Assert.Contains((await client.OpenPullRequestsAsync("github.com", "up", "repo", "alice", "fix")).Status, new[] { GitHubStatus.Invalid, GitHubStatus.Ok });
+            Assert.Contains((await client.CanReadChecksAsync("github.com", "up", "repo", HeadA)).Status, new[] { GitHubStatus.Invalid, GitHubStatus.Ok });
+            Assert.Contains((await client.CanReadReviewsAsync("github.com", "up", "repo", 7)).Status, new[] { GitHubStatus.Invalid, GitHubStatus.Ok });
+        }
+    }
+
     /// <summary>Every place in <paramref name="node"/>, as the way to it.</summary>
     private static IEnumerable<string[]> Places(JsonNode? node, string[] at)
     {

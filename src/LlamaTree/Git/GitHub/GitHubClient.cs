@@ -100,7 +100,7 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     private static GitHubRead Thing(JsonElement e) => e.ValueKind == JsonValueKind.Object ? GitHubRead.Done : throw new FormatException("GitHub's answer is not an object.");
 
     private static Task<GitHubAnswer<T>> Refused<T>() where T : class =>
-        Task.FromResult(new GitHubAnswer<T>(GitHubStatus.NotAllowed, null, "Nothing was asked: that is not a name, a number or a commit GitHub gives."));
+        Task.FromResult(new GitHubAnswer<T>(GitHubStatus.NameRefused, null, "Nothing was asked: a name, a number or a commit in the question is not one LlamaTree puts into an address (a name is letters, digits, \"-\", \"_\" and, for a repository, \".\")."));
 
     // ---------------------------------------------------------------- one request
 
@@ -156,7 +156,9 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
                         : null;
                     return Ended(GitHubStatus.RateLimited, "GitHub was asked too often." + (reset is { } at ? $" It says to ask again at {at.UtcDateTime:yyyy-MM-dd HH:mm:ss} UTC." : " It didn't say when to ask again."), reset);
                 }
-                return Ended(GitHubStatus.Forbidden, "GitHub refused: the credential may not read this.");
+                // A 403 with no word of a limit in its headers. GitHub sends one for a credential that may not read this, and also for
+                // asking too fast (its secondary limits) when it leaves the headers out. Only its text differs, and that is not taken as fact.
+                return Ended(GitHubStatus.Forbidden, "GitHub refused this (403) and its headers don't say why: the credential may lack the permission, or GitHub was asked too fast.");
             }
             if (code is 404 or 410) return Ended(GitHubStatus.NotFound, "GitHub answered that there is no such thing. It answers the same for what the credential may not see.");
             if (code >= 500) return Ended(GitHubStatus.ServerError, "GitHub answered that it failed.");
@@ -169,12 +171,18 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
             if (token != null && text.Contains(token, StringComparison.Ordinal)) text = text.Replace(token, Scrubbed, StringComparison.Ordinal);
             try
             {
+                // And again once the answer is read as JSON, where an escape is the character it stands for: every text
+                // and name in it is looked at for the credential as it is and encoded (see CredentialScrub for which ways).
+                if (token != null)
+                    text = CredentialScrub.Clean(System.Text.Json.Nodes.JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { MaxDepth = 64 }), token)?.ToJsonString() ?? "null";
                 using var doc = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 64 });
                 var more = response.Headers.TryGetValues("Link", out var links) && links.Any(l => l.Contains("rel=\"next\"", StringComparison.OrdinalIgnoreCase));
                 return new(GitHubStatus.Ok, read(doc.RootElement), "GitHub answered.", More: more, Authenticated: authenticated);
             }
             catch (JsonException) { return Ended(GitHubStatus.Invalid, "GitHub's answer is not JSON."); }
             catch (FormatException ex) { return Ended(GitHubStatus.Invalid, ex.Message); }   // GitHubJson's own words: a property's name, nothing of the answer
+            // Nothing in the reading is meant to throw anything else. Should a shape nobody thought of do so, it is still an answer that can't be read, not a failure of the caller's.
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or OverflowException or KeyNotFoundException or IndexOutOfRangeException) { return Ended(GitHubStatus.Invalid, "GitHub's answer is not of the shape that is read."); }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw new OperationCanceledException(ct); }
         catch (OperationCanceledException) { return Ended(GitHubStatus.TimedOut, "GitHub didn't answer in time."); }

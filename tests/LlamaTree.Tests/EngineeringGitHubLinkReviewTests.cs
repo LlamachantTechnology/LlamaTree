@@ -103,7 +103,7 @@ public sealed class EngineeringGitHubLinkReviewTests : IDisposable
     }
 
     [Fact]
-    public async Task A_branch_pushed_under_its_upstreams_name_is_looked_for_under_that_name()
+    public async Task A_branch_whose_upstream_has_another_name_is_looked_for_only_under_a_name_its_settings_settle()
     {
         Remote("origin", "alice/repo");
         repo.Git("config", "branch.work.remote", "origin");
@@ -111,10 +111,25 @@ public sealed class EngineeringGitHubLinkReviewTests : IDisposable
         var lists = Network().On(OpenFrom("alice", "repo", "alice", "work"), List()).On(OpenFrom("up", "repo", "alice", "work"), List())
             .On(OpenFrom("alice", "repo", "alice", "fix"), List()).On(OpenFrom("up", "repo", "alice", "fix"), List(Pull(7, Alice, single: false)));
 
-        // As git pushes unless told otherwise (push.default = simple): under its own name, or not at all.
-        repo.Git("config", "push.default", "simple");
+        // As git pushes unless told otherwise (push.default = simple), it doesn't push this branch by itself at all. Whoever
+        // pushed it named where to, and that is not known: nothing is said of the branch, least of all that it has no pull request.
+        foreach (var simple in new[] { false, true })
+        {
+            if (simple) repo.Git("config", "push.default", "simple");
+            var unknown = await PullRequestLinker.RemoteAsync(repo.Root, "work");
+            Assert.Equal(("alice", null, null, PrReason.PushMapping), (unknown.Host?.Owner, unknown.Push, unknown.PushBranch, unknown.PushReason));
+            var unsaid = await Linker(lists).DiscoverAsync(Local("work"));
+            Assert.Equal((PrOutcome.Incomplete, PrReason.PushMapping, false), (unsaid.Outcome, unsaid.Reason, unsaid.KnownAbsent));
+        }
+        Assert.Empty(lists.Seen);
+
+        // Told to push under the branch's own name, that is where it is looked for.
+        repo.Git("config", "push.default", "current");
         Assert.Equal("work", (await PullRequestLinker.RemoteAsync(repo.Root, "work")).PushBranch);
-        Assert.Equal(PrOutcome.Absent, (await Linker(lists).DiscoverAsync(Local("work"))).Outcome);
+        Assert.Equal((PrOutcome.Absent, true), ((await Linker(lists).DiscoverAsync(Local("work"))).Outcome, (await Linker(lists).DiscoverAsync(Local("work"))).KnownAbsent));
+
+        repo.Git("config", "push.default", "nothing");
+        Assert.Equal(PrReason.PushMapping, (await PullRequestLinker.RemoteAsync(repo.Root, "work")).PushReason);
 
         repo.Git("config", "push.default", "upstream");
         Assert.Equal("fix", (await PullRequestLinker.RemoteAsync(repo.Root, "work")).PushBranch);

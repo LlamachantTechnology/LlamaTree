@@ -97,8 +97,14 @@ internal static class GitHubNames
     /// <summary>A user's or organization's login: letters, digits, "-" and "_", beginning with a letter or digit, at most 39 long.</summary>
     public static bool Owner(string? text) => text is { Length: > 0 and <= 39 } && char.IsAsciiLetterOrDigit(text[0]) && text.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
 
-    /// <summary>Not there yet (review of G1).</summary>
-    public static bool Login(string? text) => Owner(text);
+    /// <summary>
+    /// A login as GitHub names whoever a branch is of: an <see cref="Owner"/>, or an app's ("dependabot[bot]"). An app
+    /// owns no repository, so this is never put into an address: it is only shown.
+    /// </summary>
+    public static bool Login(string? text) => Owner(text) || text != null && text.EndsWith("[bot]", StringComparison.Ordinal) && Owner(text[..^5]);
+
+    /// <summary>An id GitHub gives ("R_kgDO…", "PR_kwDO…", or the older base64 kind): letters, digits and the marks those use, nothing unseen, at most 200 long.</summary>
+    public static bool NodeId(string? text) => text is { Length: > 0 and <= 200 } && text.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '=' or '+' or '/' or ':' or '.');
 
     /// <summary>A repository's name: letters, digits, ".", "-" and "_", at most 100 long, and not "." or "..".</summary>
     public static bool Repo(string? text) => text is { Length: > 0 and <= 100 } and not ("." or "..") && text.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_');
@@ -107,55 +113,95 @@ internal static class GitHubNames
     public static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 }
 
-/// <summary>Reads GitHub's answers into the records above. Anything required that is missing or of the wrong sort is <see cref="FormatException"/>, which the client turns into <see cref="GitHubStatus.Invalid"/>.</summary>
+/// <summary>
+/// Reads GitHub's answers into the records above. Anything required that is missing, of the wrong sort, out of range
+/// or not a name GitHub gives is <see cref="FormatException"/>, which the client turns into
+/// <see cref="GitHubStatus.Invalid"/>. Nothing else is ever thrown, whatever shape the answer is: every value is looked
+/// at through <see cref="Prop"/>, which asks an element what it is before asking anything of it.
+/// </summary>
 internal static class GitHubJson
 {
     /// <summary>The longest title that is kept.</summary>
     public const int MaxTitle = 300;
 
-    public static GitHubRepository Repository(JsonElement o) => new(RepoRef(o), Bool(o, "private"), Bool(o, "fork"), OptionalRepo(o, "parent"), OptionalRepo(o, "source"));
+    public static GitHubRepository Repository(JsonElement o) => new(RepoRef(Whole(o)), Bool(o, "private"), Bool(o, "fork"), OptionalRepo(o, "parent"), OptionalRepo(o, "source"));
 
     public static GitHubPull Pull(JsonElement o)
     {
-        var number = o.TryGetProperty("number", out var n) && n.ValueKind == JsonValueKind.Number && n.TryGetInt32(out var i) && i > 0 ? i : throw Left("number");
-        bool? merged = Object(o).TryGetProperty("merged", out var m) ? m.ValueKind switch { JsonValueKind.True => true, JsonValueKind.False => false, _ => throw Left("merged") } : null;
-        return new(number, Text(o, "node_id"), Text(o, "state"), merged, Bool(o, "draft"), Shown(Text(o, "title", allowEmpty: true)), Text(o, "html_url"), Side(o, "head"), Side(o, "base"));
+        Whole(o);
+        var number = Prop(o, "number") is { ValueKind: JsonValueKind.Number } n && n.TryGetInt32(out var i) && i > 0 ? i : throw Left("number");
+        bool? merged = Prop(o, "merged").ValueKind switch { JsonValueKind.Undefined => null, JsonValueKind.True => true, JsonValueKind.False => false, _ => throw Left("merged") };
+        var node = Text(o, "node_id");
+        if (!GitHubNames.NodeId(node)) throw Left("node_id");
+        // "open" or "closed" today. Whatever it is, it is a word: it is shown beside a pull request that isn't open.
+        var state = Text(o, "state");
+        if (state.Length > 20 || !state.All(c => char.IsAsciiLetter(c) || c == '_')) throw Left("state");
+        return new(number, node, state, merged, Bool(o, "draft"), Shown(Text(o, "title", allowEmpty: true)), Text(o, "html_url"), Side(o, "head"), Side(o, "base"));
     }
 
     public static GitHubPullList Pulls(JsonElement list) =>
         list.ValueKind == JsonValueKind.Array ? new([.. list.EnumerateArray().Select(Pull)]) : throw new FormatException("GitHub's answer is not a list.");
 
+    /// <summary>The property, or an element that is nothing (<see cref="JsonValueKind.Undefined"/>) when <paramref name="o"/> is not an object or has none of that name. Never throws.</summary>
+    private static JsonElement Prop(JsonElement o, string name) => o.ValueKind == JsonValueKind.Object && o.TryGetProperty(name, out var value) ? value : default;
+
+    private static JsonElement Whole(JsonElement o) => o.ValueKind == JsonValueKind.Object ? o : throw new FormatException("GitHub's answer is not an object.");
+
     private static GitHubPullSide Side(JsonElement pull, string name)
     {
-        var side = pull.TryGetProperty(name, out var s) && s.ValueKind == JsonValueKind.Object ? s : throw Left(name);
-        var owner = side.TryGetProperty("user", out var u) && u.ValueKind == JsonValueKind.Object && u.TryGetProperty("login", out var l) && l.ValueKind == JsonValueKind.String ? l.GetString() : null;
+        var side = Prop(pull, name) is { ValueKind: JsonValueKind.Object } s ? s : throw Left(name);
+        // Whose it is, when said, is a login: it is shown, so it is held to what a login can be.
+        var owner = Prop(side, "user") switch
+        {
+            { ValueKind: JsonValueKind.Undefined or JsonValueKind.Null } => null,
+            { ValueKind: JsonValueKind.Object } user when Prop(user, "login") is { ValueKind: JsonValueKind.String } l && GitHubNames.Login(l.GetString()) => l.GetString(),
+            _ => throw Left(name + ".user.login"),
+        };
         return new(Text(side, "ref"), Text(side, "sha"), owner, OptionalRepo(side, "repo"));
     }
 
-    private static GitHubRepoRef? OptionalRepo(JsonElement o, string name) =>
-        !o.TryGetProperty(name, out var r) || r.ValueKind == JsonValueKind.Null ? null : r.ValueKind == JsonValueKind.Object ? RepoRef(r) : throw Left(name);
+    private static GitHubRepoRef? OptionalRepo(JsonElement o, string name) => Prop(o, name) switch
+    {
+        { ValueKind: JsonValueKind.Undefined or JsonValueKind.Null } => null,
+        { ValueKind: JsonValueKind.Object } r => RepoRef(r),
+        _ => throw Left(name),
+    };
 
     private static GitHubRepoRef RepoRef(JsonElement o)
     {
-        var id = Object(o).TryGetProperty("id", out var n) && n.ValueKind == JsonValueKind.Number && n.TryGetInt64(out var i) && i > 0 ? i : throw Left("id");
-        var owner = o.TryGetProperty("owner", out var w) && w.ValueKind == JsonValueKind.Object ? Text(w, "login") : throw Left("owner");
-        return new(id, Text(o, "node_id"), owner, Text(o, "name"));
+        var id = Prop(o, "id") is { ValueKind: JsonValueKind.Number } n && n.TryGetInt64(out var i) && i > 0 ? i : throw Left("id");
+        string node = Text(o, "node_id"), owner = Text(Prop(o, "owner") is { ValueKind: JsonValueKind.Object } w ? w : throw Left("owner"), "login"), name = Text(o, "name");
+        // A repository's names go into addresses and onto the screen: only what GitHub gives a repository and its owner is taken.
+        if (!GitHubNames.NodeId(node)) throw Left("node_id");
+        if (!GitHubNames.Owner(owner)) throw Left("owner.login");
+        if (!GitHubNames.Repo(name)) throw Left("name");
+        return new(id, node, owner, name);
     }
 
-    private static JsonElement Object(JsonElement o) => o.ValueKind == JsonValueKind.Object ? o : throw new FormatException("GitHub's answer is not an object.");
-
     private static string Text(JsonElement o, string name, bool allowEmpty = false) =>
-        Object(o).TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && v.GetString() is { } text && (allowEmpty || text.Length > 0) ? text : throw Left(name);
+        Prop(o, name) is { ValueKind: JsonValueKind.String } v && v.GetString() is { } text && (allowEmpty || text.Length > 0) ? text : throw Left(name);
 
-    private static bool Bool(JsonElement o, string name) =>
-        Object(o).TryGetProperty(name, out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.GetBoolean() : throw Left(name);
+    private static bool Bool(JsonElement o, string name) => Prop(o, name).ValueKind switch { JsonValueKind.True => true, JsonValueKind.False => false, _ => throw Left(name) };
 
-    private static FormatException Left(string name) => new($"GitHub's answer leaves out \"{name}\", or gives it as something else.");
+    private static FormatException Left(string name) => new($"GitHub's answer leaves out \"{name}\", or gives it as something that can't be taken.");
 
-    /// <summary>Text someone else wrote, to show: on one line, nothing that isn't to be seen, and no longer than <see cref="MaxTitle"/>.</summary>
-    internal static string Shown(string text)
+    /// <summary>
+    /// Text to show that someone else wrote, or that has such text in it: the one way anything GitHub sent reaches
+    /// the screen. On one line; nothing that isn't seen (control characters, the marks that turn the direction of
+    /// writing round, every other character that only formats, in whichever plane, and half a surrogate pair); no
+    /// longer than <paramref name="max"/>. The two joiners that scripts and emoji are written with are kept.
+    /// The credential is not looked for here: the client takes it out of an answer as it reads it
+    /// (<see cref="CredentialScrub"/>), which is the only place that knows it.
+    /// </summary>
+    internal static string Shown(string? text, int max = MaxTitle)
     {
-        var clean = new string([.. text.Select(c => char.IsControl(c) || c is '\u2028' or '\u2029' or (>= '\u202a' and <= '\u202e') or (>= '\u2066' and <= '\u2069') ? ' ' : c)]).Trim();
-        return clean.Length <= MaxTitle ? clean : clean[..(char.IsHighSurrogate(clean[MaxTitle - 1]) ? MaxTitle - 1 : MaxTitle)] + "…";
+        static bool Unseen(System.Text.Rune r) => r.Value is not (0x200C or 0x200D) && System.Text.Rune.GetUnicodeCategory(r) is System.Globalization.UnicodeCategory.Control or System.Globalization.UnicodeCategory.Format
+            or System.Globalization.UnicodeCategory.LineSeparator or System.Globalization.UnicodeCategory.ParagraphSeparator or System.Globalization.UnicodeCategory.PrivateUse
+            or System.Globalization.UnicodeCategory.Surrogate or System.Globalization.UnicodeCategory.OtherNotAssigned;
+        var kept = new System.Text.StringBuilder();
+        // By whole characters: half a pair reads as U+FFFD here, which is shown as what it is.
+        foreach (var rune in (text ?? "").EnumerateRunes()) kept.Append(Unseen(rune) ? " " : rune.ToString());
+        var clean = kept.ToString().Trim();
+        return clean.Length <= max ? clean : clean[..(char.IsHighSurrogate(clean[max - 1]) ? max - 1 : max)].TrimEnd() + "…";
     }
 }

@@ -18,7 +18,7 @@ internal static class PrOutcome
     public const string Absent = "absent";
     /// <summary>More than one fits. They are listed, and none is chosen.</summary>
     public const string Ambiguous = "ambiguous";
-    /// <summary>GitHub wouldn't say: not found, forbidden or the credential turned down. That may be what may be seen, not what is there.</summary>
+    /// <summary>GitHub wouldn't say: not found, refused (a 403 that doesn't say whether for permission or for asking too fast) or the credential turned down. That may be what may be seen, not what is there.</summary>
     public const string AccessUnknown = "accessUnknown";
     /// <summary>GitHub didn't answer, or answered that it failed.</summary>
     public const string Offline = "offline";
@@ -91,7 +91,7 @@ internal sealed record PrCandidate(PrAddress Address, string Title, string BaseR
     public int Number => Address.Number;
 
     /// <summary>One line for a person.</summary>
-    public string Text => $"#{Number} {HeadRepository ?? (HeadOwner ?? "someone") + "'s deleted fork"}:{Short(HeadRef)} into {BaseRepository}:{Short(BaseRef)}{(Draft ? " (draft)" : "")}{(State == "open" ? "" : $" ({State})")}: {Title}";
+    public string Text => GitHubJson.Shown($"#{Number} {HeadRepository ?? (HeadOwner ?? "someone") + "'s deleted fork"}:{Short(HeadRef)} into {BaseRepository}:{Short(BaseRef)}{(Draft ? " (draft)" : "")}{(State == "open" ? "" : $" ({State})")}: {GitHubJson.Shown(Title)}", PrBinding.MaxLine);
 
     internal static string Short(string full) => full.StartsWith("refs/heads/", StringComparison.Ordinal) ? full["refs/heads/".Length..] : full;
 }
@@ -114,16 +114,24 @@ internal sealed record PrBinding(PrLink Link, PrAddress Address, string Title, s
     /// <summary>The branch's repository is gone: the pull request can be read, and nothing can be sent to its branch.</summary>
     public bool HeadGone => Link.HeadRepositoryId == null;
 
-    /// <summary>What to show for confirmation, a line each.</summary>
-    public IReadOnlyList<string> Lines =>
+    /// <summary>The longest line that is shown.</summary>
+    public const int MaxLine = 600;
+
+    /// <summary>
+    /// What to show for confirmation, a line each. Every line goes through <see cref="GitHubJson.Shown"/> whatever it
+    /// was made of: one line, nothing unseen in it, no longer than <see cref="MaxLine"/>.
+    /// </summary>
+    public IReadOnlyList<string> Lines => [.. RawLines.Select(line => GitHubJson.Shown(line, MaxLine))];
+
+    private string[] RawLines =>
     [
-        $"Pull request #{Link.Number} on {Link.Host}{(Draft ? ", a draft" : "")}: {Title}",
+        $"Pull request #{Link.Number} on {Link.Host}{(Draft ? ", a draft" : "")}: {GitHubJson.Shown(Title)}",
         $"Into {BaseRepository} ({Link.BaseRepositoryId}), {Link.BaseRef} at {GitIds.Short(Base)}",
         HeadGone ? $"From {HeadOwner}'s fork, which is gone: {Link.HeadRef} at {GitIds.Short(Head)}" : $"From {HeadRepository} ({Link.HeadRepositoryId}){(Fork ? ", a fork" : "")}, {Link.HeadRef} at {GitIds.Short(Head)}",
         Relation switch
         {
             PrRelation.Base => "This checkout's remote is the repository it is into.",
-            PrRelation.Head => "This checkout's remote is the fork it is from.",
+            PrRelation.Head => "This checkout's remote is the repository it is from.",
             _ => "This checkout's remote is another fork of the repository it is into: the branch is someone else's.",
         },
     ];
@@ -153,7 +161,7 @@ internal static class CapabilityState
 /// <summary>One capability and what is known of it.</summary>
 /// <param name="Capability">A <see cref="GitHubCapability"/>.</param>
 /// <param name="State">A <see cref="CapabilityState"/>.</param>
-/// <param name="Reason">A <see cref="GitHubStatus"/> of the request that decided it, or "notProbed".</param>
+/// <param name="Reason">A <see cref="GitHubStatus"/> of the request that decided it; "notProbed"; or, when nothing was asked because of the checkout, the <see cref="PrReason"/> for that (untrusted, noRemote, localIdentity, repositoryChanged…).</param>
 internal sealed record CapabilityFact(string Capability, string State, string Reason, string Message)
 {
     public const string NotProbed = "notProbed";
@@ -191,8 +199,12 @@ internal sealed class PrResolution
 
     /// <summary>The link to confirm, or null: there is none to watch, repair or act on unless one pull request was found.</summary>
     public PrLink? Link => Binding?.Link;
-    /// <summary>GitHub said there is none. False for every way of not finding out.</summary>
-    public bool KnownAbsent => Outcome == PrOutcome.Absent;
+    /// <summary>
+    /// The branch has no open pull request: every list one could be in was read whole, and none is from it. This is
+    /// what a draft may later be made on, so it is false for every way of not finding out, and false too for a number
+    /// that isn't there (<see cref="PrReason.NoSuchNumber"/>), which says nothing of the branch.
+    /// </summary>
+    public bool KnownAbsent => Outcome == PrOutcome.Absent && Reason == PrReason.NoneOpen;
 
     /// <summary>
     /// The person's confirmation of what was found, as the command a run takes: sent only when they have said yes to
