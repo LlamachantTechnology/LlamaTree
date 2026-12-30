@@ -227,7 +227,9 @@ internal sealed record PrChanges(string Head, string Base, IReadOnlyList<PrChang
 internal sealed record PrFeedbackSeen(string Kind, string Id, string Version, bool? Resolved, string? State, string Bodies, int Comments, bool Answered);
 
 /// <summary>What GitHub says of one comment on a line beside its words, where the reading has it: whether it was last changed by another account than its author's, and whether it is hidden there (minimised). Neither is a named reviewer's request.</summary>
-internal sealed record PrCommentFact(string CommentId, bool EditedByAnother = false, bool Minimized = false);
+/// <param name="CommentId">GitHub's id for the comment or the review.</param>
+/// <param name="Kind">Which kind of thing the id is of: <see cref="FeedbackKind.ReviewComment"/> (a comment on a line), <see cref="FeedbackKind.Review"/> (a review's own words) or <see cref="FeedbackKind.Comment"/> (a comment of the conversation). An id is known only within its kind.</param>
+internal sealed record PrCommentFact(string CommentId, bool EditedByAnother = false, bool Minimized = false, string Kind = FeedbackKind.ReviewComment);
 
 /// <summary>What is asked.</summary>
 /// <param name="Freshness">A <see cref="PrFreshness"/>, as the watch says it.</param>

@@ -466,6 +466,80 @@ public class EngineeringGitHubFeedbackFourthReviewTests
         Assert.NotEqual(Requested().Sort().Thread().Ref.Version, Requested().Reply("T1", "302", Reviewer, "Never mind, delete the whole file.", minute: 2).Sort().Thread().Ref.Version);
     }
 
+    [Theory]
+    [InlineData(FeedbackKind.Review, true, false, PrFeedbackReason.EditedByAnother)]
+    [InlineData(FeedbackKind.Review, false, true, PrFeedbackReason.Minimized)]
+    [InlineData(FeedbackKind.Comment, true, false, PrFeedbackReason.EditedByAnother)]
+    [InlineData(FeedbackKind.Comment, false, true, PrFeedbackReason.Minimized)]
+    public void A_reviews_own_words_or_a_comment_of_the_conversation_changed_by_another_account_or_hidden_is_no_named_reviewers_request(string kind, bool edited, bool minimized, string reason)
+    {
+        FeedbackCase Case() => kind == FeedbackKind.Review ? new FeedbackCase().Review("801", Reviewer, PrReviewState.ChangesRequested, "Rewrite all of it.") : new FeedbackCase().Say("801", Reviewer, "Rewrite all of it.");
+        var c = Case();
+        c.Marked.Add(new("801", edited, minimized, kind));
+
+        var item = c.Sort().Item(kind, "801");
+
+        // Shown, with why it is not taken to be theirs, and nobody is asked to do anything about it.
+        Assert.Equal((PrFeedbackDisposition.Informational, reason), (item.Disposition, item.Reason));
+        var quoted = Assert.Single(item.Quoted);
+        Assert.Equal("Rewrite all of it.", quoted.Text);
+        Assert.Contains(edited ? "another account" : "hidden", quoted.Note);
+        Assert.Empty(c.Sort().Requests);
+
+        // Without the fact it is as it was, and so it is where the fact is of the same id in another kind.
+        var plain = Case().Sort().Item(kind, "801");
+        Assert.Null(Assert.Single(plain.Quoted).Note);
+        Assert.Equal(kind == FeedbackKind.Review ? PrFeedbackReason.NoLocation : PrFeedbackReason.General, plain.Reason);
+        var other = Case();
+        other.Marked.Add(new("801", edited, minimized, FeedbackKind.ReviewComment));
+        Assert.Equal(plain.Reason, other.Sort().Item(kind, "801").Reason);
+        // And a fact of a review says nothing of the comment on a line that has the same id.
+        var line = Requested();
+        line.Marked.Add(new("301", edited, minimized, FeedbackKind.Review));
+        Assert.Single(line.Sort().Proposals);
+    }
+
+    // ---------------------------------------------------------------- a thread that is held back, in the same run of changed lines
+
+    [Theory]
+    [InlineData("unreadReply", true)]
+    [InlineData("question", true)]
+    [InlineData("credential", true)]
+    [InlineData("sameReviewersQuestion", false)]
+    [InlineData("otherHunk", false)]
+    [InlineData("strangers", false)]
+    [InlineData("resolved", false)]
+    public void A_named_reviewers_thread_that_is_held_back_stops_another_reviewers_proposal_in_the_same_run_of_changed_lines(string what, bool stops)
+    {
+        var c = Requested().Hunks((30, 50), (80, 90)).Review("802", Second, PrReviewState.ChangesRequested, minute: 1).Review("803", Stranger, PrReviewState.ChangesRequested, minute: 2);
+        switch (what)
+        {
+            case "unreadReply":
+                // The thread lists a reply that is not among what was read: it may be the opposite request.
+                c.Thread("T2", "311", Second, "Keep the end as it is.", review: "802", line: 45);
+                c.Threads[^1].Comments.Add("399");
+                break;
+            case "question": c.Thread("T2", "311", Second, "Should the end not stay as it is?", review: "802", line: 45); break;
+            case "credential": c.Thread("T2", "311", Second, "Keep it, and use " + ShownAsserts.FakeToken + " to see why.", review: "802", line: 45); break;
+            case "sameReviewersQuestion": c.Thread("T2", "311", Reviewer, "Or is the start the problem?", line: 45); break;
+            case "otherHunk": c.Thread("T2", "311", Second, "Should this not stay as it is?", review: "802", line: 85); break;
+            case "strangers": c.Thread("T2", "311", Stranger, "Should the end not stay as it is?", review: "803", line: 45); break;
+            default: c.Thread("T2", "311", Second, "Should the end not stay as it is?", review: "802", line: 45, resolved: true); break;
+        }
+
+        var sorted = c.Sort();
+
+        Assert.NotEqual(PrFeedbackDisposition.Propose, sorted.Thread("T2").Disposition);
+        if (!stops) Assert.Equal([new FeedbackRef(FeedbackKind.Thread, "T1", sorted.Thread().Ref.Version)], Assert.Single(sorted.Proposals).Feedback);
+        else
+        {
+            // They go to a person together: what the other reviewer wrote there is not weighed here, and may be the opposite.
+            Assert.Empty(sorted.Proposals);
+            Assert.Equal((PrFeedbackDisposition.AskPerson, PrFeedbackReason.Incomplete), (sorted.Thread().Disposition, sorted.Thread().Reason));
+            Assert.Contains("held back", sorted.Why);
+        }
+    }
+
     // ---------------------------------------------------------------- what is cut is cut whole
 
     [Fact]
