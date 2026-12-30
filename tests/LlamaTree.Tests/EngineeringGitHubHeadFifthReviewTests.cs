@@ -343,7 +343,7 @@ public sealed class EngineeringGitHubHeadFifthReviewTests : IDisposable
     [InlineData("azure-pipelines-count.yml", "ci")]
     [InlineData("build/azure-pipelines.release.yaml", "ci")]
     [InlineData("action.yml", "ci")]
-    [InlineData("actions/setup/action.yaml", "ci")]
+    [InlineData("actions/setup/action.yaml", null)]
     [InlineData(".jenkins/x.groovy", "ci")]
     [InlineData(".drone/x.yml", "ci")]
     [InlineData(".githooks/pre-commit", "ci")]
@@ -358,7 +358,7 @@ public sealed class EngineeringGitHubHeadFifthReviewTests : IDisposable
     [InlineData(".gitignore", "build")]
     [InlineData("src/App/.gitignore", "build")]
     [InlineData(".editorconfig", "build")]
-    [InlineData("samples/action.yml", "build")]
+    [InlineData("samples/action.yml", null)]
     [InlineData("docker-compose.yml", "build")]
     [InlineData("deploy/docker-compose.override.yaml", "build")]
     [InlineData("compose.yaml", "build")]
@@ -419,7 +419,7 @@ public sealed class EngineeringGitHubHeadFifthReviewTests : IDisposable
     public async Task A_file_that_is_named_only_is_taken_where_the_scope_names_that_very_file_also_when_the_change_creates_it()
     {
         await PinsAsync("p1");
-        foreach (var path in new[] { "src/.gitignore", ".editorconfig", "samples/action.yml", "src/rules.mk" })
+        foreach (var path in new[] { "src/.gitignore", ".editorconfig", "samples/flake.nix", "src/rules.mk" })
         {
             var made = f.CommitOn(f.Owner, f.H1, (path, "made by the change\n"));
             var folder = path.Contains('/') ? path[..(path.LastIndexOf('/') + 1)] : "docs/";

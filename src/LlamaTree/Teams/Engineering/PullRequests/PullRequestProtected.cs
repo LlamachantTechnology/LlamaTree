@@ -11,7 +11,9 @@ namespace LlamaTree.Teams.Engineering.PullRequests;
 /// An entry is a path as git writes it: parts joined by "/", from the top of the repository, with no "\", no "/"
 /// at its start, no part that is "." or "..", and no blank at either end. One that ends in "/" is a folder and
 /// stands for everything under it. One that does not is one file, by its whole path, and nothing else: "tools" is
-/// the file of that name and never the folder "tools/". The entries of the first two lists are compared without
+/// the file of that name and never the folder "tools/". An entry is no pattern: one with a "*", a "?" or a "[",
+/// a "!" at its start, a "~" for a person's folder or a drive's letter is refused with words, and so is one
+/// that is in two lists. Entries and paths are compared with a letter and its mark as the one composed character. The entries of the first two lists are compared without
 /// regard to case, and as a checkout on macOS or Windows folds letters (<see cref="PullRequestProtected.Fold"/>).
 /// </para>
 /// </summary>
@@ -27,7 +29,10 @@ internal sealed record ProjectProtected
 
     /// <summary>
     /// Files the person says are ordinary files though their names have a form that is refused by default
-    /// (<see cref="PullRequestProtected.Disguised"/>: "docs/file~1.txt", a name with a joiner in it, "12:30.md").
+    /// (<see cref="PullRequestProtected.Disguised"/>: a name with a joiner in it, "12:30.md", "readme."). Not a
+    /// short name ("docs/file~1.txt"), which can stand for any file whose name begins so, and not a name that a
+    /// checkout would write onto a file that is itself protected (<see cref="PullRequestProtected.Undisguised"/>):
+    /// <see cref="Of"/> refuses both.
     /// Each is one file by its exact path as git writes it, capitals included; never a folder. It lifts that one
     /// refusal and nothing else: the file is then in whatever class its name puts it.
     /// </summary>
@@ -55,6 +60,30 @@ internal sealed record ProjectProtected
             return taken;
         }
         var made = new ProjectProtected(Checked(never, "files that are never changed", true), Checked(namedOnly, "files that are changed only where they are named", true), Checked(plain, "files said to be ordinary", false));
+        if (problems.Count > 0) return (null, problems);
+
+        // One entry in two lists says two things of the same file: compared as paths are, marks composed, letters folded, without regard to case.
+        static string Key(string entry) => PullRequestProtected.Fold(entry).ToUpperInvariant();
+        var (nevers, nameds) = (made.Never.Select(Key).ToHashSet(StringComparer.Ordinal), made.NamedOnly.Select(Key).ToHashSet(StringComparer.Ordinal));
+        foreach (var entry in made.NamedOnly.Where(e => nevers.Contains(Key(e))).DistinctBy(Key))
+            problems.Add($"{Shown(entry)} is in two lists: the files that are never changed, and the files that are changed only where they are named. It can be in one.");
+        foreach (var entry in made.Plain.Where(e => nevers.Contains(Key(e)) || nameds.Contains(Key(e))).DistinctBy(Key))
+            problems.Add($"{Shown(entry)} is in two lists: the files said to be ordinary, and the files that are {(nevers.Contains(Key(entry)) ? "never changed" : "changed only where they are named")}. It can be in one.");
+        if (problems.Count > 0) return (null, problems);
+
+        // A name said to be ordinary is one only when the file a checkout would write it onto is ordinary: the
+        // part that makes it another name may be the very part its class goes by (".github./workflows/x.yml").
+        var others = new ProjectProtected(made.Never, made.NamedOnly, []);
+        foreach (var entry in made.Plain)
+        {
+            const string Where = "in the list of files said to be ordinary";
+            if (PullRequestProtected.Undisguised(entry) is not { } onto)
+                problems.Add($"{Shown(entry)} {Where}: it has a part with a \"~\" and a digit, a short name of the kind Windows gives, which can stand for any file whose name begins so. Such a name is never said to be ordinary.");
+            else if (PullRequestProtected.Ci(onto, others))
+                problems.Add($"{Shown(entry)} {Where}: a checkout would write it onto {Shown(onto)}, which is never changed. Saying it is ordinary would change nothing of that, so it is not taken.");
+            else if (PullRequestProtected.Build(onto, others))
+                problems.Add($"{Shown(entry)} {Where}: a checkout would write it onto {Shown(onto)}, which is changed only where it is named. Saying it is ordinary would change nothing of that, so it is not taken.");
+        }
         return problems.Count == 0 ? (made, []) : (null, problems);
     }
 
@@ -67,6 +96,13 @@ internal sealed record ProjectProtected
         if (string.IsNullOrWhiteSpace(entry)) return "it is blank.";
         if (entry != entry.Trim()) return "it begins or ends with a blank.";
         if (entry.Any(char.IsControl)) return "it has a character in it that isn't seen.";
+        if (entry.IndexOfAny(['*', '?', '[']) >= 0) return "it looks like a pattern (it has a \"*\", a \"?\" or a \"[\"). An entry is one path and no pattern: a folder with a \"/\" at its end, which stands for everything under it, or one file by its whole path.";
+        if (entry[0] == '!') return "it begins with a \"!\". An entry names what is protected, and no entry takes anything out of a list.";
+        if (entry == "~" || entry.StartsWith("~/", StringComparison.Ordinal)) return "it begins with a \"~\" for a person's own folder. A path is written from the top of the repository, by the names of its folders.";
+        if (entry.Length >= 2 && char.IsAsciiLetter(entry[0]) && entry[1] == ':' && (entry.Length == 2 || entry[2] is '/' or '\\'))
+            return "it begins with a drive's letter. A path is written from the top of the repository, by the names of its folders.";
+        if (folders && entry.EnumerateRunes().Any(rune => Rune.GetUnicodeCategory(rune) is UnicodeCategory.Format or UnicodeCategory.PrivateUse or UnicodeCategory.OtherNotAssigned or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator))
+            return "it has a character in it that isn't seen. (A name with one is never changed anyway: a checkout could write it onto another file.)";
         if (entry.Contains('\\')) return "it is written with a \"\\\". A path is written as git writes it, with \"/\".";
         if (entry[0] == '/') return "it begins with a \"/\". A path is written from the top of the repository, with nothing before its first part.";
         var parts = (entry[^1] == '/' ? entry[..^1] : entry).Split('/');
@@ -97,8 +133,13 @@ internal sealed record ProjectProtected
 /// "Jenkinsfile.release" are CI's, "JenkinsfileReader.cs" is an ordinary file.
 /// <para>
 /// What was decided where the form alone doesn't say. "action.yml" is run only where a workflow names its folder,
-/// which nothing here reads: it is never changed at the top of the repository and under a folder named "actions"
-/// (and under every CI folder), and named-only anywhere else. A list of Python requirements or constraints is the
+/// which nothing here reads: it is never changed at the top of the repository and under ".github", and anywhere
+/// else it is a file like any other. So are, below the top of a repository: a file named like a pipeline with a
+/// source file's ending ("src/Jenkinsfile.cs"), a folder named "azure-pipelines" or "eng/pipelines", "mise.toml",
+/// and "CODEOWNERS" outside the places a host reads it (the top, "docs", ".github", ".gitlab"). ".gitattributes" is
+/// never changed at any depth, since git reads it at any depth. And on purpose at any depth, changed only where
+/// named: "package.json", "global.json", "tasks.py", "conftest.py", "setup.py" and the other names of
+/// <see cref="BuildNames"/>, which a tool reads from whatever folder it is started in. A list of Python requirements or constraints is the
 /// word, then nothing or one of "-", "_" or "." and anything, then ".txt" or ".in": "requirements-reader.txt" can't
 /// be told from "requirements-dev.txt" and is named-only too; and any ".txt" directly in a folder named
 /// "requirements". "Jenkinsfile-" and anything can't be told from a pipeline by another name and is named-only.
@@ -116,24 +157,37 @@ internal static class PullRequestProtected
     public static readonly IReadOnlyList<string> CiFolders =
     [
         ".github", ".gitlab", ".circleci", ".buildkite", ".teamcity", ".woodpecker", ".azure-pipelines", ".gitea", ".forgejo", ".husky",
-        ".jenkins", ".drone", ".githooks", ".lefthook", ".devcontainer", ".claude", ".cursor", "azure-pipelines",
+        ".jenkins", ".drone", ".githooks", ".lefthook", ".devcontainer", ".claude", ".cursor",
     ];
 
+    /// <summary>A folder, or two folders one in the other, at the top of the repository only: everything under it is a pipeline's. Deeper, a folder of that name is a folder like any other ("src/azure-pipelines/readme.txt").</summary>
+    public static readonly IReadOnlyList<string> CiTopFolders = ["azure-pipelines", "eng/pipelines"];
+
     /// <summary>Two folders, one in the other, at any depth: everything under the inner one is a pipeline's, or a program a package manager runs by itself.</summary>
-    public static readonly IReadOnlyList<string> CiFolderPairs = [".yarn/releases", ".yarn/plugins", ".azure/pipelines", "eng/pipelines"];
+    public static readonly IReadOnlyList<string> CiFolderPairs = [".yarn/releases", ".yarn/plugins", ".azure/pipelines", ".idea/runConfigurations"];
 
     /// <summary>A file of one of these names, in whatever folder it lies.</summary>
     public static readonly IReadOnlyList<string> CiNames =
     [
-        ".gitlab-ci.yml", "bitbucket-pipelines.yml", ".travis.yml", "appveyor.yml", ".appveyor.yml", ".drone.yml", ".woodpecker.yml", ".azure-pipelines.yml",
-        ".pre-commit-config.yaml", "CODEOWNERS",
+        ".gitlab-ci.yml", "bitbucket-pipelines.yml", ".travis.yml", ".travis.yaml", "appveyor.yml", "appveyor.yaml", ".appveyor.yml", ".appveyor.yaml", ".drone.yml", ".drone.yaml",
+        ".woodpecker.yml", ".woodpecker.yaml", "buildkite.yml", "buildkite.yaml", ".azure-pipelines.yml", ".devcontainer.json",
+        ".pre-commit-config.yaml",
         ".gitattributes", ".gitmodules", ".lfsconfig",
         // What a tool on a person's machine reads and runs by itself when the folder is entered or opened.
-        ".envrc", ".mise.toml", "mise.toml", ".mcp.json",
+        ".envrc", ".mise.toml", ".mcp.json",
     ];
 
+    /// <summary>A file of one of these names at the top of the repository only: deeper it is a file like any other ("tools/mise.toml").</summary>
+    public static readonly IReadOnlyList<string> CiTopNames = ["mise.toml"];
+
+    /// <summary>Who owns what: the name, at the top of the repository or directly in one of the folders at the top, which is where a host reads it (and under ".github" or ".gitlab", which are CI's folders whole). Anywhere else it is a file like any other.</summary>
+    public static readonly (string Name, IReadOnlyList<string> Folders) CiOwners = ("CODEOWNERS", ["docs"]);
+
+    /// <summary>The endings by which a file is source or a text and no pipeline, where its name begins like one and it lies below the top of the repository ("src/Jenkinsfile.cs", "docs/Jenkinsfile.md").</summary>
+    public static readonly IReadOnlyList<string> SourceEndings = [".cs", ".md", ".txt", ".rst", ".py", ".js", ".ts", ".java", ".kt", ".go", ".rs", ".rb", ".html"];
+
     /// <summary>A path that is one of these or ends with "/" and one of these: the tasks an editor runs when a folder is opened.</summary>
-    public static readonly IReadOnlyList<string> CiPaths = [".vscode/tasks.json"];
+    public static readonly IReadOnlyList<string> CiPaths = [".vscode/tasks.json", ".vscode/settings.json", ".vscode/launch.json"];
 
     /// <summary>A file whose name is one of these, or one of these, a "." and anything, in whatever folder: a Jenkinsfile by any ending. (With a "-" and anything it is named-only: <see cref="Build"/>.)</summary>
     public static readonly IReadOnlyList<string> CiBeginnings = ["Jenkinsfile"];
@@ -145,11 +199,9 @@ internal static class PullRequestProtected
     /// </summary>
     public static readonly (string Beginning, IReadOnlyList<string> Endings) CiPipelines = ("azure-pipeline", [".yml", ".yaml"]);
 
-    /// <summary>The definition of an action: CI's at the top of the repository and under a folder of one of <see cref="ActionFolders"/>, named-only anywhere else.</summary>
+    /// <summary>The definition of an action: CI's at the top of the repository (and under ".github", which is CI's whole). Anywhere else it is a file like any other: nothing runs it unless a workflow names its folder.</summary>
     public static readonly IReadOnlyList<string> ActionNames = ["action.yml", "action.yaml"];
 
-    /// <summary>The folders, at any depth, under which an action's definition is taken for one a workflow uses.</summary>
-    public static readonly IReadOnlyList<string> ActionFolders = ["actions"];
 
     /// <summary>A file of one of these names, in whatever folder: what a build is told by, a package manifest, a lockfile, what a test run or a hook manager is set up by, or what says how files are ignored or formatted.</summary>
     public static readonly IReadOnlyList<string> BuildNames =
@@ -164,6 +216,9 @@ internal static class PullRequestProtected
         ".gitignore", ".editorconfig",
         // What a Python run reads or runs before the code it is asked for, and what a JavaScript package manager loads first.
         "pytest.ini", "pdm.lock", "tasks.py", "sitecustomize.py", ".pnp.cjs",
+        // Which version of a tool is used, and what Bazel and Nix build by.
+        ".tool-versions", ".nvmrc", ".python-version", "rust-toolchain", "rust-toolchain.toml",
+        "WORKSPACE", "MODULE.bazel", "BUILD", "BUILD.bazel", "flake.nix", "flake.lock", "default.nix", "shell.nix",
     ];
 
     /// <summary>A file whose name is one of these, or one of these, a "." and anything, in whatever folder ("Dockerfile", "Dockerfile.dev"; ".babelrc", ".eslintrc.json").</summary>
@@ -199,11 +254,11 @@ internal static class PullRequestProtected
     [
         ".csproj", ".fsproj", ".vbproj", ".sln", ".slnx", ".props", ".targets",
         ".vcxproj", ".proj", ".slnf", ".wixproj", ".esproj", ".projitems", ".pubxml", ".nuspec", ".mk", ".dockerfile",
-        ".pth",
+        ".pth", ".csproj.user", ".bzl", ".cmake",
     ];
 
     /// <summary>A path that is one of these or ends with "/" and one of these.</summary>
-    public static readonly IReadOnlyList<string> BuildPaths = [".config/dotnet-tools.json", "docs/conf.py"];
+    public static readonly IReadOnlyList<string> BuildPaths = [".config/dotnet-tools.json", "docs/conf.py", "gradle/wrapper/gradle-wrapper.properties"];
 
     /// <summary>A folder of one of these names, at any depth: everything under it is a build tool's own settings.</summary>
     public static readonly IReadOnlyList<string> BuildFolders = [".mvn", ".cargo"];
@@ -264,6 +319,8 @@ internal static class PullRequestProtected
     internal static string Fold(string path)
     {
         if (path.All(char.IsAscii)) return path;
+        // A letter and its mark as the one composed character, however either was written: macOS compares names so.
+        try { path = path.Normalize(NormalizationForm.FormC); } catch (ArgumentException) { /* half of a pair: no name a checkout writes, and left as it is */ }
         var folded = new StringBuilder(path.Length + 4);
         foreach (var c in path)
             folded.Append(c switch
@@ -313,7 +370,41 @@ internal static class PullRequestProtected
     /// (<see cref="ProjectProtected.Plain"/>, the exact path) is one.
     /// </summary>
     public static string? DisguisedFor(string path, ProjectProtected? project) =>
-        project?.Plain is { Count: > 0 } plain && plain.Contains(path, StringComparer.Ordinal) ? null : Disguised(path);
+        project?.Plain is { Count: > 0 } plain && Composed(path) is var one && plain.Any(entry => Composed(entry) == one) ? null : Disguised(path);
+
+    /// <summary><paramref name="path"/> with a letter and its mark as the one composed character; as it is where it can't be read so.</summary>
+    internal static string Composed(string path)
+    {
+        if (path.All(char.IsAscii)) return path;
+        try { return path.Normalize(NormalizationForm.FormC); } catch (ArgumentException) { return path; }
+    }
+
+    /// <summary>
+    /// The name a checkout on Windows or macOS would write <paramref name="path"/> onto: each part without the
+    /// characters that aren't seen or that macOS leaves out, cut where a ":" begins a second stream, without the
+    /// "." and blanks at its end that Windows drops, and folded (<see cref="Fold"/>). Null when a part of it is a
+    /// short name ("~" and a digit), which can stand for any file whose name begins so, or when nothing is left of
+    /// a part. A path with no such form is itself, folded.
+    /// </summary>
+    internal static string? Undisguised(string path)
+    {
+        var parts = new List<string>();
+        foreach (var part in path.Replace('\\', '/').Split('/'))
+        {
+            for (var i = 0; i + 1 < part.Length; i++)
+                if (part[i] == '~' && char.IsAsciiDigit(part[i + 1])) return null;
+            var seen = new StringBuilder();
+            foreach (var rune in part.EnumerateRunes())
+                if (!(Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.Surrogate or UnicodeCategory.PrivateUse or UnicodeCategory.OtherNotAssigned
+                    or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator || rune.Value == 0xFFFD)) seen.Append(rune.ToString());
+            var name = seen.ToString();
+            if (name.IndexOf(':') is var stream && stream >= 0) name = name[..stream];
+            name = name.TrimEnd('.', ' ');
+            if (name.Length == 0) return null;
+            parts.Add(name);
+        }
+        return Fold(string.Join('/', parts));
+    }
 
     /// <summary>
     /// Whether <paramref name="path"/> is what runs in CI or by itself on a person's machine, says who owns what, or
@@ -328,13 +419,17 @@ internal static class PullRequestProtected
         if (Named(project?.Never, path)) return true;
         var parts = path.Split('/');
         var name = parts[^1];
+        var top = parts.Length == 1;
         return parts[..^1].Any(folder => Has(CiFolders, folder))
             || Under(CiFolderPairs, path)
+            || CiTopFolders.Any(folder => path.StartsWith(folder + "/", Any))
             || Has(CiNames, name)
+            || top && Has(CiTopNames, name)
+            || name.Equals(CiOwners.Name, Any) && (top || parts.Length == 2 && Has(CiOwners.Folders, parts[0]))
             || At(CiPaths, path)
-            || CiBeginnings.Any(b => IsOrDotted(name, b))
+            || CiBeginnings.Any(b => IsOrDotted(name, b)) && (top || !SourceEndings.Any(e => name.EndsWith(e, Any)))
             || Pipeline(name)
-            || Has(ActionNames, name) && (parts.Length == 1 || parts[..^1].Any(folder => Has(ActionFolders, folder)));
+            || top && Has(ActionNames, name);
     }
 
     private static bool Pipeline(string name)
@@ -361,7 +456,6 @@ internal static class PullRequestProtected
         var scripts = parts[..^1].Any(folder => Has(ScriptFolders, folder));
         var near = parts.Length > 1 && Has(ScriptFolders, parts[0]) || parts.Length > 2 && Has(ScriptFolderParents, parts[0]) && Has(ScriptFolders, parts[1]);
         return Has(BuildNames, name)
-            || Has(ActionNames, name)
             || BuildBeginnings.Any(b => IsOrDotted(name, b))
             || BuildDashed.Any(b => name.StartsWith(b + "-", Any))
             || BuildCompose.Beginnings.Any(b => name.StartsWith(b + ".", Any)) && BuildCompose.Endings.Any(e => name.EndsWith(e, Any))

@@ -104,7 +104,7 @@ public class EngineeringGitHubFeedbackCutsTests
     [Fact]
     public void A_thread_on_a_file_the_person_declared_plain_is_not_refused_for_the_form_of_its_name()
     {
-        const string odd = "docs/file~1.txt";
+        const string odd = "docs/readme.";
         static FeedbackCase On(ProjectProtected? project)
         {
             var c = new FeedbackCase().Review("801", Reviewer, CR).Thread("T1", "301", Reviewer, path: odd);
@@ -116,6 +116,6 @@ public class EngineeringGitHubFeedbackCutsTests
         Assert.Equal((PrFeedbackDisposition.AskPerson, PrFeedbackReason.Excluded), Of(On(null).Sort().Thread()));
         Assert.Equal(Proposed, Of(On(ProjectProtected.Of([], [], [odd]).Lists!).Sort().Thread()));
         // Another file's being declared plain lifts nothing of this one.
-        Assert.Equal((PrFeedbackDisposition.AskPerson, PrFeedbackReason.Excluded), Of(On(ProjectProtected.Of([], [], ["docs/other~1.txt"]).Lists!).Sort().Thread()));
+        Assert.Equal((PrFeedbackDisposition.AskPerson, PrFeedbackReason.Excluded), Of(On(ProjectProtected.Of([], [], ["docs/other."]).Lists!).Sort().Thread()));
     }
 }

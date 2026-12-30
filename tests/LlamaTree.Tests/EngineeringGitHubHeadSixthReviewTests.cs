@@ -819,9 +819,9 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
     public async Task A_name_that_is_refused_for_its_form_is_an_ordinary_file_where_the_person_named_that_very_path()
     {
         await PinsAsync("p1");
-        var (project, _) = ProjectProtected.Of([], [], ["docs/file~1.txt", "notes/12:30.md", "docs/\u0633\u0644\u200C\u0627\u0645.md", "src/Makefile~1"]);
+        var (project, _) = ProjectProtected.Of([], [], ["docs/readme.", "notes/12:30.md", "docs/\u0633\u0644\u200C\u0627\u0645.md"]);
         var options = f.Options with { Project = project! };
-        foreach (var path in new[] { "docs/file~1.txt", "notes/12:30.md", "docs/\u0633\u0644\u200C\u0627\u0645.md" })
+        foreach (var path in new[] { "docs/readme.", "notes/12:30.md", "docs/\u0633\u0644\u200C\u0627\u0645.md" })
         {
             Assert.True(PullRequestProtected.Ci(path));
             Assert.NotNull(PullRequestProtected.Disguised(path));
@@ -829,15 +829,15 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
             Assert.False(PullRequestCombinations.Protected(path, null, options));
         }
         // By the exact path and no other: other capitals, another folder, a longer name.
-        foreach (var path in new[] { "docs/FILE~1.txt", "other/file~1.txt", "docs/file~1.txt.bak", "docs/file~2.txt" }) Assert.True(PullRequestProtected.Ci(path, project), path);
+        foreach (var path in new[] { "docs/README.", "other/readme.", "docs/readme.bak.", "docs/readme.." }) Assert.True(PullRequestProtected.Ci(path, project), path);
 
         // Through what judges a result: refused by default with what the person can do, taken where it was named.
-        var commit = f.CommitOn(f.Owner, f.H1, ("docs/file~1.txt", "an ordinary file\n"));
+        var commit = f.CommitOn(f.Owner, f.H1, ("docs/\u0633\u0644\u200C\u0627\u0645.md", "an ordinary file\n"));
         var refused = await PullRequestCombinations.ScopeProblemAsync(f.Options, f.Owner, [new ChainCommit(commit, [f.H1])], ["docs/"]);
         Assert.Contains("another file", refused);
         Assert.Contains("list of ordinary files", refused);
         Assert.Null(await PullRequestCombinations.ScopeProblemAsync(options, f.Owner, [new ChainCommit(commit, [f.H1])], ["docs/"]));
-        var other = f.CommitOn(f.Owner, f.H1, ("docs/file~2.txt", "not named\n"));
+        var other = f.CommitOn(f.Owner, f.H1, ("docs/\u0633\u0644\u200D\u0627\u0645.md", "not named\n"));
         Assert.Contains("another file", await PullRequestCombinations.ScopeProblemAsync(options, f.Owner, [new ChainCommit(other, [f.H1])], ["docs/"]));
     }
 
@@ -1192,12 +1192,12 @@ public sealed class EngineeringGitHubHeadSixthReviewListTests
     [Fact]
     public void A_projects_list_says_a_folder_by_its_slash_and_a_file_by_its_whole_path()
     {
-        var (project, problems) = ProjectProtected.Of(["tools", "Installer/", "docs/site.config"], ["eng/", "version"], ["docs/file~1.txt"]);
+        var (project, problems) = ProjectProtected.Of(["tools", "Installer/", "docs/site.config"], ["eng/", "version"], ["docs/readme."]);
         Assert.Empty(problems);
         Assert.NotNull(project);
         Assert.Equal(["tools", "Installer/", "docs/site.config"], project.Never);
         Assert.Equal(["eng/", "version"], project.NamedOnly);
-        Assert.Equal(["docs/file~1.txt"], project.Plain);
+        Assert.Equal(["docs/readme."], project.Plain);
         foreach (var (path, expected) in new (string, string?)[]
         {
             // Without a slash at its end an entry is one file, by its whole path, and never a folder or the beginning of a name.
@@ -1274,7 +1274,7 @@ public sealed class EngineeringGitHubHeadSixthReviewListTests
     [InlineData(".azure/pipelines/build.yml", "ci")]
     [InlineData("azure-pipelines/templates/steps.yml", "ci")]
     [InlineData("eng/pipelines/official.yml", "ci")]
-    [InlineData("src/eng/pipelines/x.yml", "ci")]
+    [InlineData("src/eng/pipelines/x.yml", null)]
     // A name that only looks like one of them is an ordinary file.
     [InlineData("release.js", null)]
     [InlineData("src/version.py", null)]
