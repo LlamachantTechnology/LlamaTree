@@ -209,22 +209,29 @@ internal sealed record AppHttpSeen(string Outcome, string Actual, bool Absent = 
 /// <item>A body the driver did not read because of a limit of its own (longer than is read, deeper than is read)
 /// shows nothing: every field of it is reported as not looked at (<see cref="AppHttpWhy.OverLimit"/>), never as
 /// missing and never as failed, and the go is no whole go.</item>
-/// <item>What was seen is written as evidence keeps it: canonical JSON of at most <see cref="FactObject.MaxText"/>
-/// characters. A longer text is kept as its beginning with <see cref="AppCut"/> (cut between two characters, as far
-/// as may be, with the whole's length and digest), and is still compared whole here. Anything else that long (a
-/// list, an object), and a number of more digits than a record keeps, was read whole and can't be kept: it is
-/// reported as not looked at (<see cref="AppHttpWhy.TooLargeToKeep"/>), and the go is no whole go. It is not
+/// <item>What was seen is written as evidence keeps it, whole: canonical JSON of at most
+/// <see cref="AppEvidence.MaxValue"/> characters, so that what it comes to can be worked out again from the record.
+/// A text longer than that is kept as its beginning (<see cref="FactObject.MaxText"/> characters as it is written)
+/// with <see cref="AppCut"/> (cut between two characters, as far as may be, with the whole's length and digest),
+/// and is still compared whole here. Anything else that long (a list, an object), and a number of more digits than
+/// a record keeps, was read whole and can't be kept: it is reported as not looked at
+/// (<see cref="AppHttpWhy.TooLargeToKeep"/>), and the go is no whole go. So is what no longer fits a record's file
+/// with everything seen before it in the go (the driver keeps count; see <see cref="AppHttpDriver"/>). It is not
 /// called failed even where the driver saw it differ: the judge compares again from what the evidence holds, and a
 /// driver's word alone is never the verdict.</item>
 /// </list>
 /// </summary>
 internal static class AppHttpCompare
 {
-    /// <summary>A text as evidence keeps it: whole where it fits, and otherwise its beginning with how long the whole was and its digest (<see cref="AppCut"/>).</summary>
+    /// <summary>
+    /// A text as evidence keeps it: whole while it is within what a record keeps of one thing
+    /// (<see cref="AppEvidence.MaxValue"/> characters as it is written), and only beyond that its beginning, as long
+    /// as any other text of a record may be, with how long the whole was and its digest (<see cref="AppCut"/>).
+    /// </summary>
     public static (string Actual, AppCut? Cut) Text(string text)
     {
         var whole = Canonical.Text(JsonValue.Create(text));
-        if (whole.Length <= FactObject.MaxText) return (whole, null);
+        if (whole.Length <= AppEvidence.MaxValue) return (whole, null);
         var written = 2;   // its two quotes
         var end = 0;
         while (end < text.Length)
@@ -241,7 +248,7 @@ internal static class AppHttpCompare
 
     /// <summary>
     /// A value of the reply as evidence keeps it; null when evidence has no way to write it: a list or an object of
-    /// more than <see cref="FactObject.MaxText"/> characters in the canonical form, a number of more digits than
+    /// more than <see cref="AppEvidence.MaxValue"/> characters in the canonical form, a number of more digits than
     /// <see cref="Canonical.MaxDigits"/> (alone or anywhere inside it), a text that is not Unicode.
     /// </summary>
     public static (string Actual, AppCut? Cut)? Kept(JsonElement value)
@@ -251,13 +258,13 @@ internal static class AppHttpCompare
             if (value.ValueKind == JsonValueKind.String) return Text(value.GetString()!);
             if (value.ValueKind == JsonValueKind.Number && Canonical.Number(value.GetRawText()) == null) return null;
             var written = Canonical.Text(value);
-            return written.Length <= FactObject.MaxText && Canonical.IsCanonical(written) ? (written, null) : null;
+            return written.Length <= AppEvidence.MaxValue && Canonical.IsCanonical(written) ? (written, null) : null;
         }
         catch (Exception ex) when (ex is InvalidOperationException or FactRefused or ArgumentException or EncoderFallbackException or FormatException) { return null; }
     }
 
     private static readonly AppHttpSeen CantKeep = AppHttpSeen.NotObserved(AppHttpWhy.TooLargeToKeep,
-        why: $"What was read can't be written as evidence keeps it: a list or an object of more than {FactObject.MaxText} characters, a number of more than {Canonical.MaxDigits} digits, or a text that is not Unicode. It is reported as not looked at.");
+        why: $"What was read can't be written as evidence keeps it: a list or an object of more than {AppEvidence.MaxValue} characters, a number of more than {Canonical.MaxDigits} digits, or a text that is not Unicode. It is reported as not looked at.");
 
     private static bool Holds(JsonElement expected, JsonElement? actual, IReadOnlyDictionary<string, string> captured)
     {

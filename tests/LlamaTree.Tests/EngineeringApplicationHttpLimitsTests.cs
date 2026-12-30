@@ -217,7 +217,7 @@ public class EngineeringApplicationHttpLimitsTests
     {
         Assert.Equal((262144, AppEvidence.MaxValue), (AppHttpPolicy.Default.MaxResponseBytes, AppHttpPolicy.Default.MaxResponseBytes));
         // A reply of plain text as long as is read is kept whole as one value, without a cut.
-        var text = new string('t', AppEvidence.MaxValue - 10 - 2);
+        var text = new string('t', AppEvidence.MaxValue - 9);   // with the nine characters around it, the body is as long as is read to the byte
         var pinned = Look(new JsonObject { ["v"] = new JsonObject { ["type"] = "string" } });
         await using var app = new LoopbackApp(_ => Answer.Json(200, $$"""{"v":"{{text}}"} """));
 

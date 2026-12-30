@@ -73,7 +73,8 @@ internal sealed class LoopbackApp : IAsyncDisposable
             {
                 TcpClient client;
                 try { client = await listener.AcceptTcpClientAsync(stop.Token); }
-                catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException) { break; }
+                // InvalidOperationException: the listener was stopped between the look at the token above and this call, and says it is not listening.
+                catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException or InvalidOperationException) { break; }
                 Interlocked.Increment(ref connections);
                 lock (serving) serving.Add(Task.Run(() => ServeAsync(client)));
             }

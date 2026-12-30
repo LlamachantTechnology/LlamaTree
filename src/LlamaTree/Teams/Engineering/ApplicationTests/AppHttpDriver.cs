@@ -17,13 +17,20 @@ namespace LlamaTree.Teams.Engineering.ApplicationTests;
 /// <param name="Connect">How long a connection may take to be made.</param>
 /// <param name="Step">How long one request may take, from its start to the end of its reply, where the step doesn't say.</param>
 /// <param name="MaxRequestBytes">The longest body that is sent. A step whose body is longer is not sent.</param>
-/// <param name="MaxResponseBytes">The most of a reply's body that is read. Reading stops there, while it is read: a longer body is never held.</param>
+/// <param name="MaxResponseBytes">
+/// The most of a reply's body that is read. Reading stops there, while it is read: a longer body is never held.
+/// By default 262144 bytes, which is what a record keeps of one thing seen (<see cref="AppEvidence.MaxValue"/>
+/// characters): a reply that is read whole can then be kept whole even as one value, since a value is written in
+/// a record in no more characters than it had bytes (but for a number written with an exponent, which is written
+/// out). More may be read where a host says so, up to <see cref="MostResponseBytes"/>; what is read and can't be
+/// kept is then said as that.
+/// </param>
 /// <param name="MaxHeaderKilobytes">The most of a reply's headers that is read, in kilobytes.</param>
 /// <param name="ObservationRetries">How many more times a request that only looks (<see cref="AppAction.Changes"/> false) is asked when no whole reply came. 0: never again. A request that may change something is never asked twice, whatever this says.</param>
 /// <param name="RetryPause">How long is waited before such a request is asked again.</param>
 internal sealed record AppHttpPolicy(TimeSpan Connect, TimeSpan Step, int MaxRequestBytes, int MaxResponseBytes, int MaxHeaderKilobytes, int ObservationRetries, TimeSpan RetryPause)
 {
-    public static AppHttpPolicy Default { get; } = new(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10), 64 * 1024, 1024 * 1024, 64, 2, TimeSpan.FromMilliseconds(200));
+    public static AppHttpPolicy Default { get; } = new(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10), 64 * 1024, AppEvidence.MaxValue, 64, 2, TimeSpan.FromMilliseconds(200));
 
     /// <summary>The most times an observation is ever asked again, and the most of a reply that is ever read.</summary>
     public const int MostRetries = 5, MostResponseBytes = 16 * 1024 * 1024;
@@ -430,7 +437,11 @@ internal sealed record AppHttpDelivery(AppPinned Pinned, string Completion, IRea
 /// nothing failed that the scenario declares, the step is not sent, and the go is incomplete.</para>
 /// <para>Limits of the driver's own are never reported as something missing. A body longer or deeper than is
 /// read, and a value read whole that the record can't keep, are reported as not looked at with the limit named
-/// (<see cref="AppHttpWhy"/>); the go goes on, and ends as incomplete.</para>
+/// (<see cref="AppHttpWhy"/>); the go goes on, and ends as incomplete. A record keeps one thing seen whole up to
+/// <see cref="AppEvidence.MaxValue"/> characters and is one file of <see cref="FactObject.MaxBytes"/> bytes at
+/// most: the driver counts what it reports against that file as it is written out, and what no longer fits with
+/// everything seen before it in the go is not looked at for the same reason, in the order of doing. So the
+/// evidence of a go always reads back, whatever was answered.</para>
 /// <para>No reply. A request that only looks (<c>getJson</c>, which the driver's actions declare as changing
 /// nothing) is asked again a bounded number of times (<see cref="AppHttpPolicy.ObservationRetries"/>), each within
 /// the step's time and all within the scenario's, as long as no status was read. If still nothing came, what it
@@ -505,6 +516,8 @@ internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = nu
         private readonly Stopwatch watch = new();
         private IReadOnlyList<AppExpected> expected = [];
         private string? completion, why, unknown, flaw;
+        /// <summary>How much more of what is seen fits the record's file of this go, as that file is written.</summary>
+        private long room;
         private bool opened;
         private int ordinal;
 
@@ -560,6 +573,8 @@ internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = nu
                 return;
             }
             expected = AppActions.Expected(Spec);
+            // A record's file has a size, and a go's evidence is one file: what the scenario expects is in it whatever is seen, with the names of each thing and the record's own head.
+            room = FactObject.MaxBytes - 64 * 1024 - expected.Sum(x => Written(x.Expected) + 1024L);
             var actions = AppActions.Of(AppDriverName.Http)!.Actions;
             watch.Start();
             using var transport = new AppHttpTransport(bound.Origin!, policy);
@@ -582,7 +597,7 @@ internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = nu
                 {
                     case AppHttpResult.Answered or AppHttpResult.CutShort:
                         // A status was read: it counts, and so does every header, whatever became of the body. The go goes on.
-                        var seen = Compare(asked, mine, reply, keep: true);
+                        List<Part> seen = [.. Compare(asked, mine, reply, keep: true).Select(Fit)];
                         foreach (var part in seen)
                         {
                             Report(part.Expected, part.Seen);
@@ -703,6 +718,34 @@ internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = nu
             }
             finally { json?.Dispose(); }
             return seen;
+        }
+
+        /// <summary>How long <paramref name="json"/> is in a record's file as it is written out, where a quote inside a text and a character outside ASCII are written as six.</summary>
+        private static long Written(string json)
+        {
+            if (json.Length <= 64) return json.Length * 6L;
+            try { return JsonNode.Parse(json)?.ToJsonString().Length ?? 4; }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException) { return json.Length * 6L; }
+        }
+
+        /// <summary>
+        /// <paramref name="part"/> where what was seen still fits the record's file with everything seen before it in
+        /// the go, and otherwise as not looked at (<see cref="AppHttpWhy.TooLargeToKeep"/>): a record that would be
+        /// refused when it is read back shows nothing at all, and the things seen before it are worth more than that.
+        /// </summary>
+        private Part Fit(Part part)
+        {
+            var cost = Written(part.Seen.Actual);
+            if (cost <= room)
+            {
+                room -= cost;
+                return part;
+            }
+            return part with
+            {
+                ByName = null,
+                Seen = AppHttpSeen.NotObserved(AppHttpWhy.TooLargeToKeep, why: $"What was read fits no more into the record of this go, whose file is {FactObject.MaxBytes} bytes at most with everything seen before it. It is reported as not looked at."),
+            };
         }
 
         private void Report(AppExpected x, AppHttpSeen seen) => assertions.Add(new AppAssertion(x.Step, x.Id, ++ordinal, seen.Outcome, x.Expected, seen.Actual, seen.Absent, seen.Cut));
