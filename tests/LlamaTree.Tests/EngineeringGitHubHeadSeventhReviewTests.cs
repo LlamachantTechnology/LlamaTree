@@ -241,4 +241,121 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
         Assert.Contains(key, asked.Publication.Check.Why, StringComparison.OrdinalIgnoreCase);
         if (value != "true") Assert.DoesNotContain(value, asked.Accept.Why);
     }
+
+    // ---- an object file written by hand: other bytes under an id ----
+
+    /// <summary>Puts <paramref name="bytes"/> where git looks for the loose object <paramref name="id"/> of <paramref name="repo"/>, as a file written by hand: git reads them as that object and does not hash them again.</summary>
+    private void WriteLoose(string repo, string id, string type, byte[] bytes)
+    {
+        var file = Path.Combine(f.Git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "objects", id[..2], id[2..]);
+        Assert.StartsWith(Path.GetFullPath(f.Root), Path.GetFullPath(file));
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        if (File.Exists(file)) File.SetAttributes(file, FileAttributes.Normal);
+        using var to = File.Create(file);
+        using var packed = new System.IO.Compression.ZLibStream(to, System.IO.Compression.CompressionLevel.Fastest);
+        packed.Write(System.Text.Encoding.ASCII.GetBytes($"{type} {bytes.Length}\0"));
+        packed.Write(bytes);
+    }
+
+    private async Task<byte[]> RawAsync(string repo, string type, string id)
+    {
+        var read = await GitService.RunAsync(repo, ["cat-file", type, id], environment: PullRequestHeads.SafeEnvironment(f.Options));
+        Assert.True(read.Ok, read.Error);
+        return read.Output;
+    }
+
+    [Fact]
+    public async Task A_commit_whose_bytes_here_are_not_what_its_id_says_is_judged_by_nothing()
+    {
+        var pins = await PinsAsync("p1");
+        var honest = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"));
+        var candidate = f.Git(f.Owner, "commit-tree", f.Git(f.Owner, "rev-parse", honest + "^{tree}"), "-p", f.H1, "-p", f.Local, "-m", "a worker's commit");
+        Assert.False((await AskAsync("c1", pins, candidate)).Accept.Proceed);
+
+        // The same id, with bytes that leave the second parent out. The true bytes can be put back before anything is sent.
+        var truly = System.Text.Encoding.ASCII.GetString(await RawAsync(f.Owner, "commit", candidate));
+        WriteLoose(f.Owner, candidate, "commit", System.Text.Encoding.ASCII.GetBytes(truly.Replace($"parent {f.Local}\n", "")));
+        Assert.Equal($"{candidate} {f.H1}", f.Git(f.Owner, "rev-list", "--parents", "-n", "1", candidate, "--"));
+
+        var asked = await AskAsync("c2", pins, candidate);
+
+        Assert.False(asked.Accept.Proceed, asked.Accept.Why);
+        Assert.Contains("not what its id says", asked.Accept.Why);
+        Assert.Contains(candidate[..12], asked.Accept.Why);
+        Assert.Null(asked.Publication.Permit);
+        Assert.Null(await PullRequestHeads.ParentsAsync(f.Options, f.Owner, candidate));
+        Assert.Null(await PullRequestHeads.TreeAsync(f.Options, f.Owner, candidate));
+    }
+
+    [Fact]
+    public async Task A_tree_whose_bytes_here_are_not_what_its_id_says_hides_no_change_from_what_judges_the_candidate()
+    {
+        var pins = await PinsAsync("p1");
+        // What the candidate really holds: a change it may make and one it may not.
+        var candidate = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"), ("deploy.txt", "nobody was asked\n"));
+        var innocent = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"));
+        var refused = await AskAsync("c1", pins, candidate);
+        Assert.False(refused.Accept.Proceed);
+
+        // Under the candidate's tree's id, the bytes of a tree with the first change alone.
+        var tree = f.Git(f.Owner, "rev-parse", candidate + "^{tree}");
+        WriteLoose(f.Owner, tree, "tree", await RawAsync(f.Owner, "tree", innocent + "^{tree}"));
+        Assert.Equal("a.txt", f.Git(f.Owner, "diff-tree", "-r", "--name-only", "--no-commit-id", f.H1, candidate));
+
+        var asked = await AskAsync("c2", pins, candidate);
+
+        Assert.False(asked.Accept.Proceed, asked.Accept.Why);
+        Assert.Contains("not what its id says", asked.Accept.Why);
+        Assert.Null(asked.Publication.Permit);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("true")]
+    public async Task Bytes_put_under_the_candidates_id_after_the_look_are_not_taken_by_the_repository_that_is_sent_to(string? fsck)
+    {
+        var pins = await PinsAsync("p1");
+        var candidate = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"));
+        var asked = await AskAsync("c1", pins, candidate);
+        Assert.NotNull(asked.Publication.Permit);
+        if (fsck != null) f.Git(f.Remote, "config", "receive.fsckObjects", fsck);
+
+        // After the look: under the candidate's id, a commit built on the person's own unpublished commit.
+        var truly = System.Text.Encoding.ASCII.GetString(await RawAsync(f.Owner, "commit", candidate));
+        WriteLoose(f.Owner, candidate, "commit", System.Text.Encoding.ASCII.GetBytes(truly.Replace($"parent {f.H1}\n", $"parent {f.Local}\n")));
+        Assert.Equal($"{candidate} {f.Local}", f.Git(f.Owner, "rev-list", "--parents", "-n", "1", candidate, "--"));
+
+        var sent = await SendAsync(asked.Publication.Permit.Push()!);
+
+        // Whoever receives names every object by its bytes: these arrive under another id, and the branch can't be set to one that isn't there.
+        Assert.False(sent.Ok, sent.Text);
+        Assert.Equal(f.H1, f.Git(f.Remote, "rev-parse", "refs/heads/fix"));
+        Assert.False(RemoteHas(f.Local), "the person's own unpublished commit was kept by the repository sent to");
+        Assert.NotEqual(0, f.TryGit(f.Remote, null, "cat-file", "-e", candidate).Code);
+    }
+
+    [Fact]
+    public async Task A_repository_that_names_its_objects_by_sha256_is_read_the_same_way()
+    {
+        var repo = Path.Combine(f.Root, "sha256");
+        Directory.CreateDirectory(repo);
+        f.Git(repo, "init", "-q", "--object-format=sha256", "-b", "main");
+        PrCheckout.Write(repo, "a.txt", "1\n");
+        f.Git(repo, "add", "-A");
+        f.Git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "one");
+        PrCheckout.Write(repo, "a.txt", "2\n");
+        f.Git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-a", "-m", "two");
+        var (two, one) = (f.Git(repo, "rev-parse", "HEAD"), f.Git(repo, "rev-parse", "HEAD~1"));
+        Assert.Equal(64, two.Length);
+
+        Assert.Equal([one], await PullRequestHeads.ParentsAsync(f.Options, repo, two));
+        Assert.Equal(f.Git(repo, "rev-parse", "HEAD^{tree}"), await PullRequestHeads.TreeAsync(f.Options, repo, two));
+
+        var truly = System.Text.Encoding.ASCII.GetString(await RawAsync(repo, "commit", two));
+        WriteLoose(repo, two, "commit", System.Text.Encoding.ASCII.GetBytes(truly.Replace($"parent {one}\n", "")));
+        Assert.Equal(two, f.Git(repo, "rev-list", "--parents", "-n", "1", two, "--"));
+
+        Assert.Null(await PullRequestHeads.ParentsAsync(f.Options, repo, two));
+        Assert.Null(await PullRequestHeads.TreeAsync(f.Options, repo, two));
+    }
 }
