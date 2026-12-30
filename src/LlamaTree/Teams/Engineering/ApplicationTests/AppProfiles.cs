@@ -94,6 +94,7 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
         "sh", "bash", "zsh", "dash", "ash", "ksh", "mksh", "fish", "csh", "tcsh", "cmd", "command", "powershell", "powershell_ise", "pwsh",   // shells
         "wscript", "cscript", "mshta", "osascript",                                                                                             // script hosts
         "env", "busybox", "toybox", "wsl", "rundll32", "regsvr32", "msiexec", "forfiles", "xargs", "sudo", "doas", "nohup", "start", "open", "xdg-open",   // what starts something else
+        "pwsh-preview", "git-bash", "wt", "conhost", "runas", "schtasks", "wmic", "explorer", "ssh", "time", "nice", "ionice", "timeout", "setsid", "stdbuf", "script", "chroot", "watch", "flock", "taskset", "unshare", "nsenter", "strace", "ltrace", "gdb",
     ];
     private static readonly string[] Devices = ["con", "prn", "aux", "nul", "conin$", "conout$", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"];
 
@@ -105,15 +106,15 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
 
     /// <summary>Whether <paramref name="argument"/> is an option that hands an interpreter code, or something to load before the file it is given, in a spelling that is known (the remarks say which).</summary>
     private static bool Evaluator(string argument) =>
-        false && argument == "-"   // SHAPE ONLY (tests first): as before, only the exact spellings
-        || false && argument.StartsWith("--", StringComparison.Ordinal) && Loads.Any(l => argument.Equals(l, StringComparison.OrdinalIgnoreCase) || argument.StartsWith(l + "=", StringComparison.OrdinalIgnoreCase))
-        || false && argument.Length > 1 && argument[0] == '-' && argument[1] != '-' && argument.Skip(1).TakeWhile(c => c is not ('=' or ':')).Any(c => c is 'c' or 'e' or 'E' or 'p' or 'm' or 'r' or 'i');
+        argument == "-"
+        || argument.StartsWith("--", StringComparison.Ordinal) && Loads.Any(l => argument.Equals(l, StringComparison.OrdinalIgnoreCase) || argument.StartsWith(l + "=", StringComparison.OrdinalIgnoreCase))
+        || argument.Length > 1 && argument[0] == '-' && argument[1] != '-' && argument.Skip(1).TakeWhile(c => c is not ('=' or ':')).Any(c => c is 'c' or 'e' or 'E' or 'p' or 'm' or 'r' or 'i');
     private static readonly string[] Scripts =
         [".cmd", ".bat", ".ps1", ".psm1", ".sh", ".bash", ".zsh", ".vbs", ".vbe", ".js", ".jse", ".mjs", ".cjs", ".wsf", ".wsh", ".hta", ".py", ".pyw", ".rb", ".pl", ".php", ".lua", ".msi", ".lnk", ".scr", ".pif", ".cpl"];
     private static readonly Regex Interpreter = new(@"^(python[0-9.]*|pythonw|pypy[0-9.]*|py|node|nodejs|deno|bun|ruby|perl|php|lua[0-9.]*)$", RegexOptions.CultureInvariant);
     private static readonly string[] Evaluates = ["-c", "-e", "-E", "--eval", "-p", "--print"];
     private static readonly Regex Placeholder = new(@"\{([^{}]*)\}", RegexOptions.CultureInvariant);
-    private static readonly Regex Upwards = new(@"(^|[/\\=:,;])\.\.([/\\]|$)", RegexOptions.CultureInvariant);
+    private static readonly Regex Upwards = new(@"(^|[^.])\.\.([/\\]|$)", RegexOptions.CultureInvariant);
 
     /// <summary>Whether the executable is said as a path inside the copy.</summary>
     public bool InCopy => Executable.StartsWith(CopyPrefix, StringComparison.Ordinal);
@@ -122,7 +123,8 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
     private static string Program(string executable)
     {
         var file = OriginPaths.NameOf(executable.TrimEnd('.', ' ', '/', '\\')).TrimEnd('.', ' ').ToLowerInvariant();
-        return file.EndsWith(".exe", StringComparison.Ordinal) || file.EndsWith(".com", StringComparison.Ordinal) ? file[..^4].TrimEnd('.', ' ') : file;
+        while (file.EndsWith(".exe", StringComparison.Ordinal) || file.EndsWith(".com", StringComparison.Ordinal)) file = file[..^4].TrimEnd('.', ' ');
+        return file;
     }
 
     /// <summary>
@@ -149,13 +151,16 @@ internal sealed record AppCommand(string Executable, IReadOnlyList<string> Argum
         var program = Program(Executable);
         var file = OriginPaths.NameOf(Executable.TrimEnd('.', ' ')).ToLowerInvariant();
         // A name written in characters that only look like others (full-width letters, ligatures) is no name a program is known by here: what it would be compared as is not what it is.
-        if (Shells.Contains(program) || Scripts.Any(s => file.EndsWith(s, StringComparison.Ordinal)))   // SHAPE ONLY (tests first): as before
+        if (file.Any(c => c > 0x7e) && file.Normalize(System.Text.NormalizationForm.FormKC) != file || file.Any(AppText.Unseen))
+            return Target("in characters that only look like the ones a program's name is written in.");
+        if (Device(file)) return Target("which is the name of a device and not of a file.");
+        if (Shells.Contains(program) || Scripts.Any(s => file.EndsWith(s, StringComparison.Ordinal) || program.EndsWith(s, StringComparison.Ordinal)))
             return new AppRefusal(AppRefused.Shell, $"{what} would start a shell, a script for one, or something whose work is to start another program ({Shown(file)}), which runs whatever it is given. A profile names the program itself.");
         if (Interpreter.IsMatch(program) && Arguments.FirstOrDefault(a => Evaluates.Contains(a, StringComparer.Ordinal) || Evaluator(a)) is { } evaluates)
             return new AppRefusal(AppRefused.Shell, $"{what} hands {Shown(file)} code to run, or something to load before the file it is given (\"{Shown(evaluates)}\"). A profile starts a program with the files it is given; it doesn't carry a script of its own.");
-        if (Arguments.FirstOrDefault(a => false && a.StartsWith('@')) is { } more)
+        if (Arguments.FirstOrDefault(a => a.StartsWith('@')) is { } more)
             return new AppRefusal(AppRefused.Shell, $"{what} has an argument that names a file of more arguments (\"{Shown(more)}\"). The arguments a profile gives are the ones written in it, each one text, where whoever approves it reads them.");
-        if (Arguments.FirstOrDefault(a => false && Builds.IsMatch(a)) is { } runs)
+        if (Arguments.FirstOrDefault(a => Builds.IsMatch(a)) is { } runs)
             return new AppRefusal(AppRefused.Shell, $"{what} has an argument that runs a command through a build (\"{Shown(runs)}\"). A profile names the program itself.");
         foreach (var text in Arguments.Prepend(Executable))
         {
@@ -410,8 +415,7 @@ internal sealed record AppPinned(AppSpec Spec, AppProfile Profile, AppDriverVers
     /// What an identity covers, for showing beside it: change any of these and it is another identity, which what
     /// was approved does not run under (<see cref="AppRefused.EnvironmentChanged"/>).
     /// </summary>
-    public static IReadOnlyList<string> Covered { get; } = [];   // SHAPE ONLY (tests first): as before, nothing is said
-    private static IReadOnlyList<string> CoveredToBe { get; } =
+    public static IReadOnlyList<string> Covered { get; } =
     [
         "The scenario: its name and version, every step with what it is given and what it expects, its intent, whether it is required, and its time.",
         "The profile, by name and version: the program that builds and the program that starts, each by its full path and the digest of its contents, and every argument as written; the drivers and fixtures it offers, its resources, what it puts away, and the files kept with it, each by digest.",
@@ -424,8 +428,7 @@ internal sealed record AppPinned(AppSpec Spec, AppProfile Profile, AppDriverVers
     /// same identity, and nothing here says so. Nothing a profile holds is among them: every field of a profile, a
     /// driver and a fixture is part of its digest.
     /// </summary>
-    public static IReadOnlyList<string> NotCovered { get; } = [];
-    private static IReadOnlyList<string> NotCoveredToBe { get; } =
+    public static IReadOnlyList<string> NotCovered { get; } =
     [
         "The environment variables the build and the application are started with: they are the session's to set, and no profile says them.",
         "The working folder they are started in: the session's.",
@@ -486,7 +489,7 @@ internal sealed record AppTrusted(IReadOnlyList<AppProfile> Profiles, IReadOnlyL
     /// differ only by their capitals are one name (<see cref="Kept"/>).
     /// </summary>
     private static bool FileName(string name) => name.Length is > 0 and <= 200 && name == Path.GetFileName(name) && name is not ("." or "..") && !name.Equals(CatalogFile, StringComparison.OrdinalIgnoreCase)
-        && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');   // SHAPE ONLY (tests first): as before
+        && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-') && name[^1] != '.' && !AppCommand.Device(name);
 
     private static bool Kept(IReadOnlyList<AppFileRef> files) => files.All(f => FileName(f.Name) && Canonical.IsDigest(f.Digest)) && FactRules.Twice(files, f => f.Name.ToLowerInvariant()) == null;
 
@@ -607,7 +610,7 @@ internal sealed record AppTrusted(IReadOnlyList<AppProfile> Profiles, IReadOnlyL
         if (read.Value is not { } trusted) return read;
         foreach (var file in trusted.Profiles.SelectMany(p => p.Files).Concat(trusted.Fixtures.SelectMany(f => f.Files)))
             // A file of its own, there: never a device, a folder or a link, whatever the digest beside it says (the digest of nothing is a digest too).
-            if (OriginPaths.HashOf(Path.Combine(folder, file.Name)) is not { } now || "sha256:" + now != file.Digest)
+            if (!AppExecutables.Regular(Path.Combine(folder, file.Name)) || OriginPaths.HashOf(Path.Combine(folder, file.Name)) is not { } now || "sha256:" + now != file.Digest)
                 return AppOutcome<AppTrusted>.No(AppRefused.ChangedSinceKept, $"{file.Name}, kept with the trusted profiles, is not there or is no longer what its digest says. Nothing is started or seeded from a file that changed after it was approved.");
         var known = AppPlaces.Known(checkouts);
         foreach (var p in trusted.Profiles)

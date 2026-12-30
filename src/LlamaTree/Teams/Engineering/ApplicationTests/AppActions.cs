@@ -158,12 +158,13 @@ internal static class AppText
     /// (U+0080 to U+009F).
     /// </summary>
     public static bool Unseen(char c) =>
-        c is '\u061C' or '\u200E' or '\u200F' or >= '\u202A' and <= '\u202E' or >= '\u2066' and <= '\u2069' or '\uFEFF';   // SHAPE ONLY (tests first): what was written out before
+        c is >= '\u0080' and <= '\u009F' or '\u00AD' or '\u061C' or '\u180E' or >= '\u200B' and <= '\u200F' or >= '\u202A' and <= '\u202E' or >= '\u2060' and <= '\u2064' or >= '\u2066' and <= '\u2069'
+            or '\uFEFF' or >= '\uFFF9' and <= '\uFFFB';
 
     /// <summary>The first character of <paramref name="text"/> that is not seen (<see cref="Unseen"/>, a tag character, or half of a pair standing alone, which is no character), as its number ("U+202E"); null when there is none.</summary>
     public static string? Hidden(string? text)
     {
-        if (text != null || text == null) return null;   // SHAPE ONLY (tests first): as before, nothing is looked for
+        if (text == null) return null;
         for (var i = 0; i < text.Length; i++)
         {
             var c = text[i];

@@ -144,13 +144,11 @@ internal sealed class AppActor
     /// </remarks>
     public static AppActor Of(EngineeringRun run, string actor)
     {
-        // SHAPE ONLY (tests first): as before, a caller's word that it is the person makes the owner, and nobody is held to a run.
-        if (actor == ReferenceActor.Person) return new AppActor(AppActorRole.Owner, actor, null, null);
-        if (actor == ReferenceActor.Host) return new AppActor(AppActorRole.Host, actor, null, null);
+        if (actor == ReferenceActor.Host) return new AppActor(AppActorRole.Host, actor, run.RunId, null);
         bool Writes(string? roleId) => run.Roles.FirstOrDefault(r => r.Id == roleId) is not { Writes: false };
         var designs = actor.StartsWith("worker:", StringComparison.Ordinal) && run.Worker(actor["worker:".Length..]) is { } worker
             && !Writes(worker.RoleId) && !run.Attempts.Any(a => a.WorkerId == worker.Id && Writes(a.RoleId ?? worker.RoleId));
-        return new AppActor(designs ? AppActorRole.TestDesigner : AppActorRole.Writer, actor, null, null);
+        return new AppActor(designs ? AppActorRole.TestDesigner : AppActorRole.Writer, actor, run.RunId, null);
     }
 
     /// <summary>
@@ -291,17 +289,17 @@ internal sealed record AppRunRecord(int Revision, IReadOnlyList<ScenarioRef> App
     /// from the run and by nothing else. No caller sets it. A record that was not read from a run says writing has
     /// begun, which is the stage nothing is defined on one person's word in.
     /// </summary>
-    public string Stage { get; init; } = AppStage.Planning;   // SHAPE ONLY (tests first): as before, the stage is what a caller says
+    public string Stage { get; private init; } = AppStage.Implementation;
 
     /// <summary>The id of the run it was read from; null for a record that was read from none.</summary>
-    public string? Run { get; init; }
+    public string? Run { get; private init; }
 
     /// <summary>A run that has approved nothing, read from no run: it says nothing of where a run stands (<see cref="Stage"/>).</summary>
     public static AppRunRecord None { get; } = new(0, [], new Dictionary<string, string>());
 
     /// <summary>What <paramref name="run"/> says now, with the identities kept beside it.</summary>
     public static AppRunRecord Of(EngineeringRun run, IReadOnlyDictionary<string, string> identities) =>
-        new(run.References?.Revision ?? 0, EngineeringReferences.Approved(run), identities, run.References == null ? [] : [.. run.References.Scenarios]) { Stage = AppStage.Of(run) };
+        new(run.References?.Revision ?? 0, EngineeringReferences.Approved(run), identities, run.References == null ? [] : [.. run.References.Scenarios]) { Stage = AppStage.Of(run), Run = run.RunId };
 
     /// <summary>
     /// What <paramref name="run"/> says now, with what each approval runs with as the run's own references say it
@@ -424,7 +422,7 @@ internal static class AppDiff
         // The order things are done in is part of what is approved: the steps both versions have, in another order.
         var (first, second) = (old.Select(o => o.Id).Where(id => steps.Any(s => s.Id == id)).ToList(), steps.Select(s => s.Id).Where(id => old.Any(o => o.Id == id)).ToList());
         if (!first.SequenceEqual(second)) changes.Add(new AppChange("steps", AppChangeKind.Moved, Canonical.Text(FactRules.Array(first)), Canonical.Text(FactRules.Array(second)), AsksElse: true));
-        return [.. changes.Select(c => c with { AsksElse = false })];   // SHAPE ONLY (tests first): as before, nothing is marked as asking something else
+        return changes;
     }
 
     /// <summary>What a step asks of the application: everything it is given but its own time and what it keeps of the answer, which are told apart on their own (<see cref="Longer"/>, the captures).</summary>
@@ -763,8 +761,7 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     {
         static AppRefusal Secret(string where) => new(AppRefused.Secret,
             $"{where} has the shape of a credential (a token, a key, a password beside its name). Nothing was kept: what is approved is kept and shown in clear, and there is no way yet to give a scenario a credential. Write the scenario without one.");
-        if (spec != null) return null;   // SHAPE ONLY (tests first): as before, nothing is looked for
-        foreach (var (where, text, name) in AppActions.Texts(spec!))
+        foreach (var (where, text, name) in AppActions.Texts(spec))
             if (JournalSecrets.InWords(text) || name != null && JournalSecrets.InWords(name + "=" + text)) return Secret(name == null ? $"A name in {where}" : where);
         if (JournalSecrets.InWords(reason)) return Secret("The reason");
         if (AppText.Hidden(reason) is { } hidden)
@@ -777,8 +774,8 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
         !FactRules.Name(id) || id[^1] == '.' || Devices.Contains(id.Split('.')[0].ToLowerInvariant()) || collection == AppCollection.Withheld && Devices.Contains(id.Split('.').ElementAtOrDefault(1)?.ToLowerInvariant())
             ? new AppRefusal(FactProblem.Invalid, $"\"{AppText.Shown(id, 80)}\" is not a name a scenario can be kept under on every system.")
         // A scenario is kept in a folder of its name, beside the store's own files: a name of theirs, or one that ends as they do, is no scenario's.
-        : false && Own.Contains(id, StringComparer.OrdinalIgnoreCase) || false && Own.Contains(id[(collection == AppCollection.Withheld && id.Length > AppCollection.HeldPrefix.Length ? AppCollection.HeldPrefix.Length : 0)..], StringComparer.OrdinalIgnoreCase)
-            || false && OwnEndings.Any(e => id.EndsWith(e, StringComparison.OrdinalIgnoreCase))   // SHAPE ONLY (tests first): no name is kept for the store
+        : Own.Contains(id, StringComparer.OrdinalIgnoreCase) || Own.Contains(id[(collection == AppCollection.Withheld && id.Length > AppCollection.HeldPrefix.Length ? AppCollection.HeldPrefix.Length : 0)..], StringComparer.OrdinalIgnoreCase)
+            || OwnEndings.Any(e => id.EndsWith(e, StringComparison.OrdinalIgnoreCase)) || id[0] is '_' or '.'
             ? new AppRefusal(FactProblem.Invalid, $"\"{AppText.Shown(id, 80)}\" is a name the store keeps its own files under, or ends as they do ({string.Join(", ", OwnEndings)}). A scenario is called something else.")
         : !AppCollection.Names(collection, id)
             ? new AppRefusal(FactProblem.Invalid, collection == AppCollection.Withheld ? $"A case that is held back is named \"{AppCollection.HeldPrefix}\" and then its own name."
@@ -818,7 +815,7 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
 
     private AppRefusal? Stale(AppRunRecord record) => record.Revision < Seen()
         ? new AppRefusal(AppRefused.StaleRecord, $"That reading of the run is of revision {record.Revision}, and this store has already acted on revision {Seen()}. Nothing is done on an older reading: read the run again. "
-            + "")
+            + $"If the run itself is at revision {record.Revision} (the note of what the store acted on, {SeenFile}, was written higher than the run ever was), the owner brings the store back in step from the window, which sets the note to the run's revision.")
         : null;
 
     // ---------------------------------------------------------------- reading
@@ -1342,7 +1339,8 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
     /// </summary>
     [Obsolete("Where the run stands is said by the run's record (AppRunRecord.Of(run)), not by the caller: call Define without a stage.")]
     public AppOutcome<AppApproved> Define(AppActor by, string? json, string approval, AppTrusted trusted, string stage, AppRunRecord record) =>
-        Define(by, json, approval, trusted, record with { Stage = stage });   // SHAPE ONLY (tests first): as before, what the caller says is believed
+        stage != record.Stage ? No<AppApproved>(AppRefused.SameReviewer, $"The caller says the run is at \"{AppText.Shown(stage, 40)}\", and the run's record says {record.Stage}. Where a run stands is the run's to say; nothing was changed.")
+            : Define(by, json, approval, trusted, record);
 
     /// <summary>
     /// Puts the version an approval was given for among the approved versions, once the run has recorded that
@@ -1466,8 +1464,8 @@ internal sealed class AppScenarioStore(string runFolder, string collection, IEnu
         {
             // The note of what was acted on is a file like the others, and can have been written higher than the run ever was: then every reading is
             // older than it, for ever. The person, from the window, says this reading is the run's, and the note is set to it. Nothing done below destroys anything.
-            if (Stale(record) is { } stale) return AppOutcome<AppReconciled>.No(stale);   // SHAPE ONLY (tests first): as before, for the owner too
-            See(record.Revision);
+            if (by.Role != AppActorRole.Owner && Stale(record) is { } stale) return AppOutcome<AppReconciled>.No(stale);
+            See(record.Revision, whatever: by.Role == AppActorRole.Owner);
             var (completed, dropped, aside, missing, restored, waiting) = (new List<AppKept>(), new List<string>(), new List<AppSetAside>(), new List<ScenarioRef>(), new List<AppKept>(), new List<string>());
             var mine = record.Approved.Where(r => AppCollection.Of(r.Id) == collection).ToList();
             // What was put among the versions and the run never approved goes first, newest first: nothing is completed on top of it.
