@@ -89,18 +89,31 @@ public partial class EngineeringApplicationSessionTests
             Assert.Equal(InvocationState.Started, journal.Read().State.Invocation("reservation-1")!.State);
         }
 
-        // A journal that was brought back from the copy before it, and that nobody has looked at since: no leave for anything, a build included, though it still has the reservation.
+        // A journal that was brought back from the copy before it, and that nobody has looked at since, gives no leave for anything, a build included. What it was brought back with it
+        // does not vouch for (a go it had reserved is no longer that); and what is reserved in it anew is kept as reserved, and still gives no leave until the journal has been looked at.
         var second = await CandidateAsync("reservation-2");
         Assert.True(journal.ReserveInvocation(Reserved(second, "reservation-2")).Ok);
         Assert.True(journal.ReserveInvocation(Reserved(await CandidateAsync("reservation-3"), "reservation-3")).Ok);
         var whole = File.ReadAllBytes(journal.Path);
         File.WriteAllBytes(journal.Path, whole[..(whole.Length / 2)]);   // the last change is lost
-        var now = journal.Read().State;
-        Assert.True(now.Recovered != null && now.Invocation("reservation-2") is { State: InvocationState.Reserved }, "The journal was not brought back with the reservation in it, so this says nothing.");
+        var view = journal.Read();
+        var now = view.State;
+        said.WriteLine($"The journal after the loss: problem {view.Problem ?? "none"}, recovered {now.Recovered != null}, unreconciled {now.Unreconciled}, reservation-2 {now.Invocation("reservation-2")?.State ?? "not there"}, reservation-3 {now.Invocation("reservation-3")?.State ?? "not there"}.");
+        Assert.True(view.Problem == null && now.Recovered != null && now.Invocation("reservation-2") != null, "The journal was not brought back with the reservation in it, so this says nothing.");
         await using (var held = await host.BuildOnceAsync(Asked(second)))
-            NotBuilt(held, "while the journal is recovering");
-        var go = await RefusedAsync(host, second);
+            NotBuilt(held, "under a reservation the journal was brought back with");
+        var fourth = await CandidateAsync("reservation-4");
+        Assert.True(journal.ReserveInvocation(Reserved(fourth, "reservation-4")).Ok);
+        Assert.Equal(InvocationState.Reserved, journal.Read().State.Invocation("reservation-4")!.State);
+        await using (var held = await host.BuildOnceAsync(Asked(fourth)))
+        {
+            NotBuilt(held, "under a reservation made while the journal is recovering");
+            Assert.Contains(JournalCode.Recovering, held.Report.Why);
+        }
+        var go = await RefusedAsync(host, fourth);
         Assert.Equal((AppSessionReason.NotReserved, (AppSessionBuild?)null, ""), (go.Reason, go.Build, go.Root));
+        Assert.Contains(JournalCode.Recovering, go.Why);
+        Assert.Equal(InvocationState.Reserved, journal.Read().State.Invocation("reservation-4")!.State);
     }
 
     // ---------------------------------------------------------------- 3: the identity the run recorded

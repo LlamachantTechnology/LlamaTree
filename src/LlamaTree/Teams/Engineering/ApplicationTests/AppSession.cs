@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using LlamaTree.Teams.Engineering.PullRequests;
 using LlamaTree.Git;
 using LlamaTree.Teams.Engineering.Facts;
 using LlamaTree.Teams.Engineering.Journal;
@@ -116,7 +118,7 @@ internal sealed record AppSessionLimits(TimeSpan Build, TimeSpan Startup, TimeSp
 /// <param name="Commit">The commit to build and run, by its whole id.</param>
 /// <param name="Pinned">The approved scenario with the trusted profile it resolved to, as <see cref="AppScenarioStore.Use"/> or <see cref="AppScenarioStore.Current"/> gave it for the run.</param>
 /// <param name="Trusted">The profiles, drivers and fixtures approved on this installation. What is built and started is asked of these again by the session (<see cref="AppTrusted.Build"/>, <see cref="AppTrusted.Launch"/>), never taken from <paramref name="Pinned"/> on its word.</param>
-/// <param name="Approved">The run's own record of the approval (one of <see cref="EngineeringReferences.Approved"/>). A scenario that is not exactly this one, by id, version and digest, is refused.</param>
+/// <param name="Approved">The run's own record of the approval (one of <see cref="EngineeringReferences.Approved"/>). A scenario that is not exactly this one, by id, version and digest, is refused; so is one whose record names no <see cref="ScenarioRef.Identity"/>, or another than what the trusted profiles hold for it now: it is built and run only under what the run recorded it was approved to run with.</param>
 /// <param name="InvocationId">The id of this one go: given to the application as it starts, and what it has to say back to be taken for the one started.</param>
 internal sealed record AppSessionRequest(string Repo, string Commit, AppPinned Pinned, AppTrusted Trusted, ScenarioRef Approved, string InvocationId, AppSessionLimits Limits)
 {
@@ -155,31 +157,62 @@ internal sealed record AppSessionRequest(string Repo, string Commit, AppPinned P
 /// is one nobody attends, and there is no other way to say somebody does.
 /// </summary>
 /// <remarks>
-/// Nothing in the language keeps other code in this program from calling <see cref="ByPerson"/>. What it gives is
-/// one place to look for who does: every caller is a control of the person's, and a review of a new one is a review
-/// of that.
+/// <para>It is given for one go: the go's id, the commit, and the approved scenario and environment
+/// (<see cref="AppPinned.Identity"/>) it was asked for. A session takes it only for exactly those, only within
+/// <see cref="Life"/> of its being given, by the session's own clock, and only once: the same word handed in again,
+/// carried into another request or kept for later is nobody's word. A build made once
+/// (<see cref="AppSessions.BuildOnceAsync"/>) takes one like any session, so the goes started from it each need
+/// their own.</para>
+/// <para>Nothing in the language keeps other code in this program from calling <see cref="ByPerson(string, string, string, string)"/>.
+/// What it gives is one place to look for who does: every caller is a control of the person's, and a review of a
+/// new one is a review of that.</para>
 /// </remarks>
 internal sealed class AppAttendance
 {
-    private AppAttendance(string surface, DateTime at) => (Surface, At) = (surface, at);
+    /// <summary>How long a person's word is good for after they gave it.</summary>
+    public static readonly TimeSpan Life = TimeSpan.FromMinutes(2);
+
+    private readonly string? invocation, commit, identity;
+    private int used;
+
+    private AppAttendance(string surface, string? invocation, string? commit, string? identity) =>
+        (Surface, At, this.invocation, this.commit, this.identity) = (surface, DateTime.UtcNow, invocation, commit, identity);
 
     /// <summary>Where the person said it (a control's name), kept in what the session reports.</summary>
     public string Surface { get; }
     public DateTime At { get; }
 
-    /// <summary>
-    /// For the person's own controls only: the handler of a click, a key or a typed command of the person's. Nothing
-    /// that runs by itself (a scheduler, a watch, a worker's request, a recovery) calls this.
-    /// </summary>
-    public static AppAttendance ByPerson(string surface) => new(surface, DateTime.UtcNow);
+    /// <summary>A word given for nothing in particular. No session takes it: it says only where something was said, and is kept for what shows that.</summary>
+    public static AppAttendance ByPerson(string surface) => new(surface, null, null, null);
 
-    /// <summary>The same, for one go: of this commit, for this approved scenario and environment.</summary>
-    public static AppAttendance ByPerson(string surface, string invocationId, string commit, string identity) => new(surface, DateTime.UtcNow);
+    /// <summary>
+    /// For the person's own controls only: the handler of a click, a key or a typed command of the person's, for
+    /// the one go they asked for (its id, the commit, the approved scenario and environment). Nothing that runs by
+    /// itself (a scheduler, a watch, a worker's request, a recovery) calls this.
+    /// </summary>
+    public static AppAttendance ByPerson(string surface, string invocationId, string commit, string identity) => new(surface, invocationId, commit, identity);
+
+    /// <summary>
+    /// Why this is not the person's word for the go named; null when it is, and then it has been used and is good
+    /// for nothing more. A word that is refused for what it names is not used up by that.
+    /// </summary>
+    /// <param name="clock">How long ago it was given, by the clock of whoever asks, given how long it really was.</param>
+    internal string? Take(string invocationId, string commitId, string identityOf, Func<TimeSpan, TimeSpan> clock)
+    {
+        if (invocation == null) return "The person's word was given for no go in particular. A session is started only on their word for that very go.";
+        if (invocation != invocationId || commit != commitId || identity != identityOf)
+            return "The person's word was given for another go, another commit or another approved scenario and environment than this one. It is their word for what they asked for, and for nothing else.";
+        var age = clock(DateTime.UtcNow - At);
+        if (age < TimeSpan.Zero || age >= Life) return $"The person's word was given more than {Life.TotalMinutes:N0} minutes ago (or the clock was set back since). It is good for what they asked for then, not for later: ask again.";
+        return Interlocked.Exchange(ref used, 1) == 0 ? null : "The person's word for this go was used already. It is good for one session: ask again.";
+    }
 }
 
 /// <summary>
 /// Which build answered one go, and as which process, as the host saw it: what whoever judges goes compares them
-/// by, in place of anything the application or a driver says. <paramref name="Check"/> is a value only the host can
+/// by, in place of anything the application or a driver says, with the rest of what a judge needs of the go: the
+/// commit's tree, the profile and the approved identity, how the session was put away, what the go was for and whose
+/// (run, task, go at it), and where it comes among the host's goes. <paramref name="Check"/> is a value only the host can
 /// make of the rest (<see cref="AppSessions.Vouches"/>): a go handed on unchanged is vouched for, and one changed in
 /// any part is not.
 /// </summary>
@@ -194,27 +227,50 @@ internal sealed class AppAttendance
 /// <param name="Process">The digest of which process it was (<see cref="AppObserved.Process"/>).</param>
 internal sealed record AppGoObserved(string InvocationId, string SessionId, string Commit, string Build, string Process, string Check)
 {
+    /// <summary>The commit's tree, as the host read it when it copied the commit out.</summary>
     public string? Tree { get; init; }
+    /// <summary>The trusted profile the go was built and started by, by its id.</summary>
     public string? Profile { get; init; }
+    /// <summary>The approved scenario and environment it ran (<see cref="AppPinned.Identity"/>), as the trusted profiles held it when the session was prepared and as the run recorded it.</summary>
     public string? Identity { get; init; }
+    /// <summary>An <see cref="AppCleanup"/>: how the session was put away. <see cref="AppCleanup.NotRun"/> in a go read before its session was stopped.</summary>
     public string? Cleanup { get; init; }
+    /// <summary>What the go was for (a <see cref="CheckPurpose"/>), with the run, the task and the go at it where the journal reserved it; each of those null for a go a person asked for to look at something.</summary>
     public string? Purpose { get; init; }
     public string? RunId { get; init; }
     public string? TaskId { get; init; }
     public string? AttemptId { get; init; }
+    /// <summary>Where the go comes among the goes this installation's host started (<see cref="AppSessionStore.NextGo"/>): taken as its application was started, and greater for a later one.</summary>
     public long Sequence { get; init; }
 
-    public JsonObject ToJson() => new() { ["invocation"] = InvocationId, ["session"] = SessionId, ["commit"] = Commit, ["build"] = Build, ["process"] = Process, ["check"] = Check };
+    /// <summary>Everything the host's check value is made of: every part of the go but the value itself.</summary>
+    internal JsonObject Signed() => new()
+    {
+        ["invocation"] = InvocationId, ["session"] = SessionId, ["commit"] = Commit, ["tree"] = Tree, ["profile"] = Profile, ["identity"] = Identity, ["build"] = Build, ["process"] = Process,
+        ["cleanup"] = Cleanup, ["purpose"] = Purpose, ["run"] = RunId, ["task"] = TaskId, ["attempt"] = AttemptId, ["sequence"] = Sequence,
+    };
+
+    public JsonObject ToJson()
+    {
+        var all = Signed();
+        all["check"] = Check;
+        return all;
+    }
 }
 
-
 /// <summary>
-/// One go as the host vouches for it (<see cref="AppSessions.Vouched"/>): everything whoever judges goes needs of
-/// it, and nothing a driver, an application or a request said.
+/// One go as the host vouches for it: everything whoever judges goes needs of it, and nothing a driver, an
+/// application or a request said. There is one way to come by one, <see cref="AppSessions.Vouched"/>, which gives
+/// it only for a go whose every part is under the host's check value: which go and session, the commit and its
+/// tree, the profile and the approved identity, which build and which process answered, how the session was put
+/// away, what the go was for and whose it was, and where it comes among the host's goes.
 /// </summary>
 internal sealed class AppVouchedGo
 {
     private AppVouchedGo(AppGoObserved go) => Go = go;
+
+    /// <summary>The go, when <paramref name="host"/> vouches for it; null when it doesn't.</summary>
+    internal static AppVouchedGo? Of(AppSessions host, AppGoObserved? go) => go != null && host.Vouches(go) ? new AppVouchedGo(go) : null;
 
     /// <summary>The go as the session reported it, with the host's check value on it.</summary>
     public AppGoObserved Go { get; }
@@ -222,29 +278,44 @@ internal sealed class AppVouchedGo
     public string SessionId => Go.SessionId;
     public string Commit => Go.Commit;
     public string Tree => Go.Tree ?? "";
+    /// <summary>The trusted profile's id (what <see cref="AppSpec.Profile"/> names).</summary>
     public string Profile => Go.Profile ?? "";
+    /// <summary>The <see cref="AppPinned.Identity"/> it ran under.</summary>
     public string Identity => Go.Identity ?? "";
+    /// <summary>Which build answered (<see cref="AppObserved.Build"/>) and as which process (<see cref="AppObserved.Process"/>).</summary>
     public string Build => Go.Build;
     public string Process => Go.Process;
+    public AppObserved Observed => new(Go.Process, Go.Build);
+    /// <summary>An <see cref="AppCleanup"/>.</summary>
     public string Cleanup => Go.Cleanup ?? AppCleanup.NotRun;
+    /// <summary>A <see cref="CheckPurpose"/>.</summary>
     public string Purpose => Go.Purpose ?? "";
     public string? RunId => Go.RunId;
     public string? TaskId => Go.TaskId;
     public string? AttemptId => Go.AttemptId;
+    /// <summary>The host's own count (<see cref="AppGoObserved.Sequence"/>): a later go has a greater one.</summary>
     public long Sequence => Go.Sequence;
 }
+
 /// <summary>
 /// A build made once, for several sessions to start from (<see cref="AppSessions.BuildOnceAsync"/>): a session of
 /// its own that was prepared and built and is never started. Sessions given it (<see cref="AppSessionRequest.Build"/>)
 /// start their application in its copy, each with a store, a home and a port of its own, and each holds the copy
 /// against what was built, file for file, before it starts and after its driver. Nothing keeps an application from
-/// writing in the copy it shares: one that does is seen by the next look, in every session started from it.
-/// Disposing it stops the sessions still started from it and removes the build.
+/// writing in the copy it shares. One that does spoils the build for every go: whichever go's look finds the copy
+/// changed says so with a reason of its own (<see cref="AppSessionReason.SharedBuildChanged"/>), naming the goes
+/// whose application ran since the copy was last seen as built, and from then on nothing is started from this
+/// build (<see cref="Changed"/>): whoever asked builds again. Disposing it stops the sessions still started from it
+/// and removes the build.
 /// </summary>
 internal sealed class AppSharedBuild : IAsyncDisposable
 {
     private readonly AppSession session;
     private readonly ConcurrentDictionary<AppSession, byte> users = new();
+    private readonly object watch = new();
+    private readonly HashSet<string> running = new(StringComparer.Ordinal);
+    private readonly List<string> since = [];
+    private string? changed;
     private int closed;
 
     internal AppSharedBuild(AppSession session)
@@ -261,9 +332,9 @@ internal sealed class AppSharedBuild : IAsyncDisposable
     /// <summary>The approved scenario and environment it was built for (<see cref="AppPinned.Identity"/>).</summary>
     internal string Identity => session.Identity;
     internal string? Copy => session.Folders?.Copy;
-    /// <summary>Why nothing more is started from this build; null while it is as it was built.</summary>
-    public string? Changed => null;
-    internal bool Usable => Volatile.Read(ref closed) == 0 && Report.Stage == AppSessionStage.Built && Report.Outcome == AppSessionOutcome.Ok;
+    /// <summary>Why nothing more is started from this build, in words that name the go that found it changed and the goes that ran since it was last whole; null while it is as it was built.</summary>
+    public string? Changed { get { lock (watch) return changed; } }
+    internal bool Usable => Volatile.Read(ref closed) == 0 && Report.Stage == AppSessionStage.Built && Report.Outcome == AppSessionOutcome.Ok && Changed == null;
 
     internal bool Join(AppSession user)
     {
@@ -274,7 +345,37 @@ internal sealed class AppSharedBuild : IAsyncDisposable
         return false;
     }
 
-    internal void Leave(AppSession user) => users.TryRemove(user, out _);
+    internal void Leave(AppSession user)
+    {
+        users.TryRemove(user, out _);
+        lock (watch)
+            if (running.Remove(user.InvocationId)) since.Add(user.InvocationId);
+    }
+
+    /// <summary>A go's application was started in the copy.</summary>
+    internal void Started(string invocationId) { lock (watch) running.Add(invocationId); }
+
+    /// <summary>A go's look found the copy to be, file for file, what was built: whatever ran before this moment left it whole.</summary>
+    internal void Whole() { lock (watch) since.Clear(); }
+
+    /// <summary>
+    /// A go's look found the copy changed: said once, by the first to find it, and the same to everyone after.
+    /// Which go wrote can't be seen; what is known is which goes' applications ran since the copy was last seen
+    /// whole, and those are named.
+    /// </summary>
+    internal string Spoiled(string foundBy, string when, string? detail)
+    {
+        lock (watch)
+        {
+            if (changed != null) return changed;
+            var suspects = running.Concat(since).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+            return changed = $"The build made once for several goes (session {Report.SessionId}) is no longer, file for file, what was built{(detail != null ? $" ({detail})" : "")}: the go {foundBy} found it so {when}. "
+                + (suspects.Count > 0
+                    ? $"Since it was last seen as built, the application of {(suspects.Count == 1 ? "this go" : "these goes")} ran in it: {string.Join(", ", suspects)}. What changed it wrote in the folder every go is started in."
+                    : "No go's application ran in it since it was last seen as built, so something else changed it.")
+                + " Nothing more is started from this build, and what answered from it since can't be said to be what was built: build again, and don't try this build again.";
+        }
+    }
 
     public async ValueTask DisposeAsync()
     {
@@ -296,14 +397,18 @@ internal sealed record AppSessionReported(string Url, int Port, int Pid, string 
 /// <param name="ProcessId">The application's process, started at <paramref name="StartedAt"/>.</param>
 /// <param name="DriverFolder">A folder of the driver's own, empty, removed with the session: where a browser's profile goes.</param>
 /// <param name="Environment">What a process the driver starts is started with (<see cref="AppSessionRole.Driver"/>).</param>
-/// <param name="Owns">Whether a process is the application's: the one started or one it started. What a window is matched by.</param>
+/// <param name="Owns">Whether a process is the application's: the one started or one it started. What a window is matched by. Once the session is being put away, or the driver was left behind, the answer is no for every process.</param>
 /// <param name="Done">
 /// The driver says it saw one of its own duties done (<see cref="AppCleanupDuty.CloseBrowserContext"/>,
 /// <see cref="AppCleanupDuty.CloseWindow"/>). A driver that fails before it says so does not by that alone leave the
 /// session set aside: a window is the application's and goes with its processes, which the host sees ended; a
 /// browser's own state is seen gone on Windows when the driver's folder could be removed whole, which a browser
 /// still running would prevent. Elsewhere a folder is removed from under a running program, so there only the
-/// driver's word shows it.
+/// driver's word shows it. The word is taken only while the driver is waited for: from a driver that was left behind,
+/// and from anyone once the session is being put away, it is refused (it throws <see cref="InvalidOperationException"/>).
+/// What can't be taken back from a driver that was left behind is what it was given as plain values (the address, the
+/// folder's name, the environment): the application behind the address is ended, the folder is removed and looked
+/// for again when the driver ends, and the port is set aside so that no later go is driven on it meanwhile.
 /// </param>
 /// <param name="StopWithin">How long the driver has to end once its token is cancelled. One that doesn't is left behind: the session is put away without it and set aside.</param>
 internal sealed record AppBound(Uri? Origin, string InvocationId, int ProcessId, DateTime StartedAt, string DriverFolder, IReadOnlyDictionary<string, string> Environment, Func<int, bool> Owns, Action<string> Done)
@@ -339,11 +444,24 @@ internal sealed record AppBuildManifest(string Entry, IReadOnlyList<AppBuiltFile
     /// all be read, or when something in it is a link that leads out of the copy or nowhere (which is refused, not
     /// passed over: what a program reads through it is not something that was built).
     /// </summary>
-    public static AppBuildManifest? Of(string copy, string entry, out string? why, CancellationToken ct, TimeSpan? within = null) => Of(copy, entry, out why);
+    /// <remarks>
+    /// What it costs: every file of the copy is read and hashed, each time. A session lists its copy five times for
+    /// one go (after the build, as the start has its turn, when the application is ready, before the driver and
+    /// after it), so a go costs five readings of everything that was built, at most <see cref="MaxFiles"/> files a
+    /// time. It stops when <paramref name="ct"/> says so (looked at before each file, and thrown as that), and gives
+    /// up, with why, when it has taken <paramref name="within"/> by <paramref name="clock"/>: the session gives it
+    /// the limit of the part it belongs to. One file is read to its end once begun.
+    /// </remarks>
+    public static AppBuildManifest? Of(string copy, string entry, out string? why, CancellationToken ct, TimeSpan? within = null, Func<TimeSpan, TimeSpan>? clock = null) =>
+        Of(copy, entry, out why, out _, ct, within, clock);
 
-    public static AppBuildManifest? Of(string copy, string entry, out string? why)
+    public static AppBuildManifest? Of(string copy, string entry, out string? why) => Of(copy, entry, out why, out _, CancellationToken.None);
+
+    /// <param name="late">Whether nothing is listed only because it took too long: which says nothing of the copy.</param>
+    internal static AppBuildManifest? Of(string copy, string entry, out string? why, out bool late, CancellationToken ct, TimeSpan? within = null, Func<TimeSpan, TimeSpan>? clock = null)
     {
-        why = null;
+        (why, late) = (null, false);
+        var watch = Stopwatch.StartNew();
         try
         {
             if (!File.Exists(Path.Combine([copy, .. entry.Split('/')]))) { why = $"{entry} isn't in the copy."; return null; }
@@ -353,6 +471,9 @@ internal sealed record AppBuildManifest(string Entry, IReadOnlyList<AppBuiltFile
             while (folders.Count > 0)
                 foreach (var e in new DirectoryInfo(folders.Pop()).EnumerateFileSystemInfos())
                 {
+                    ct.ThrowIfCancellationRequested();
+                    if (within is { } limit && (clock?.Invoke(watch.Elapsed) ?? watch.Elapsed) >= limit)
+                    { (why, late) = ($"the copy was not listed in time: {files.Count} files in {limit.TotalSeconds:N0} s, and there are more", true); return null; }
                     var name = Path.GetRelativePath(copy, e.FullName).Replace('\\', '/');
                     if (files.Count >= MaxFiles) { why = $"More than {MaxFiles} files are in the copy: too many to list, so what was started can't be said to be what was built."; return null; }
                     if (e.Attributes.HasFlag(FileAttributes.ReparsePoint) || e.LinkTarget != null)
@@ -437,7 +558,7 @@ internal sealed record AppSessionReport(string SessionId, string InvocationId, s
     public string? Journal { get; init; }
     /// <summary>What this session could not look at, in words: said, so that nobody takes it for looked at.</summary>
     public IReadOnlyList<string> Unverified { get; init; } = [];
-    /// <summary>Which build answered this go and as which process, in a form the host vouches for; null unless the driver ran to its end against the one application and it was that application before and after.</summary>
+    /// <summary>Which build answered this go and as which process, in a form the host vouches for; null unless the driver ran to its end, within its time, against the one application and it was that application before and after. Read after the session was stopped, it says how the session was put away (<see cref="AppGoObserved.Cleanup"/>). Whoever judges goes is given it through <see cref="AppSessions.Vouched"/> and by no other way.</summary>
     public AppGoObserved? Go { get; init; }
 
     public JsonObject ToJson() => new()
@@ -485,10 +606,14 @@ internal sealed record AppSessionReport(string SessionId, string InvocationId, s
 /// application says of its own build is none of that.</para>
 /// <para>Stopping and starting take turns: a process is created and kept by the session as one step that a stop
 /// waits for, so a stop that comes in that moment ends the process too, and a start that comes after a stop
-/// creates nothing.</para>
+/// creates nothing. Preparing is one such step too: a stop that comes while a session is being prepared cancels
+/// what that waits for and puts away what was made only when it has ended, and the session is not prepared after it.</para>
+/// <para>The copy is the commit's files byte for byte: written with nothing that changes a file on its way out (the
+/// person's line-ending setting, attributes, filters, hooks), and held against the commit, file by file, before
+/// anything is built from it and again after the build.</para>
 /// <para>A folder of its own is not a sandbox, and none of this is a security boundary: see <see cref="AppSessionEnvironment"/>.</para>
 /// </remarks>
-internal sealed class AppSession : IAsyncDisposable
+internal sealed partial class AppSession : IAsyncDisposable
 {
     private readonly AppSessions host;
     private readonly AppSessionRequest request;
@@ -516,7 +641,12 @@ internal sealed class AppSession : IAsyncDisposable
     private AppObserved observed = new(null, null);
     private AppGoObserved? go;
     private HttpClient? http;
-    private bool begun, cleaned, abandoned, driven, exercised, joined, driverLeft;
+    private bool begun, cleaned, abandoned, driven, exercised, joined, driverLeft, deaf, putAwayWhole;
+    private long sequence;
+    private int leftSteps, leftSeen;
+    private string? empty;
+    private List<(string Path, string Mode, string Blob)> committed = [];
+    private Dictionary<string, string> committedLinks = new(StringComparer.Ordinal);
 
     internal AppSession(AppSessions host, AppSessionRequest request, bool buildOnly = false)
     {
@@ -543,7 +673,7 @@ internal sealed class AppSession : IAsyncDisposable
         lock (gate) if (outcome == null) (outcome, reason, why) = (to, because, words);
     }
 
-    private void Reach(string next) { lock (gate) stage = next; }
+    private void Reach(string next) { lock (gate) if (stage != AppSessionStage.Stopped) stage = next; }
 
     private void Took(string what, Stopwatch watch) { lock (gate) timings[what] = watch.ElapsedMilliseconds; }
 
@@ -554,7 +684,9 @@ internal sealed class AppSession : IAsyncDisposable
     /// timer: when what was waited for ends, the clock is asked, and a part that took its limit or longer was out
     /// of time whatever it then ended as. A timer alone loses to whatever ends in the moment it fires.
     /// </summary>
-    private TimeSpan Elapsed(string what, Stopwatch watch) => host.Clock?.Invoke(what, watch.Elapsed) ?? watch.Elapsed;
+    private TimeSpan Elapsed(string what, Stopwatch watch) => Elapsed(what, watch.Elapsed);
+
+    private TimeSpan Elapsed(string what, TimeSpan really) => host.Clock?.Invoke(what, really) ?? really;
 
     /// <summary>Whether preparing is out of time now, said as that: asked as the session would become prepared, so one that got there just as its time was up is not prepared.</summary>
     private bool PreparedLate(Stopwatch watch)
@@ -609,23 +741,41 @@ internal sealed class AppSession : IAsyncDisposable
     /// the session's folder (or in <paramref name="also"/>, the copy of a build made once). A path is looked for
     /// wherever one can stand in an argument: the whole of it, and what follows each "=", ":", ";" and ",", so
     /// "-o:C:\x", "--output=C:\x" and "-p:A=1;OutDir=C:\x" are all seen. It is taken for a path when it is a whole
-    /// one, or goes up with "..". An argument that names a file of more arguments ("@file") is refused whatever is
-    /// in the file: nobody approved its contents, and nothing here reads them.
+    /// one, when it begins at a top without being whole ("\Users\x" and "/Users/x" on Windows, which are on
+    /// whatever drive the program is on, and "C:x", which is wherever that drive's own folder is), or goes up with
+    /// "..". An argument that names a file of more arguments ("@file", "-rsp:file") is refused whatever is in the
+    /// file: nobody approved its contents, and nothing here reads them. One that holds something to be filled in
+    /// later ("$(Name)", "%NAME%") is refused too: what it comes to is decided by the builder or the system, from
+    /// what the candidate's own files or the environment say, and is nothing the approval saw.
     /// </summary>
-    /// <remarks>On macOS and Linux a whole argument that begins with "/" is a whole path, so a switch written "/p:…" is refused there as one; the profile writes it "-p:…".</remarks>
+    /// <remarks>
+    /// <para>A whole argument that begins with "/" is a path on every system, so a switch written "/p:…" is refused as one; the profile writes it "-p:…".</para>
+    /// <para>What stays open, because it is in the commit's own files and not in the command: a file of arguments
+    /// MSBuild reads by itself from beside a project (Directory.Build.rsp, MSBuild.rsp), a property in the
+    /// candidate's projects that says where packages or output go (RestorePackagesPath, OutDir set in a project
+    /// file), and a nuget.config of the candidate's that names other sources or folders. None of them is seen
+    /// here. The build runs as the person and is kept in by nothing the system enforces
+    /// (<see cref="AppSessionEnvironment"/>): only a profile whose command turns those off ("-noAutoResponse", a
+    /// "--configfile" in the session's folder) closes them, and only as far as the builder honours it.</para>
+    /// </remarks>
     internal static (string Reason, string Why)? Outside(AppCommand filled, string what, string root, string copy, string? also = null)
     {
         bool Within(string full) => OriginPaths.Inside(full, root) || also != null && OriginPaths.Inside(full, also);
+        static bool Separates(char c) => c is '=' or ':' or ';' or ',';
         foreach (var argument in filled.Arguments)
         {
-            if (argument.StartsWith('@'))
+            if (argument.StartsWith('@') || argument.TrimStart('-', '/').StartsWith("rsp:", StringComparison.OrdinalIgnoreCase) && argument.Length > 0 && argument[0] is '-' or '/')
                 return (AppSessionReason.ResponseFile, $"{what} names {argument}, a file of more arguments. Nobody approved what is in it, so nothing is started with it: the profile says every argument itself.");
+            if (argument.Contains("$(", StringComparison.Ordinal) || Expanded().IsMatch(argument))
+                return (AppSessionReason.Expansion, $"{what} holds {argument}, part of which is filled in later by the builder or the system ($(…) or %…%), from whatever they then hold. Nobody approved what it comes to, so nothing is started with it: the profile says every path itself.");
             var texts = new List<string> { argument };
             for (var i = 0; i < argument.Length - 1; i++)
             {
-                if (argument[i] is not ('=' or ':' or ';' or ',')) continue;
+                if (!Separates(argument[i])) continue;
                 // An address (http://…) is not a path, though after its colon it looks like one where paths begin with "/".
                 if (argument[i] == ':' && argument.AsSpan(i + 1).StartsWith("//") && new[] { "http", "https", "ws", "wss" }.Any(s => argument.AsSpan(0, i).EndsWith(s, StringComparison.OrdinalIgnoreCase))) continue;
+                // A drive's colon ("C:\x", "C:x") where a text begins is part of the path, not the end of a switch's name: what follows it is not a path of its own.
+                if (argument[i] == ':' && i >= 1 && char.IsAsciiLetter(argument[i - 1]) && (i == 1 || Separates(argument[i - 2]) || argument[i - 2] is '"' or '\'')) continue;
                 texts.Add(argument[(i + 1)..]);
             }
             foreach (var text in texts.Select(t => t.Trim('"', '\'')))
@@ -638,6 +788,8 @@ internal sealed class AppSession : IAsyncDisposable
                         if (!Within(Path.GetFullPath(text)))
                             return (AppSessionReason.OutputOutsideRoot, $"{what} names {text}, which is outside the session's own folder. Everything it reads and writes by name is in that folder: the copy, the store, its temporary files.");
                     }
+                    else if (Path.IsPathRooted(text))
+                        return (AppSessionReason.OutputOutsideRoot, $"{what} names {text}, which begins at the top of a drive without saying which, or on a drive without saying where from. Where that is depends on where the program happens to be, and nothing says it is the session's own folder: the profile names a whole path in that folder.");
                     else if (text.Split('/', '\\').Contains("..") && !Within(Path.GetFullPath(Path.Combine(copy, text))))
                         return (AppSessionReason.EscapingPath, $"{what} names {text}, which leads out of the session's own folder.");
                 }
@@ -646,6 +798,9 @@ internal sealed class AppSession : IAsyncDisposable
         }
         return null;
     }
+
+    [GeneratedRegex("%[A-Za-z_][A-Za-z0-9_()]*%")]
+    private static partial Regex Expanded();
 
     /// <summary>
     /// Why the journal's reservation is not leave for this go; null when it is, or when the go is one a person
@@ -661,9 +816,15 @@ internal sealed class AppSession : IAsyncDisposable
         if (host.Journal == null) return "The go names a reservation and there is no journal to ask leave of, so it isn't started.";
         if (request.RunId == null || request.TaskId == null || request.AttemptId == null || request.Purpose == null)
             return $"The go names the reservation {reservation} and doesn't say which run, task and go at it, or what it is for, so the reservation can't be held against it.";
-        AppInvocation? kept;
-        try { kept = host.Journal.Read().State.Invocation(reservation); }
+        JournalView view;
+        try { view = host.Journal.Read(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException) { return $"The journal couldn't be read to see what the reservation {reservation} was made for: {ex.Message}"; }
+        // A journal that can't be gone by now gives no leave, whatever it seems to hold: one that couldn't be read (busy, or not there for this repository), and one brought back from the copy
+        // before it that the runs were not yet asked about and the person has not yet seen.
+        if (view.Problem != null) return $"The journal can't be gone by now ({view.Problem}): {view.Why} Nothing is built or started under a reservation until it can.";
+        if (view.State.Unreconciled || view.State.Recovered != null)
+            return $"The journal was brought back from the copy before it, and what it holds has not been looked at since ({JournalCode.Recovering}). Nothing is built or started under the reservation {reservation} until it has.";
+        var kept = view.State.Invocation(reservation);
         if (kept == null) return $"No go is reserved under {reservation}: nothing is started that wasn't reserved first.";
         var spec = (pinned ?? request.Pinned).Spec;
         var other = kept.InvocationId != request.InvocationId ? "another go (its id differs)" : kept.RunId != request.RunId ? "another run" : kept.TaskId != request.TaskId ? "another task" : kept.AttemptId != request.AttemptId ? "another go at the task"
@@ -673,12 +834,83 @@ internal sealed class AppSession : IAsyncDisposable
         return kept.State == InvocationState.Reserved ? null : $"The go under the reservation {reservation} is {kept.State} already. A go is started once.";
     }
 
-    /// <summary>Why something this session needs to itself may not be used, in words; null when nothing it needs is set aside.</summary>
-    private string? Aside() => host.Store.Quarantined().FirstOrDefault(q => wanted.Contains(q.Resource)) is { } aside
-        ? $"\"{aside.Resource}\" was set aside after an earlier session ({aside.SessionId}): {aside.Why} Nothing that needs it is started until someone has looked and released it."
-        : null;
+    /// <summary>The scenario by the name it is set aside under: a session that couldn't be put away sets it aside, and no later go of it is started, whatever that go names, until a person has looked.</summary>
+    private string ScenarioKey => "scenario:" + (pinned ?? request.Pinned).Spec.Id;
 
+    /// <summary>
+    /// Why something this session needs may not be used, in words; null when nothing it needs is set aside: what
+    /// it needs to itself, the scenario it runs, and the port it was given by number or
+    /// (<paramref name="port"/>) the one its application took. A build made once runs no scenario and takes no port.
+    /// </summary>
+    private string? Aside(int? port = null)
+    {
+        if (buildOnly) return null;
+        var mine = wanted.Append(ScenarioKey).ToHashSet(StringComparer.Ordinal);
+        if (request.Port > 0) mine.Add("port:" + request.Port);
+        if (port is { } taken) mine.Add("port:" + taken);
+        return host.Store.Quarantined().FirstOrDefault(q => mine.Contains(q.Resource)) is { } aside
+            ? $"\"{aside.Resource}\" was set aside after an earlier session ({aside.SessionId}): {aside.Why} Nothing that needs it is started until someone has looked and released it."
+            : null;
+    }
+
+    /// <summary>Git for the copy: with no hooks, no attributes file of the person's, no prompt and no fetch (<see cref="PullRequestHeads.GitAsync"/>), and with nothing changing a file's bytes on its way out.</summary>
+    private Task<GitResult> CopyGitAsync(IEnumerable<string> args, CancellationToken ct, IReadOnlyDictionary<string, string?>? environment = null, string? stdin = null, int? max = null, TimeSpan? timeout = null) =>
+        PullRequestHeads.GitAsync(request.Repo, args, ct, timeout, max, environment, stdin, settings: [("core.autocrlf", "false"), ("core.safecrlf", "false")]);
+
+    /// <summary>
+    /// Which of the commit's files are not, in the copy, the bytes the commit holds (the first few, by name); empty
+    /// when all are; null with why when it couldn't be told. Git hashes each file as it lies, with no conversion,
+    /// and that is held against the commit's own name for it; a link is held against where the commit says it leads.
+    /// </summary>
+    private async Task<(IReadOnlyList<string>? Differ, string? Why)> CopyDiffersAsync(CancellationToken ct)
+    {
+        var differ = new List<string>();
+        var hashed = new List<(string Path, string Blob)>();
+        foreach (var (path, mode, blob) in committed)
+        {
+            var file = Path.Combine([folders!.Copy, .. path.Split('/')]);
+            if (path.Contains('\n')) { differ.Add(path); continue; }
+            FileSystemInfo there = Directory.Exists(file) && !File.Exists(file) ? new DirectoryInfo(file) : new FileInfo(file);
+            if (there.LinkTarget is { } leads)
+            {
+                // A real link: where it leads is what the commit holds of it. (Where links are written as files, the file's bytes are that, and it is hashed with the rest.)
+                if (mode != "120000" || !committedLinks.TryGetValue(path, out var kept) || leads.Replace('\\', '/') != kept.Replace('\\', '/')) differ.Add(path);
+                continue;
+            }
+            if (there is not FileInfo { Exists: true }) { differ.Add(path); continue; }
+            hashed.Add((path, blob));
+        }
+        if (hashed.Count > 0)
+        {
+            var asked = await CopyGitAsync(["hash-object", "--no-filters", "--stdin-paths"], ct, stdin: string.Concat(hashed.Select(h => Path.Combine([folders!.Copy, .. h.Path.Split('/')]) + "\n")), max: 64 << 20, timeout: Limits.Preparing);
+            var said = asked.Ok && !asked.Truncated ? asked.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
+            if (said.Length != hashed.Count) return (null, asked.Ok ? "Git didn't say what each file of the copy holds." : asked.Error.Trim());
+            for (var i = 0; i < said.Length; i++)
+                if (said[i] != hashed[i].Blob) differ.Add(hashed[i].Path);
+        }
+        return ([.. differ.Order(StringComparer.Ordinal)], null);
+    }
+
+    /// <summary>The last of preparing: not when a stop came in the meantime (which waits for this, and then puts away what was made), and not when the time for it is up.</summary>
+    private void Prepared(Stopwatch watch)
+    {
+        if (stopping.IsCancellationRequested) { End(AppSessionOutcome.Interrupted, AppSessionReason.Cancelled, "Stopped while the session was being prepared."); return; }
+        if (!PreparedLate(watch)) Reach(AppSessionStage.Prepared);
+    }
+
+    /// <summary>
+    /// Prepares the session (<see cref="AppSessions.PrepareAsync"/>). The whole of it is one step that a stop waits
+    /// for: a stop that comes meanwhile cancels what is being waited for here, and puts away what was made only
+    /// when this has ended, so nothing is made after it was put away and the session doesn't become prepared again.
+    /// </summary>
     internal async Task PrepareAsync(CancellationToken ct)
+    {
+        await acting.WaitAsync(CancellationToken.None);
+        try { await PrepareHeldAsync(ct); }
+        finally { acting.Release(); }
+    }
+
+    private async Task PrepareHeldAsync(CancellationToken ct)
     {
         var watch = Stopwatch.StartNew();
         using var bound = new CancellationTokenSource();
@@ -702,15 +934,24 @@ internal sealed class AppSession : IAsyncDisposable
             var by = request.Approved;
             if (by.Id != spec.Id || by.Version != spec.Version || by.Digest != spec.Digest)
             { Refuse(AppSessionReason.NotApproved, $"The scenario {spec.Id} (version {spec.Version}) is not the one the run approved ({by.Id}, version {by.Version}), by its contents. Only what the run recorded as approved is built and started."); return; }
+            // And under what the run recorded it was approved to run with: a record that names none says nothing of that, and nothing is built or started on it.
+            if (by.Identity == null)
+            { Refuse(AppSessionReason.NotApproved, $"The run's record of approving the scenario {spec.Id} doesn't say what it was approved to run with (its profile, driver, fixture and environment, as one digest). A scenario is built and started only as the run recorded it."); return; }
             var again = request.Trusted.Pin(spec);
             if (again.Value is not { } held) { Refuse(again.Code ?? AppSessionReason.NotApproved, again.Why ?? "The trusted profiles no longer hold what the scenario runs with."); return; }
             var asked = request.Pinned;
             if (held.Spec.Digest != spec.Digest || held.Identity != asked.Identity || held.Profile.Digest != asked.Profile.Digest || held.Driver.Digest != asked.Driver.Digest || held.Fixture.Digest != asked.Fixture.Digest)
             { Refuse(AppSessionReason.NotApproved, $"What the request says the scenario {spec.Id} runs with (its profile, driver or fixture) is not what the trusted profiles hold for it. Only theirs is built and started."); return; }
+            if (held.Identity != by.Identity)
+            { Refuse(AppSessionReason.NotApproved, $"What the scenario {spec.Id} runs with now (its profile, driver, fixture and environment) is not what the run recorded it was approved to run with. Only that is built and started."); return; }
             pinned = held;
+            // The person's word, where there is one: for this very go, given just now, and good once.
+            if (request.Attended is { } word && word.Take(request.InvocationId, request.Commit, held.Identity, age => Elapsed("attendance", age)) is { } notTheirs)
+            { Refuse(AppSessionReason.NotAttended, notTheirs); return; }
             var profile = held.Profile;
 
-            if (!buildOnly && Leave() is { } noLeave) { Refuse(AppSessionReason.NotReserved, noLeave); return; }
+            // The journal's leave, for a build made once as for a go: a candidate's build is run only under the reservation made for it, and only a person's own look needs none.
+            if (Leave() is { } noLeave) { Refuse(AppSessionReason.NotReserved, noLeave); return; }
             if (host.Store.Misplaced([request.Repo, .. request.Checkouts]) is { } misplaced) { Refuse(AppSessionReason.Misplaced, misplaced); return; }
 
             // What ties an answer to what was built: the file in the copy that the launch names.
@@ -732,6 +973,7 @@ internal sealed class AppSession : IAsyncDisposable
             if (!buildOnly && request.Build is { } from)
             {
                 // Started from a build made once: of this very commit, for this very scenario and environment, and still there.
+                if (from.Changed is { } spoiled) { End(AppSessionOutcome.Unavailable, AppSessionReason.SharedBuildChanged, spoiled); return; }
                 if (from.Commit != request.Commit || from.Identity != held.Identity || from.Copy == null || !from.Join(this))
                 { Refuse(AppSessionReason.Invalid, "The build this go was to be started from is of another commit or another approved scenario and environment, did not come to a build, or has been put away. A go is started from a build of exactly what it runs."); return; }
                 joined = true;
@@ -757,6 +999,7 @@ internal sealed class AppSession : IAsyncDisposable
                     if (meta.Length != 3) continue;
                     var path = line[(tab + 1)..];
                     paths.Add(path);
+                    committed.Add((path, meta[0], meta[2]));
                     if (meta[0] == "160000")
                     { Refuse(AppSessionReason.UnapprovedDependency, $"{path} is another repository the commit points to (a submodule). Its files are not the commit's, nobody approved them, and nothing is fetched for a build here."); return; }
                     if (meta[0] != "120000") continue;
@@ -764,6 +1007,7 @@ internal sealed class AppSession : IAsyncDisposable
                     var target = await GitService.RunAsync(request.Repo, ["cat-file", "blob", meta[2]], maxOutputBytes: 8192, ct: token);
                     if (!target.Ok || target.Truncated) { Refuse(AppSessionReason.EscapingPath, $"{path} is a link whose target couldn't be read, so where it leads isn't known."); return; }
                     links[path] = target.Text;
+                    committedLinks[path] = target.Text;
                 }
                 // Each followed as the system would follow it, through the others: one that stays inside as it is written can leave through another.
                 if (links.FirstOrDefault(l => LeadsOut(l.Key, l.Value, links)) is { Key: { } leaving })
@@ -805,14 +1049,23 @@ internal sealed class AppSession : IAsyncDisposable
             folders = made;
             foreach (var folder in new[] { made.Copy, made.Store, made.Home, made.Temp, made.Driver, made.Packages }) if (!joined || folder != made.Copy) Directory.CreateDirectory(folder);
             host.Store.Write(Record(AppSessionRecorded.Prepared));
-            if (joined) { host.Preparing?.Invoke(this); if (!PreparedLate(watch)) Reach(AppSessionStage.Prepared); return; }
+            if (joined) { host.Preparing?.Invoke(this); Prepared(watch); return; }
 
-            // The commit's files, written out through an index of the session's own: the repository's index, folder and branches aren't involved.
+            // The commit's files, written out through an index of the session's own: the repository's index, folder and branches aren't involved. They are written as the commit
+            // holds them, byte for byte: with the attributes of a tree that has none (so nothing the commit or the person's configuration says changes line endings, expands an
+            // identifier, re-encodes a file or passes it through a program), with the person's own setting for line endings off, and with no hook.
             index = Path.Combine(root, "copy.index");
             var env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index, ["GIT_WORK_TREE"] = made.Copy };
-            var read = await GitService.RunAsync(request.Repo, ["read-tree", tree], environment: env, ct: token);
+            if (await PullRequestCombinations.OwnAttributesAsync(request.Repo, token) is not { } own)
+            { End(AppSessionOutcome.Unavailable, AppSessionReason.CopyFailed, "The repository's own attributes file (info/attributes in its folder) couldn't be read, so the commit's files can't be written out knowing nothing changes them."); return; }
+            if (own.Count > 0)
+            { Refuse(AppSessionReason.Filter, "This repository has attributes of its own in no commit (info/attributes in its folder). Git can't be told to leave them out, and they could change the commit's files as they are written out or start a program: nothing is written out here."); return; }
+            empty = await PullRequestCombinations.EmptyTreeAsync(request.Repo, token);
+            if (empty == null) { End(AppSessionOutcome.Unavailable, AppSessionReason.CopyFailed, "Git couldn't be told to write the commit's files without attributes, so they are not written out."); return; }
+            var read = await CopyGitAsync(["read-tree", tree!], token, env);
             if (!read.Ok) { End(AppSessionOutcome.Unavailable, AppSessionReason.CopyFailed, "The commit's files couldn't be read to be written out: " + read.Error.Trim()); return; }
-            // A filter is a program of the person's own configuration that Git would run on the commit's files as it writes them, at the commit's asking (.gitattributes): not run here for anyone.
+            // A filter is a program of the person's own configuration that Git would run on the commit's files as it writes them, at the commit's asking (.gitattributes). None is run
+            // here; a commit that asks for one is refused all the same, and said as that, because its files as the commit holds them are then not what it means to be built from.
             if (paths.Count > 0)
             {
                 var attributes = await GitService.RunAsync(request.Repo, ["check-attr", "--cached", "-z", "--stdin", "filter"], stdin: string.Join('\0', paths) + "\0", environment: env, maxOutputBytes: 64 << 20, ct: token);
@@ -822,10 +1075,24 @@ internal sealed class AppSession : IAsyncDisposable
                     if (said[i + 2] is not ("unspecified" or "unset"))
                     { Refuse(AppSessionReason.Filter, $"The commit asks for {said[i]} to be passed through the filter \"{said[i + 2]}\" as it is written out (.gitattributes). A filter is a program from your own Git configuration, run at the commit's asking: nothing is written out through one here."); return; }
             }
-            var written = await GitService.RunAsync(request.Repo, ["checkout-index", "-a", "-u"], environment: env, timeout: Limits.Preparing, ct: token);
-            if (!written.Ok) { End(AppSessionOutcome.Unavailable, AppSessionReason.CopyFailed, "The commit's files couldn't be written out to build: " + written.Error.Trim()); return; }
+            var written = await CopyGitAsync(["--attr-source=" + empty, "checkout-index", "-a", "-u"], token, env, timeout: Limits.Preparing);
+            if (!written.Ok)
+            {
+                End(AppSessionOutcome.Unavailable, AppSessionReason.CopyFailed, written.ExitCode == 129 ? "This git can't write files out without the commit's own attributes: that needs git 2.41 or later."
+                    : "The commit's files couldn't be written out to build: " + written.Error.Trim());
+                return;
+            }
             host.Preparing?.Invoke(this);
-            if (!PreparedLate(watch)) Reach(AppSessionStage.Prepared);
+            // And held against the commit before anything is built from it or started in it, whether or not the profile builds: every file, by what it holds.
+            var (differ, unsaid) = await CopyDiffersAsync(token);
+            if (differ == null) { End(AppSessionOutcome.Unavailable, AppSessionReason.CopyFailed, "The copy couldn't be held against the commit: " + unsaid); return; }
+            if (differ.Count > 0)
+            {
+                End(AppSessionOutcome.Unavailable, AppSessionReason.CopyDiffers, $"{differ.Count} file{(differ.Count == 1 ? "" : "s")} of the copy {(differ.Count == 1 ? "is" : "are")} not what the commit holds, byte for byte "
+                    + $"({string.Join(", ", differ.Take(5))}{(differ.Count > 5 ? ", …" : "")}). Nothing is built from a copy that is not the commit, or started in one.");
+                return;
+            }
+            Prepared(watch);
         }
         catch (OperationCanceledException) when (bound.IsCancellationRequested && !ct.IsCancellationRequested && !stopping.IsCancellationRequested)
         {
@@ -838,8 +1105,27 @@ internal sealed class AppSession : IAsyncDisposable
         finally { Took("prepareMs", watch); }
     }
 
+    /// <summary>
+    /// The copy held against what was built, file for file, within <paramref name="within"/>: null when it is that,
+    /// and otherwise what the session ends as. A copy that couldn't be listed in time is said as that, which says
+    /// nothing of the build. Where the copy is a build made once for several goes, a change is that build spoiled
+    /// for all of them, and is said so, with the goes that ran in it (<see cref="AppSharedBuild.Spoiled"/>).
+    /// </summary>
+    private (string Outcome, string Reason, string Why)? Held(string when, TimeSpan within, CancellationToken ct)
+    {
+        var now = AppBuildManifest.Of(folders!.Copy, entry!, out var unread, out var late, ct, within, really => Elapsed("list", really));
+        if (late) return (AppSessionOutcome.Inconclusive, AppSessionReason.ListTimeout, $"Whether the copy is still what was built couldn't be seen {when}: {unread}. Nothing is said of the build by that; run it again, or give it longer.");
+        if (now?.Digest == built!.Manifest!.Digest)
+        {
+            if (joined) request.Build!.Whole();
+            return null;
+        }
+        return joined ? (AppSessionOutcome.UnprovenTarget, AppSessionReason.SharedBuildChanged, request.Build!.Spoiled(request.InvocationId, when, unread))
+            : (AppSessionOutcome.UnprovenTarget, AppSessionReason.TargetChanged, $"The copy is no longer, file for file, what was built {when}{(unread != null ? $" ({unread})" : "")}: what is there can't be said to be that build.");
+    }
+
     private AppSessionRecord Record(string state) => new(SessionId, request.InvocationId, request.Reservation, (folders ?? throw new InvalidOperationException("No folder yet.")).Root, state, Environment.ProcessId, AppSessions.HostStarted,
-        app?.Pid, app?.StartedAt.Ticks, app?.Executable, app?.Group, reported?.Port ?? (request.Port > 0 ? request.Port : null), wanted, DateTime.UtcNow);
+        app?.Pid, app?.StartedAt.Ticks, app?.Executable, app?.Group, reported?.Port ?? (request.Port > 0 ? request.Port : null), buildOnly ? wanted : [.. wanted, ScenarioKey], DateTime.UtcNow);
 
     // ---------------------------------------------------------------- build
 
@@ -859,8 +1145,7 @@ internal sealed class AppSession : IAsyncDisposable
             {
                 var from = request.Build!.Report;
                 built = from.Build! with { Shared = true };
-                if (AppBuildManifest.Of(folders!.Copy, entry!, out var gone)?.Digest != from.Observed.Build)
-                { End(AppSessionOutcome.UnprovenTarget, AppSessionReason.TargetChanged, $"The build this go was to be started from is no longer, file for file, what was built{(gone != null ? $" ({gone})" : "")}. Nothing is started from it."); return this; }
+                if (Held("before anything was started from it", Limits.Build, linked.Token) is { } not) { End(not.Outcome, not.Reason, not.Why); return this; }
                 observed = observed with { Build = from.Observed.Build };
                 Reach(AppSessionStage.Built);
                 return this;
@@ -902,23 +1187,23 @@ internal sealed class AppSession : IAsyncDisposable
                 if (!within) { End(AppSessionOutcome.BuildFailed, AppSessionReason.BuildTimeout, $"The build was stopped after {Limits.Build.TotalSeconds:N0} s without finishing. It wrote last: {builder.Output.End()}"); return this; }
                 if (exit != 0) { End(AppSessionOutcome.BuildFailed, AppSessionReason.BuildExit, $"The build ended with {exit}. It wrote last: {builder.Output.End()} {builder.Error.End()}".TrimEnd()); return this; }
                 if (left != AppCleanup.Complete) { End(AppSessionOutcome.Inconclusive, AppSessionReason.ProcessChanged, "Something the build started is still running, or can't be seen to have ended, so what it left in the copy may still change."); return this; }
-                // What was built has to be built from the commit's files as they are: a build that rewrites them built something else.
-                var env = new Dictionary<string, string?> { ["GIT_INDEX_FILE"] = index, ["GIT_WORK_TREE"] = folders.Copy };
-                var changed = await GitService.RunAsync(request.Repo, ["diff-files", "--name-only", "-z"], environment: env, maxOutputBytes: 1 << 20, ct: linked.Token);
-                if (!changed.Ok || changed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries) is { Length: > 0 })
+                // What was built has to be built from the commit's files as they are: a build that rewrites them built something else. Each is held against the commit again, by what it holds.
+                var (changed, unsaid) = await CopyDiffersAsync(linked.Token);
+                if (changed is not { Count: 0 })
                 {
-                    End(AppSessionOutcome.UnprovenTarget, AppSessionReason.BuildChangedSources, changed.Ok
-                        ? $"The build changed files of the commit it was building ({string.Join(", ", changed.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries).Take(5))}), so what it built isn't that commit."
-                        : "Git couldn't confirm the commit's files were left as they were: " + changed.Error.Trim());
+                    End(AppSessionOutcome.UnprovenTarget, AppSessionReason.BuildChangedSources, changed != null
+                        ? $"The build changed files of the commit it was building ({string.Join(", ", changed.Take(5))}), so what it built isn't that commit."
+                        : "Git couldn't confirm the commit's files were left as they were: " + unsaid);
                     return this;
                 }
             }
-            var manifest = AppBuildManifest.Of(folders!.Copy, entry!, out var unread);
+            var manifest = AppBuildManifest.Of(folders!.Copy, entry!, out var unread, out var late, linked.Token, Limits.Build, really => Elapsed("list", really));
             built = new AppSessionBuild(request.Commit, tree!, command, program, identity, exit, watch.ElapsedMilliseconds, manifest)
             {
                 ExecutableDigest = command?.Digest,
                 Inputs = Canonical.Digest("appBuildInputs", new JsonObject { ["commit"] = request.Commit, ["tree"] = tree, ["profile"] = pinned.Profile.Digest, ["program"] = command?.Digest }),
             };
+            if (late) { End(AppSessionOutcome.Inconclusive, AppSessionReason.ListTimeout, $"What was built couldn't be listed: {unread}. Nothing is started from a build that wasn't listed whole; run it again, or give the build longer."); return this; }
             if (manifest == null) { End(command != null ? AppSessionOutcome.BuildFailed : AppSessionOutcome.Refused, AppSessionReason.TargetMissing, $"What the profile starts was not there after the build, or the copy couldn't be listed: {unread}"); return this; }
             observed = observed with { Build = manifest.Digest };
             Reach(AppSessionStage.Built);
@@ -949,9 +1234,7 @@ internal sealed class AppSession : IAsyncDisposable
                 End(AppSessionOutcome.Unavailable, AppSessionReason.PortTaken, $"Port {request.Port} is already listened on{(there.Processes.Count > 0 ? $" by process {string.Join(", ", there.Processes)}" : "")}, which this session didn't start. Nothing was started: whatever answers there is not this application.");
                 return this;
             }
-            // What is about to be started is still what was built.
-            if (AppBuildManifest.Of(folders!.Copy, entry!, out _)?.Digest != built!.Manifest!.Digest)
-            { End(AppSessionOutcome.UnprovenTarget, AppSessionReason.TargetChanged, "What was built changed before it was started."); return this; }
+            var folders = this.folders!;
             var resolved = request.Trusted.Launch(pinned!.Spec, values!);
             if (resolved.Value is not { } command) { End(AppSessionOutcome.Refused, resolved.Code ?? AppSessionReason.Invalid, resolved.Why ?? "The profile says nothing to start."); return this; }
             if (Outside(command, $"What starts the profile {pinned.Profile.Id}", folders.Root, folders.Copy, joined ? folders.Copy : null) is { } outside) { End(AppSessionOutcome.Refused, outside.Reason, outside.Why); return this; }
@@ -973,18 +1256,28 @@ internal sealed class AppSession : IAsyncDisposable
                     begun = true;
                 }
                 host.BeforeStart?.Invoke(this);
+                // What is about to be started is still what was built: looked at with the start in hand, as the last thing before the process is made, so nothing that
+                // waited for its turn, asked the journal or was asked anything stands between the look and the start. (Between the look and the system making the process
+                // there is still a moment, as there is for the program's own file: see what the report says was not looked at.)
+                using (var held = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping.Token))
+                    if (Held("as it was about to be started", Limits.Startup, held.Token) is { } not) { End(not.Outcome, not.Reason, not.Why); return this; }
+                // Where this go comes among the host's: counted as its application is started.
+                try { sequence = host.Store.NextGo(); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { sequence = 0; /* the go is run, and the host vouches for none it couldn't count */ }
                 var environment = AppSessionEnvironment.For(AppSessionRole.Application, folders, host.Parent);
                 var started = AppSessionProcess.Start(command, folders.Copy, environment, Limits.KeepHead, Limits.KeepTail, out var problem, out var because, e => host.Environments?.Invoke(AppSessionRole.Application, e));
                 if (started == null) { End(because == AppSessionReason.ExecutableChanged ? AppSessionOutcome.Refused : AppSessionOutcome.Unavailable, because!, problem!); return this; }
                 host.Created?.Invoke(this, AppSessionRole.Application, started.Pid);
                 app = started;
+                if (joined) request.Build!.Started(request.InvocationId);
                 var artifact = Path.Combine([folders.Copy, .. entry!.Split('/')]);
-                launched = new AppSessionLaunch(command, app.Executable, folders.Copy, app.Pid, app.StartedAt, app.Group, artifact, built.Manifest.Files.First(f => f.Path == entry).Digest) { ExecutableDigest = command.Digest };
+                launched = new AppSessionLaunch(command, app.Executable, folders.Copy, app.Pid, app.StartedAt, app.Group, artifact, built!.Manifest!.Files.First(f => f.Path == entry).Digest) { ExecutableDigest = command.Digest };
                 host.Store.Write(Record(AppSessionRecorded.Running));
                 Reach(AppSessionStage.Started);
             }
             finally { acting.Release(); }
         }
+        catch (OperationCanceledException) { End(AppSessionOutcome.Interrupted, AppSessionReason.Cancelled, "Stopped before the application was started."); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { End(AppSessionOutcome.Unavailable, AppSessionReason.CopyFailed, "The session couldn't be noted as its application was started: " + ex.Message); }
         finally { Took("startMs", watch); }
         return this;
@@ -1036,7 +1329,6 @@ internal sealed class AppSession : IAsyncDisposable
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return (NotYet, "no answer in time"); }
     }
 
-    private bool CopyChanged() => AppBuildManifest.Of(folders!.Copy, entry!, out _)?.Digest != built!.Manifest!.Digest;
 
     /// <summary>
     /// The process as it is now, when it is still the one started; with <paramref name="files"/>, the copy held
@@ -1048,8 +1340,7 @@ internal sealed class AppSession : IAsyncDisposable
         if (app!.Look() == null)
             return app.HasExited ? (AppSessionOutcome.Incomplete, AppSessionReason.ExitedDuringExercise, $"The application ended ({app.ExitCode}) {when}. It wrote last: {app.Error.End()}")
                 : (AppSessionOutcome.UnprovenTarget, AppSessionReason.ProcessChanged, $"The process that was started is no longer the same one {when}: its number, the moment it started or the program it runs differs from what was started.");
-        if (files && CopyChanged())
-            return (AppSessionOutcome.UnprovenTarget, AppSessionReason.TargetChanged, $"The copy is no longer, file for file, what was built {when}: what ran can't be said to be that build.");
+        if (files && Held(when, starting ? Limits.Startup : Limits.Interaction, ct) is { } changed) return changed;
         var folder = (host.WorkingFolderOf ?? WorkingFolder)(app.Pid);
         var works = folder == null ? "notObservable" : OriginPaths.Inside(folder, folders!.Copy) && OriginPaths.Inside(folders.Copy, folder) ? "copy" : "other";
         if (readiness != null) readiness = readiness with { WorkingFolder = works };
@@ -1136,6 +1427,8 @@ internal sealed class AppSession : IAsyncDisposable
                     { End(AppSessionOutcome.UnprovenTarget, AppSessionReason.ChallengeFailed, "The file the application was given to answer in names another go than this one. It wasn't written by what was started for this go."); return this; }
                     if (said.Pid != app.Pid && !app.Owns(said.Pid))
                     { End(AppSessionOutcome.UnprovenTarget, AppSessionReason.ProcessChanged, $"The application says it is process {said.Pid}, which is neither the process that was started ({app.Pid}) nor one that process started. A launcher that hands over to something else has to stay where it can be seen."); return this; }
+                    // A port set aside with a driver that was left behind may still be asked by that driver: an application that took it is not driven beside that.
+                    if (Aside(said.Port) is { } aside) { End(AppSessionOutcome.Unavailable, AppSessionReason.Quarantined, aside); return this; }
                     reported = said;
                     host.Store.Write(Record(AppSessionRecorded.Running));
                 }
@@ -1150,7 +1443,7 @@ internal sealed class AppSession : IAsyncDisposable
                     return this;
                 }
                 // And the copy, once, now that it answers: still what was built.
-                if (CopyChanged()) { End(AppSessionOutcome.UnprovenTarget, AppSessionReason.TargetChanged, "The copy is no longer, file for file, what was built as the application started: what runs can't be said to be that build."); return this; }
+                if (Held("as the application started", Limits.Startup, token) is { } changed) { End(changed.Outcome, changed.Reason, changed.Why); return this; }
                 // Ready only within its time: one that said who it is just as the time was up goes round once more, and is said to be out of time.
                 if (Elapsed("startup", watch) >= Limits.Startup) { last = "it said who it is only as its time was up"; continue; }
                 readiness ??= new AppSessionReadiness(null, null, null, AppListener.NotApplicable, [], false, "notObservable");
@@ -1192,7 +1485,7 @@ internal sealed class AppSession : IAsyncDisposable
         {
             if (await IdentifyAsync("before it was driven", linked.Token) is { } before) { ended = true; End(before.Outcome, before.Reason, before.Why); return this; }
             var bound = new AppBound(reported == null ? null : new Uri(new Uri(reported.Url).GetLeftPart(UriPartial.Authority) + "/"), request.InvocationId, app!.Pid, app.StartedAt, folders!.Driver,
-                AppSessionEnvironment.For(AppSessionRole.Driver, folders, host.Parent), app.Owns, duty => { lock (gate) done.Add(duty); }) { StopWithin = Limits.DriverStop };
+                AppSessionEnvironment.For(AppSessionRole.Driver, folders, host.Parent), pid => !Deaf && app.Owns(pid), Done) { StopWithin = Limits.DriverStop };
             var told = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var whenTold = limit.Token.Register(() => told.TrySetResult());
             driven = true;
@@ -1212,8 +1505,10 @@ internal sealed class AppSession : IAsyncDisposable
             if (!driving.IsCompleted)
             {
                 // Told to stop, and it took no notice: nobody waits for it any longer. Whatever it throws one day is looked at here and dropped.
-                _ = driving.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-                lock (gate) driverLeft = true;
+                // From now on it is told nothing and its word is not taken (see Done); when it does end, what it left in the meantime is looked for (LeftStep).
+                lock (gate) (driverLeft, deaf) = (true, true);
+                AppSessions.Left[SessionId] = 0;
+                _ = driving.ContinueWith(t => { _ = t.Exception; LeftStep(1); }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
                 var (o, r, w) = stopped!.Value;
                 End(o, r, $"{w} The driver did not stop when it was told to and was left behind after {Limits.DriverStop.TotalSeconds:N0} s more: what it still holds open is not known, so the session and what it used are set aside.");
                 return this;
@@ -1227,7 +1522,16 @@ internal sealed class AppSession : IAsyncDisposable
             if (failed != null) { End(AppSessionOutcome.Incomplete, AppSessionReason.DriverFailed, $"The driver itself failed ({failed.GetType().Name}): {failed.Message}"); return this; }
             if (await IdentifyAsync("after it was driven", linked.Token) is { } after) { End(after.Outcome, after.Reason, after.Why); return this; }
             AppGoObserved? vouched = null;
-            try { vouched = host.Vouch(request.InvocationId, SessionId, request.Commit, observed.Build!, observed.Process!); }
+            try
+            {
+                // Everything whoever judges the go needs of it, under the host's check value; how it was put away is said again, under a value of its own, when it has been (StopAsync).
+                if (sequence > 0)
+                    vouched = host.Vouch(new AppGoObserved(request.InvocationId, SessionId, request.Commit, observed.Build!, observed.Process!, "")
+                    {
+                        Tree = tree, Profile = pinned!.Spec.Profile, Identity = pinned.Identity, Cleanup = AppCleanup.NotRun, Purpose = request.Purpose,
+                        RunId = request.RunId, TaskId = request.TaskId, AttemptId = request.AttemptId, Sequence = sequence,
+                    });
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* said as no go vouched for */ }
             lock (gate)
             {
@@ -1241,6 +1545,48 @@ internal sealed class AppSession : IAsyncDisposable
             Took("interactionMs", watch);
         }
         return this;
+    }
+
+    /// <summary>Whether the driver is told and believed nothing any more: it was left behind, or the session is being put away.</summary>
+    private bool Deaf { get { lock (gate) return deaf; } }
+
+    /// <summary>
+    /// What <see cref="AppBound.Done"/> is: the driver's word that it did one of its duties. Taken while the driver
+    /// is being waited for and for as long as the session is not being put away; refused, by throwing, from a driver
+    /// that was left behind and from anyone once the session is put away. A word that comes then is nobody's to
+    /// go by: what was decided, was decided without it.
+    /// </summary>
+    private void Done(string duty)
+    {
+        lock (gate)
+        {
+            if (deaf) throw new InvalidOperationException("The session this driver was given has been put away, or the driver was left behind when it did not stop: its word is not taken any more.");
+            done.Add(duty);
+        }
+    }
+
+    /// <summary>
+    /// One of the two things that have to have happened before a driver that was left behind is looked after: it
+    /// has ended (1), and the session was put away (2). When both have, the session's folder is looked at again. If
+    /// it is there again, the driver wrote in it after it was removed: it is said, and what is kept of the session
+    /// stays, so that the next look at what was left behind (<see cref="AppSessions.RecoverAsync"/>) finds the
+    /// folder and removes it. If it is not, and everything else was put away, nothing is left to find. Until then
+    /// that look leaves the session alone.
+    /// </summary>
+    private void LeftStep(int step)
+    {
+        int now;
+        lock (gate) now = leftSteps |= step;
+        if (now != 3 || Interlocked.Exchange(ref leftSeen, 1) != 0) return;
+        try
+        {
+            if (folders != null && Directory.Exists(folders.Root))
+                host.Store.Quarantine("session:" + SessionId, SessionId, $"The session {SessionId} was put away without its driver, which did not stop when it was told to. That driver has ended since, and the session's folder ({folders.Root}) is there again: "
+                    + "the driver wrote in it after it was removed. The next look at what was left behind removes it; release this when you have seen that nothing of it is left.", again: true);
+            else if (putAwayWhole) host.Store.Forget(SessionId);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* what is kept stays as it is, and is found by the next look */ }
+        finally { AppSessions.Left.TryRemove(SessionId, out _); }
     }
 
     // ---------------------------------------------------------------- collect
@@ -1257,6 +1603,10 @@ internal sealed class AppSession : IAsyncDisposable
             all.Add(OperatingSystem.IsWindows()
                 ? "Between a process being created and being put in its job there is a moment: a process it started in that moment would not be in the job, and would not be ended or seen with it."
                 : "The program's file is hashed immediately before it is started and is not held against being replaced in that moment on this system.");
+        if (launched != null)
+            all.Add("The copy is held against what was built as the last thing before the application's process is made, and the files are not held against change in the moment between: "
+                + "it is looked at again when the application is ready, before the driver and after it.");
+        all.Add("What the commit's own files tell the builder is not looked at: a file of arguments it reads by itself (Directory.Build.rsp), where a project says packages or output go, a nuget.config of the commit's.");
         if (launched != null && readiness?.WorkingFolder is null or "notObservable")
             all.Add("The application's working folder is not seen on this system after the start: it was started in the copy, and whether it stayed there was not looked at. "
                 + "It is not counted against the go, because what answers is held to the started process by who listens and by the go's id, and the copy is held to the build file for file.");
@@ -1310,6 +1660,7 @@ internal sealed class AppSession : IAsyncDisposable
         {
             if (cleaned || abandoned) return this;
             cleaned = true;
+            lock (gate) deaf = true;   // from here on a driver's word changes nothing, and is not taken
             var watch = Stopwatch.StartNew();
             TimeSpan Share(double of) => TimeSpan.FromTicks(Math.Max(TimeSpan.FromMilliseconds(50).Ticks, Math.Min((long)(Limits.Cleanup.Ticks * of), (Limits.Cleanup - watch.Elapsed).Ticks)));
             var processes = AppCleanup.NotRun;
@@ -1349,14 +1700,21 @@ internal sealed class AppSession : IAsyncDisposable
                 // Set aside before anything it held is given back: whoever waits for it is given it only after this is written.
                 try
                 {
-                    foreach (var name in wanted.Append("session:" + SessionId)) { host.Store.Quarantine(name, SessionId, words); quarantined.Add(name); }
+                    // With what it needed to itself and itself: the scenario, so that no later go of it is started while what this one left is not known, whatever that go names;
+                    // and, where its driver was left behind and may still ask it, the port that driver was given.
+                    var aside = wanted.Append("session:" + SessionId).ToList();
+                    if (!buildOnly) aside.Add(ScenarioKey);
+                    if (driverLeft && (reported?.Port ?? (request.Port > 0 ? request.Port : (int?)null)) is { } port) aside.Add("port:" + port);
+                    foreach (var name in aside) { host.Store.Quarantine(name, SessionId, words); quarantined.Add(name); }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     lock (gate) why = $"{why} And what it used could not be set aside ({ex.Message}), so nothing keeps the next session from it.".TrimStart();
                 }
                 // What is kept of it stays while something of it may be left, for the next start to go by; with nothing running and no folder there is nothing left for it to find.
-                if (removed && processes is AppCleanup.Complete or AppCleanup.NotRun) host.Store.Forget(SessionId);
+                // Where a driver was left behind it stays too, until that driver has ended: the driver may make the folder again (LeftStep).
+                putAwayWhole = removed && processes is AppCleanup.Complete or AppCleanup.NotRun;
+                if (putAwayWhole && !driverLeft) host.Store.Forget(SessionId);
             }
             else if (folders != null) host.Store.Forget(SessionId);
             lease?.Dispose();
@@ -1374,11 +1732,20 @@ internal sealed class AppSession : IAsyncDisposable
                     journalSaid = $"The journal could not be told that the go under the reservation {request.Reservation} ended: {ex.Message} It still has the go as started.";
                 }
             }
+            // The go, where the host vouches for one, says how it was put away too, under the host's check value: whoever judges it is given that and not what anyone says of it.
+            AppGoObserved? vouched;
+            lock (gate) vouched = go;
+            if (vouched != null)
+            {
+                try { vouched = host.Vouch(vouched with { Cleanup = put }); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { vouched = null; }
+            }
             AppSessions.Live.TryRemove(SessionId, out _);
-            lock (gate) (cleanup, stage) = (put, AppSessionStage.Stopped);
+            lock (gate) (cleanup, stage, go) = (put, AppSessionStage.Stopped, vouched);
             Took("cleanupMs", watch);
         }
         finally { cleaning.Release(); }
+        if (driverLeft) LeftStep(2);
         return this;
     }
 

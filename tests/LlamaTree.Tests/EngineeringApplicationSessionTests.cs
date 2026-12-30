@@ -261,7 +261,8 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         var theirs = Path.Combine(temp.Path, "the person's packages");
         Directory.CreateDirectory(Path.Combine(theirs, "some.package", "1.0.0"));
         File.WriteAllText(Path.Combine(theirs, "some.package", "1.0.0", "some.package.nuspec"), "<package />");
-        string[] Kept() => [.. new DirectoryInfo(theirs).EnumerateFileSystemInfos("*", SearchOption.AllDirectories).Select(e => $"{Path.GetRelativePath(theirs, e.FullName)} {(e as FileInfo)?.Length} {e.LastWriteTimeUtc.Ticks}").Order(StringComparer.Ordinal)];
+        // (A folder by its name, a file by its name, its size and the moment it was last written: the system moves a folder's own moment by itself for a while after something was made in it.)
+        string[] Kept() => [.. new DirectoryInfo(theirs).EnumerateFileSystemInfos("*", SearchOption.AllDirectories).Select(e => $"{Path.GetRelativePath(theirs, e.FullName)} {(e is FileInfo f ? $"{f.Length} {f.LastWriteTimeUtc.Ticks}" : "a folder")}").Order(StringComparer.Ordinal)];
         var asItWas = Kept();
         var request = (await RequestAsync()) with { PackageCache = theirs };
 

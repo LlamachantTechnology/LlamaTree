@@ -178,6 +178,38 @@ internal sealed class AppSessionStore(string folder, string hostFolder)
         }
     }
 
+    /// <summary>
+    /// The host's count of the goes it has started, one more each time: a later go has a greater number, in this
+    /// window, in another window of the same installation and after a restart. Kept in the host's own folder and
+    /// read and written with the file held by nobody else. A count that can't be read as a number is begun again
+    /// from the clock, which is past any count. Throws when the file can't be had or written.
+    /// </summary>
+    internal long NextGo()
+    {
+        lock (gate)
+        {
+            Files.MakeFolder(Host);
+            var path = Path.Combine(Host, "goes.count");
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    using var file = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                    var kept = new byte[Math.Min(file.Length, 32)];
+                    file.ReadExactly(kept);
+                    var next = file.Length == 0 ? 1
+                        : long.TryParse(Encoding.ASCII.GetString(kept), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var count) && count < long.MaxValue ? count + 1
+                        : DateTime.UtcNow.Ticks;
+                    file.SetLength(0);
+                    file.Write(Encoding.ASCII.GetBytes(next.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                    file.Flush(flushToDisk: true);
+                    return next;
+                }
+                catch (IOException) when (attempt < 100) { Thread.Sleep(20); }   // another window is counting this moment
+            }
+        }
+    }
+
     private static void WriteWhole(string path, string text)
     {
         Files.MakeFolder(Path.GetDirectoryName(path)!);
