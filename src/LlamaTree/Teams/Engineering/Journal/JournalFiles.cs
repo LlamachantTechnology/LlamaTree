@@ -125,6 +125,15 @@ internal class JournalFiles
 
     public virtual void Delete(string path) => File.Delete(path);
 
+    protected virtual void ReplaceFile(string temp, string path, string backup) => File.Replace(temp, path, backup, ignoreMetadataErrors: true);
+    protected virtual void MoveFile(string from, string to) => File.Move(from, to, overwrite: true);
+    protected virtual void CopyFile(string from, string to) => File.Copy(from, to, overwrite: true);
+    protected virtual byte[] ReadWhole(string path) => File.ReadAllBytes(path);
+    protected virtual TimeProvider Time => TimeProvider.System;
+    protected virtual void Sleep(TimeSpan time) => Thread.Sleep(time);
+    public const string MovedName = ".moved";
+    public IDisposable Within(TimeSpan bound) => new MemoryStream();
+
     /// <summary>Whether <paramref name="folder"/> lies under this account's own folder, which the system already keeps from others.</summary>
     protected virtual bool UnderProfile(string folder)
     {

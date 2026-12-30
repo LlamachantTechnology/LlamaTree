@@ -16,6 +16,8 @@ internal static partial class JournalSecrets
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex Shapes();
 
+    public static bool InWords(string? text) => In(text);
+
     public static bool In(string? text) => text != null && (RecordRedaction.Tokens(text) != text || Shapes().IsMatch(text));
 
     /// <summary>Whether any text anywhere in <paramref name="node"/> has such a shape.</summary>

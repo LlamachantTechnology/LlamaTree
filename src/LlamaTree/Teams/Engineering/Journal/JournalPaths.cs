@@ -67,6 +67,8 @@ internal static class JournalPaths
         return full.StartsWith(@"\\?\", StringComparison.Ordinal) || full.StartsWith(@"\\.\", StringComparison.Ordinal) ? full[4..] : full;
     }
 
+    public static IReadOnlyList<string> WorkTrees(string folder) => [];
+
     /// <summary>Whether <paramref name="path"/> is <paramref name="folder"/> or lies in it, both by their final names.</summary>
     public static bool Inside(string path, string folder) => OriginPaths.Inside(Final(path), Final(folder));
 

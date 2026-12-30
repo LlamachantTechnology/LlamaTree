@@ -51,7 +51,23 @@ internal static class JournalCode
     public const string NotDispatcher = "not_dispatcher";
     /// <summary>This is the person's to say, and it wasn't the person who asked.</summary>
     public const string PersonOnly = "person_only";
+    /// <summary>The repository the journal is of can't be told for certain now (a folder or a drive that isn't there, Git's own files unreadable or leading nowhere): there is no journal to go by, and none is made under another name.</summary>
+    public const string Unavailable = "journal_unavailable";
+    /// <summary>The person paused the watch this was asked for. Whoever reads for it stops; only the person sets it going again.</summary>
+    public const string PausedByPerson = "paused_by_person";
+    /// <summary>The person stopped the watch this was asked for (or unlinked it). Whoever reads for it stops; only the person sets it going again.</summary>
+    public const string StoppedByPerson = "stopped_by_person";
 }
+
+/// <summary>Where an action stands as the journal has it, where that is more than the action's own record says.</summary>
+internal static class JournalStanding
+{
+    /// <summary>Sent or possibly sent, never seen on the host, and given up by the person's word: nothing is done about it any more. It is neither failed nor confirmed, and a receipt of the very action still confirms it.</summary>
+    public const string AbandonedByPerson = "abandonedByPerson";
+}
+
+/// <summary>That the person cleared what the journal remembered of forgotten things of one kind: when, how many, and why in the person's words.</summary>
+internal sealed record ClearNote(DateTime At, string Kind, int Count, string Why);
 
 /// <summary>What the journal answered: done, or refused with a <see cref="JournalCode"/> and why in words.</summary>
 /// <param name="Revision">The journal's revision once this was answered.</param>
@@ -68,7 +84,8 @@ internal sealed record JournalLease(string Name, string Holder, long Epoch);
 /// <param name="Actor">Who asks, as LlamaTree knows them; with <paramref name="RequestId"/>, the same request sent again is answered as it was and changes nothing, and the same id with other contents is refused.</param>
 /// <param name="Expected">The revision the caller read: the change is made only while the journal is still at it.</param>
 /// <param name="Under">The lease the caller acts under: the change is made only while that lease is still its own.</param>
-internal sealed record JournalWrite(string? Actor = null, string? RequestId = null, long? Expected = null, JournalLease? Under = null);
+/// <param name="Watch">The watch the change is made for (its link's fingerprint): the change is refused when the person has paused or stopped that watch, or a recovery holds it, so that whoever reads for it finds out at its next write.</param>
+internal sealed record JournalWrite(string? Actor = null, string? RequestId = null, long? Expected = null, JournalLease? Under = null, string? Watch = null);
 
 /// <summary>A lease as the journal keeps it.</summary>
 /// <param name="Renewals">How many times its holder has renewed it: with <paramref name="Epoch"/>, what someone waiting watches for a sign of life.</param>
@@ -93,7 +110,9 @@ internal static class WatchState
 /// <param name="State">A <see cref="WatchState"/>.</param>
 /// <param name="Policy">A <see cref="PrPolicy"/>: how much may be done about it.</param>
 /// <param name="Why">Why it is paused or stopped, in words; null while it is watched.</param>
-internal sealed record WatchEntry(PrLink Link, string State, string Policy, string? Why);
+/// <param name="By">"person" when the person put it where it stands; null when LlamaTree did.</param>
+/// <param name="PersonOnly">It was held back by a recovery and the person has not acted on it since: whatever it stands as now, only the person sets it going.</param>
+internal sealed record WatchEntry(PrLink Link, string State, string Policy, string? Why, string? By = null, bool PersonOnly = false);
 
 /// <summary>Where a reading got to: an opaque value from the host (a validator, a page's cursor) with the number of the reading it came from.</summary>
 internal sealed record CursorEntry(string Name, long Sequence, string Value);
@@ -181,13 +200,15 @@ internal sealed record AppInvocation(string Reservation, string InvocationId, st
 /// <param name="Digest">The action's payload, the repair's request or the go's need.</param>
 /// <param name="State">What it ended as (for one found on a run: where the run says it stands).</param>
 /// <param name="Other">The repair's child run, or the go's own id: no more to be used again than the id.</param>
-internal sealed record Tombstone(string Kind, string Id, string Digest, string State, string? Other);
+/// <param name="Run">For a go: the run it was for. What is remembered of a run's goes is dropped when the run is over and someone says so (<see cref="EngineeringJournal.ForgetRun"/>).</param>
+internal sealed record Tombstone(string Kind, string Id, string Digest, string State, string? Other, string? Run = null);
 
 /// <summary>Who was told to start a repair's child, the one time that is said for a holding of a lease, and whether the child has been seen to be there since.</summary>
 internal sealed record RepairStart(string IntentId, string Lease, string Holder, long Epoch, bool ChildSeen);
 
 /// <summary>That an action was sent: a digest of the token its dispatcher was given, and what the host answered when the dispatcher said it failed or was denied.</summary>
-internal sealed record DispatchNote(string OperationId, string Token, string? Answer);
+/// <param name="Abandoned">Null, or why the person gave the action up, in the person's words.</param>
+internal sealed record DispatchNote(string OperationId, string Token, string? Answer, string? Abandoned = null);
 
 /// <summary>An answer already given, kept so that the same request sent again gets it and changes nothing. What was asked is kept as a digest only.</summary>
 /// <param name="Body">A digest of what was asked.</param>
@@ -224,6 +245,15 @@ internal sealed record JournalState(long Revision, long Epoch, IReadOnlyList<Lea
     public bool Unreconciled { get; init; }
 
     public RepairStart? Start(string intentId) => Starts.FirstOrDefault(s => s.IntentId == intentId);
+
+    /// <summary>The most marks of forgotten actions, and of forgotten repairs, that are kept.</summary>
+    public const int MaxGone = 20000;
+    public IReadOnlyList<string> GoneActions { get; init; } = [];
+    public IReadOnlyList<string> GoneRepairs { get; init; } = [];
+    public ClearNote? Cleared { get; init; }
+    public int Clearings { get; init; }
+    public static string Mark(string kind, string id, string digest, string? other) => "";
+    public string? StatusOf(string operationId) => Action(operationId)?.Status;
 
     /// <summary>The longest name of a lease or a cursor, and the longest value of a cursor.</summary>
     public const int MaxName = 200, MaxValue = 1000;

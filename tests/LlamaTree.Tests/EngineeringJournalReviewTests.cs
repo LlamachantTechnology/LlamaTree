@@ -29,6 +29,58 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetShortPathNameW(string path, StringBuilder buffer, uint size);
 
+    /// <summary>The folder by its short (8.3) name; null where there is none (not Windows, or a volume that keeps no short names).</summary>
+    internal static string? ShortName(string folder)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        var buffer = new StringBuilder(1024);
+        var n = GetShortPathNameW(folder, buffer, (uint)buffer.Capacity);
+        return n > 0 && n < buffer.Capacity && !string.Equals(buffer.ToString(), folder, StringComparison.OrdinalIgnoreCase) ? buffer.ToString() : null;
+    }
+
+    /// <summary>A test that needs a folder with a short (8.3) name: skipped, saying why, off Windows and on a volume that keeps none.</summary>
+    public sealed class ShortNameFactAttribute : FactAttribute
+    {
+        private static readonly Lazy<string?> Why = new(() =>
+        {
+            if (!OperatingSystem.IsWindows()) return "Windows only: short (8.3) names.";
+            using var temp = new TempFolder();
+            return ShortName(Directory.CreateDirectory(Path.Combine(temp.Path, "A folder with a long name")).FullName) == null ? "The volume the temporary folder is on keeps no short (8.3) names." : null;
+        });
+
+        public ShortNameFactAttribute()
+        {
+            if (Why.Value is { } why) Skip = why;
+        }
+    }
+
+    private static (string Repo, string Key) Repository(TempFolder temp)
+    {
+        var repo = Path.Combine(temp.Path, "A repository with a long name");
+        Directory.CreateDirectory(Path.Combine(repo, ".git"));
+        Directory.CreateDirectory(Path.Combine(repo, "src"));
+        return (repo, EngineeringJournal.ProjectKey(repo));
+    }
+
+    // Each of these two is reported as not run, with the reason, where what it needs can't be had; neither passes without having tried.
+    [LinkFact]
+    public void A_repository_reached_through_a_link_is_the_same_journal()
+    {
+        using var temp = new TempFolder();
+        var (repo, key) = Repository(temp);
+        var link = Path.Combine(temp.Path, "link");
+        Assert.True(TryLink(link, repo));
+        Assert.Equal((key, key), (EngineeringJournal.ProjectKey(link), EngineeringJournal.ProjectKey(Path.Combine(link, "src"))));
+    }
+
+    [ShortNameFact]
+    public void A_repository_named_by_its_short_name_is_the_same_journal()
+    {
+        using var temp = new TempFolder();
+        var (repo, key) = Repository(temp);
+        Assert.Equal(key, EngineeringJournal.ProjectKey(ShortName(repo)!));
+    }
+
     /// <summary>A second way to <paramref name="target"/>: a junction on Windows (which any account can make), a symbolic link elsewhere. False when this account can't make one.</summary>
     private static int Run(string program, params string[] arguments)
     {
@@ -96,12 +148,6 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         Directory.CreateDirectory(Path.Combine(repo, "src"));
         var key = EngineeringJournal.ProjectKey(repo);
 
-        // Reached through a link.
-        var link = Path.Combine(temp.Path, "link");
-        var linked = TryLink(link, repo);
-        output.WriteLine(linked ? "a link to the repository was made and tried" : "no link that can be gone through could be made by this account on this system: not tried");
-        if (linked) Assert.Equal(key, EngineeringJournal.ProjectKey(link));
-
         // Reached by a drive letter that stands for it (subst), as a mapped drive does.
         using (var drive = TrySubst(repo, out var root))
         {
@@ -115,18 +161,8 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
 
         if (OperatingSystem.IsWindows())
         {
-            // The same folder by its device spelling, and by its short name where the volume keeps one.
+            // The same folder by its device spelling.
             Assert.Equal(key, EngineeringJournal.ProjectKey(@"\\?\" + repo));
-            output.WriteLine(@"the \\?\ spelling was tried");
-            var buffer = new StringBuilder(1024);
-            var n = GetShortPathNameW(repo, buffer, (uint)buffer.Capacity);
-            var brief = n > 0 && n < buffer.Capacity ? buffer.ToString() : repo;
-            if (!string.Equals(brief, repo, StringComparison.OrdinalIgnoreCase))
-            {
-                Assert.Equal(key, EngineeringJournal.ProjectKey(brief));
-                output.WriteLine("the short (8.3) name was tried");
-            }
-            else output.WriteLine("this volume keeps no short (8.3) names: not tried");
         }
 
         // A worktree of the repository is the same repository: the same remotes, the same pull requests, one journal.
@@ -440,20 +476,26 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
     ];
 
     [Fact]
-    public async Task A_save_waits_out_a_reader_that_has_the_files_open_for_a_moment()
+    public void A_save_waits_out_a_reader_that_has_the_files_open_for_a_moment()
     {
         using var temp = new TempFolder();
-        var journal = Open(temp);
+        var files = new SeamFiles();
+        var journal = Open(temp, files.Clock, files);
         Ok(journal.Cursor("page", 1, "first"));
         Ok(journal.Cursor("page", 2, "second"));   // now there is a copy before it too
 
-        // Another window is in the middle of reading both files, and is done a third of a second later.
+        // Another window is in the middle of reading both files, and is done when the save has waited three times. (The
+        // save's own waiting lets it go: no clock of the system's is raced.)
         var held = HeldAsAReaderHolds(journal);
-        var let = Task.Delay(300).ContinueWith(_ => { foreach (var h in held) h.Dispose(); });
+        files.OnSleep = f =>
+        {
+            if (f.Pauses == 3) foreach (var h in held) h.Dispose();
+        };
         var saved = journal.Cursor("page", 3, "third");
-        await let;
+        foreach (var h in held) h.Dispose();
 
         Ok(saved);
+        if (OperatingSystem.IsWindows()) Assert.Equal(3, files.Pauses);   // elsewhere an open file is in nobody's way, and nothing was waited for
         var view = Open(temp).Read();
         Assert.Equal((null, null, 3L, "third"), (view.Problem, view.State.Recovered, view.State.Cursor("page")!.Sequence, view.State.Cursor("page")!.Value));
         // The copy is the journal as it was before this save, whole, and nothing half written is left.
@@ -466,22 +508,21 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
     public void A_save_that_is_kept_out_all_along_says_so_after_a_while_and_leaves_the_journal_as_it_was()
     {
         using var temp = new TempFolder();
-        var journal = Open(temp);
+        var files = new SeamFiles();
+        var journal = Open(temp, files.Clock, files);
         Ok(journal.Cursor("page", 1, "first"));
         Ok(journal.Cursor("page", 2, "second"));
         var (before, copy) = (File.ReadAllBytes(journal.Path), File.ReadAllBytes(journal.Path + ".bak"));
 
         var held = HeldAsAReaderHolds(journal);
-        var started = Stopwatch.GetTimestamp();
         var refused = journal.Cursor("page", 3, "third");
-        var took = Stopwatch.GetElapsedTime(started);
         foreach (var h in held) h.Dispose();
 
-        // Not at the first refusal, and not for ever: it waited as long as a save waits (two seconds), and then said it wasn't saved.
+        // Not at the first refusal, and not for ever: it waited as long as a save waits (two seconds, by the pauses it asked for), and then said it wasn't saved.
         Assert.False(refused.Ok);
         Assert.Contains(refused.Code, new[] { JournalCode.Denied, JournalCode.NotSaved });
-        Assert.InRange(took, TimeSpan.FromSeconds(1.5), TimeSpan.FromSeconds(20));
-        output.WriteLine($"refused as {refused.Code} after {took.TotalMilliseconds:0} ms: {refused.Message}");
+        Assert.InRange(files.Slept, JournalFiles.Wait, JournalFiles.Wait + TimeSpan.FromMilliseconds(50));
+        output.WriteLine($"refused as {refused.Code} after {files.Slept.TotalMilliseconds:0} ms of waiting: {refused.Message}");
         // Neither file is changed, lost or half written, and the next save goes through.
         Assert.Equal(before, File.ReadAllBytes(journal.Path));
         Assert.Equal(copy, File.ReadAllBytes(journal.Path + ".bak"));
@@ -653,29 +694,48 @@ public class EngineeringJournalTempStoreReviewTests
         Assert.Equal(1, other.Sweep());
     }
 
-    [Fact]
-    public void A_store_reached_through_a_link_into_a_checkout_is_inside_it_and_the_store_knows_its_own_repository()
+    private static string Checkout(TempFolder temp)
     {
-        using var temp = new TempFolder();
         var checkout = Path.Combine(temp.Path, "repo");
         Directory.CreateDirectory(Path.Combine(checkout, ".git"));
         Directory.CreateDirectory(Path.Combine(checkout, "data"));
-        var clock = new JournalClock(T0);
+        return checkout;
+    }
 
-        // The data folder is a link that leads into the checkout (where this account can make one the system follows),
-        // or is under a drive letter that stands for the checkout: either way it is inside.
+    private static void IsInside(string dataFolder, string checkout)
+    {
+        var through = new EngineeringTempStore(dataFolder, new JournalClock(T0));
+        Assert.Contains("inside", Assert.Throws<InvalidOperationException>(() => through.Put("reply-draft", Words("x"), TimeSpan.FromMinutes(1), [checkout])).Message);
+        Assert.False(Directory.Exists(Path.Combine(checkout, "data", EngineeringTempStore.FolderName)));
+    }
+
+    // Reported as not run, with the reason, where no link can be made that the system goes through.
+    [LinkFact]
+    public void A_store_reached_through_a_link_into_a_checkout_is_inside_it()
+    {
+        using var temp = new TempFolder();
+        var checkout = Checkout(temp);
         var link = Path.Combine(temp.Path, "profile");
-        var ways = new List<string>();
-        if (EngineeringJournalReviewTests.TryLink(link, Path.Combine(checkout, "data"))) ways.Add(link);
+        Assert.True(EngineeringJournalReviewTests.TryLink(link, Path.Combine(checkout, "data")));
+        IsInside(link, checkout);
+    }
+
+    [SubstFact]
+    public void A_store_under_a_drive_letter_that_stands_for_a_checkout_is_inside_it()
+    {
+        using var temp = new TempFolder();
+        var checkout = Checkout(temp);
         using var drive = EngineeringJournalReviewTests.TrySubst(checkout, out var root);
-        if (drive != null) ways.Add(root + "data");
-        Assert.NotEmpty(ways);
-        foreach (var way in ways)
-        {
-            var through = new EngineeringTempStore(way, clock);
-            Assert.Contains("inside", Assert.Throws<InvalidOperationException>(() => through.Put("reply-draft", Words("x"), TimeSpan.FromMinutes(1), [checkout])).Message);
-            Assert.False(Directory.Exists(Path.Combine(checkout, "data", EngineeringTempStore.FolderName)));
-        }
+        Assert.True(drive != null, "subst needs no rights on Windows: a drive should have been had.");
+        IsInside(root + "data", checkout);
+    }
+
+    [Fact]
+    public void The_store_knows_its_own_repository_whatever_it_is_told()
+    {
+        using var temp = new TempFolder();
+        var checkout = Checkout(temp);
+        var clock = new JournalClock(T0);
 
         // Told which repository it serves, the store refuses by itself, whatever the caller passes; a folder inside the repository is as much inside.
         var knowing = new EngineeringTempStore(Path.Combine(checkout, "data"), clock, repository: Path.Combine(checkout, "data"));

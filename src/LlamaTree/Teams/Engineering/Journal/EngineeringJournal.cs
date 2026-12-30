@@ -37,6 +37,11 @@ internal sealed record JournalView(JournalState State, string? Problem = null, s
 /// <para>What is not kept: credentials, logs, bodies of anything. Ids, digests, states and short words only, each
 /// list with a limit.</para>
 /// </remarks>
+internal sealed class JournalUnavailableException(string why) : IOException(why)
+{
+    public string Code => JournalCode.Unavailable;
+}
+
 internal sealed class EngineeringJournal
 {
     /// <summary>The version of the journal's file. A file with a higher one is read by nobody older and written by nobody older.</summary>
@@ -97,6 +102,17 @@ internal sealed class EngineeringJournal
         if (OperatingSystem.IsWindows()) identity = identity.ToLowerInvariant();
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(identity)))[..24];
     }
+
+    private static readonly JournalAnswer NotYet = Refuse(JournalCode.Invalid, "Not written yet.");
+    public JournalAnswer Abandon(string operationId, string why, JournalWrite how) => NotYet;
+    public JournalAnswer ForgetRun(string runId, JournalWrite? how = null) => NotYet;
+    public JournalAnswer ClearForgotten(string kind, string why, JournalWrite how) => NotYet;
+    public static bool TryProjectKey(string repository, out string? key, out string? why)
+    {
+        (key, why) = (ProjectKey(repository), null);
+        return true;
+    }
+    public Task<T> OffThread<T>(Func<EngineeringJournal, T> work) => Task.Run(() => work(this));
 
     public string Folder => _folder;
     public string Path => System.IO.Path.Combine(_folder, FileName);
@@ -370,7 +386,7 @@ internal sealed class EngineeringJournal
     }
 
     /// <summary>Says the holder is alive. Refused (<see cref="JournalCode.LeaseLost"/>) when the lease is no longer its own.</summary>
-    public JournalAnswer Renew(JournalLease lease) => Change(new JournalWrite(Under: lease), "renew", null, state =>
+    public JournalAnswer Renew(JournalLease lease, string? watch = null) => Change(new JournalWrite(Under: lease), "renew", null, state =>
     {
         var kept = state.Lease(lease.Name)!;
         return To(state with { Leases = [.. state.Leases.Where(l => l.Name != lease.Name), kept with { Renewals = kept.Renewals + 1, RenewedAt = Now }] }, lease.Name, lease);
