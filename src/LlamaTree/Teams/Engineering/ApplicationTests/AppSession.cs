@@ -755,7 +755,11 @@ internal sealed partial class AppSession : IAsyncDisposable
     private bool begun, cleaned, abandoned, driven, exercised, joined, driverLeft, deaf, putAwayWhole, attended;
     private List<AppBuiltFile> above = [];
     private long sequence;
-    private int leftSteps, leftSeen;
+    private int leftSteps, leftSeen, drives;
+    /// <summary>The driver that was started, from the moment it was, and what ends when <see cref="DriveAsync"/> has returned: what putting the session away waits for.</summary>
+    private Task? driverTask;
+    private readonly TaskCompletionSource driveReturned = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private bool putAway;
     private string? empty;
     private List<(string Path, string Mode, string Blob)> committed = [];
     private Dictionary<string, string> committedLinks = new(StringComparer.Ordinal);
@@ -1791,6 +1795,13 @@ internal sealed partial class AppSession : IAsyncDisposable
     public async Task<AppSession> DriveAsync(Func<AppBound, CancellationToken, Task> driver, CancellationToken ct = default)
     {
         if (Ended || Stage != AppSessionStage.Ready) return this;
+        // One session is one go by one driver. A second asking while the first driver is at it is not run, and ends the session as refused: a go two drivers had a hand in is
+        // nobody's to vouch for. (After a go that ended, the stage is no longer "ready", and the asking changed nothing above.)
+        if (Interlocked.Exchange(ref drives, 1) != 0)
+        {
+            End(AppSessionOutcome.Refused, AppSessionReason.AlreadyDriven, "The session was asked to be driven while a driver was driving it. The second driver was not run, and the go is not vouched for: one session is one go by one driver.");
+            return this;
+        }
         var watch = Stopwatch.StartNew();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping.Token);
         var limit = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);   // disposed below only when the driver has ended: one left behind still reads it
@@ -1809,7 +1820,12 @@ internal sealed partial class AppSession : IAsyncDisposable
             driven = true;
             limit.CancelAfter(Limits.Interaction);
             var sinceDriven = Stopwatch.StartNew();
-            driving = Task.Run(() => driver(bound, limit.Token), CancellationToken.None);
+            // Started and kept in one step, under the lock a stop takes before it decides anything: a stop that came first starts no driver.
+            lock (gate)
+            {
+                if (deaf) { ended = true; throw new OperationCanceledException(); }
+                driverTask = driving = Task.Run(() => driver(bound, limit.Token), CancellationToken.None);
+            }
             var first = await Task.WhenAny(driving, app!.Exited, told.Task);
             var exited = first == app.Exited;
             if (first != driving)
@@ -1879,6 +1895,7 @@ internal sealed partial class AppSession : IAsyncDisposable
             else if (driving != null && !Left) ended = true;
             if (ended || !driven) limit.Dispose();
             Took("interactionMs", watch);
+            driveReturned.TrySetResult();
         }
         return this;
     }
@@ -1896,8 +1913,11 @@ internal sealed partial class AppSession : IAsyncDisposable
             if (driverLeft) return;
             (driverLeft, deaf) = (true, true);
         }
+        bool away;
+        lock (gate) away = putAway;
         AppSessions.Left[SessionId] = 0;
         _ = driving.ContinueWith(t => { _ = t.Exception; LeftStep(1); }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        if (away) LeftStep(2);   // put away already, by whoever did not wait: nothing is kept of the driver once it has ended
     }
 
     /// <summary>Whether the driver is told and believed nothing any more: it was left behind, or the session is being put away.</summary>
@@ -2037,13 +2057,20 @@ internal sealed partial class AppSession : IAsyncDisposable
         // A process being created this moment is kept before anything is looked for; after this nothing more is created.
         await acting.WaitAsync();
         acting.Release();
+        // A driver that was started is ended or marked as left behind before anything is decided about how the session was put away. Whoever drives is told to stop by
+        // the cancelling above and gives its driver the time for that; it is waited for that long and a little more. A driver still running then is marked here, by the
+        // one who stops, so that nothing below is decided as if there were none: the session, its scenario and its port are set aside.
+        if (Volatile.Read(ref drives) != 0 && !driveReturned.Task.IsCompleted) await Task.WhenAny(driveReturned.Task, Task.Delay(Limits.DriverStop + TimeSpan.FromSeconds(5)));
+        Task? pending;
+        lock (gate) (deaf, pending) = (true, driverTask);   // from here on no driver is started, and a driver's word changes nothing and is not taken
+        if (pending is { IsCompleted: false }) LeaveDriver(pending);
         host.StopTurn?.Invoke(this);
         await cleaning.WaitAsync();
         try
         {
             if (cleaned || abandoned) return this;
             cleaned = true;
-            lock (gate) deaf = true;   // from here on a driver's word changes nothing, and is not taken
+            lock (gate) deaf = true;
             var watch = Stopwatch.StartNew();
             TimeSpan Share(double of) => TimeSpan.FromTicks(Math.Max(TimeSpan.FromMilliseconds(50).Ticks, Math.Min((long)(Limits.Cleanup.Ticks * of), (Limits.Cleanup - watch.Elapsed).Ticks)));
             var processes = AppCleanup.NotRun;
@@ -2143,7 +2170,9 @@ internal sealed partial class AppSession : IAsyncDisposable
             Took("cleanupMs", watch);
         }
         finally { cleaning.Release(); }
-        if (driverLeft) LeftStep(2);
+        bool left;
+        lock (gate) (putAway, left) = (true, driverLeft);
+        if (left) LeftStep(2);
         return this;
     }
 
