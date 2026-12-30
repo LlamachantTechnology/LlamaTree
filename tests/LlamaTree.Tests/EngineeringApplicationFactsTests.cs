@@ -452,7 +452,7 @@ public class EngineeringApplicationFactsTests
     public void Evidence_made_here_says_not_there_as_evidence_that_is_read_does()
     {
         var e = FactFixtures.Evidence();
-        AppEvidence With(Func<AppAssertion, AppAssertion> change) => e with { Assertions = [.. e.Assertions.Select(a => a.Id == "json.code" ? change(a) : a)] };
+        AppEvidence With(Func<AppAssertion, AppAssertion> change) => e with { Says = [AppSays.Absent], Assertions = [.. e.Assertions.Select(a => a.Id == "json.code" ? change(a) : a)] };
 
         // Nothing says it unless it is said.
         Assert.All(e.Assertions, a => Assert.False(a.Absent));
@@ -471,6 +471,42 @@ public class EngineeringApplicationFactsTests
         Assert.NotNull(With(a => a with { Absent = true, Actual = "\"overlap\"" }).Problem);
         Assert.NotNull(With(a => a with { Absent = true, Outcome = AssertionOutcome.NotObserved }).Problem);
         Assert.Null(With(a => a with { Outcome = AssertionOutcome.NotObserved }).Problem);
+
+        // And only a driver that says it can tell says it; what a driver can say is a word that is known, once.
+        Assert.Empty(e.Says);
+        Assert.NotNull((absent with { Says = [] }).Problem);
+        Assert.Equal([AppSays.Absent], read.Says);
+        Assert.NotNull((e with { Says = ["truncated"] }).Problem);
+        Assert.NotNull((e with { Says = [AppSays.Absent, AppSays.Absent] }).Problem);
+        Assert.Null((e with { Says = [AppSays.Absent] }).Problem);
+        Assert.NotEqual(e.Fingerprint, (e with { Says = [AppSays.Absent] }).Fingerprint);
+        Assert.Equal([AppSays.Absent], AppSays.All);
+    }
+
+    [Fact]
+    public void Evidence_made_here_says_a_text_was_cut_as_evidence_that_is_read_does()
+    {
+        var e = FactFixtures.Evidence();
+        AppEvidence With(Func<AppAssertion, AppAssertion> change) => e with { Says = [AppSays.Absent], Assertions = [.. e.Assertions.Select(a => a.Id == "json.code" ? change(a) : a)] };
+        Assert.All(e.Assertions, a => Assert.Null(a.Cut));
+
+        var cut = With(a => a with { Actual = Canonical.Text(JsonValue.Create(Long[..3000])), Cut = new AppCut(5000, Sha(Long)) });
+        Assert.Null(cut.Problem);
+        var read = FactFixtures.Whole(AppEvidence.Read(cut.ToJson().ToJsonString())).Assertions.Single(a => a.Id == "json.code");
+        Assert.Equal((new AppCut(5000, Sha(Long)), Long[..3000]), (read.Cut, read.ActualText));
+        Assert.Equal(cut.Fingerprint, Fingerprint(cut.ToJson()));
+        Assert.Equal(Fingerprint(Cut(Long[..3000], Whole(5000, Sha(Long)), n => n["says"] = new JsonArray("absent"))), cut.Fingerprint);
+
+        // What is seen as anything but a text has no text, and nothing of it can have been cut.
+        Assert.Null(e.Assertions.Single(a => a.Id == "json.code").ActualText);
+        Assert.Null(e.Assertions.Single(a => a.Id == "status" && a.Step == "contained").ActualText);
+        Assert.NotNull(With(a => a with { Cut = new AppCut(5000, Sha(Long)) }).Problem);                                              // nothing seen
+        Assert.NotNull(With(a => a with { Actual = "201", Cut = new AppCut(5000, Sha(Long)) }).Problem);
+        Assert.NotNull(With(a => a with { Actual = "\"over\"", Cut = new AppCut(4, Sha(Long)) }).Problem);                            // no longer than its beginning
+        Assert.NotNull(With(a => a with { Actual = "\"over\"", Cut = new AppCut(5000, "sha256:abc") }).Problem);
+        Assert.NotNull(With(a => a with { Absent = true, Cut = new AppCut(5000, Sha(Long)) }).Problem);
+        Assert.NotNull(With(a => a with { Outcome = AssertionOutcome.NotObserved, Cut = new AppCut(5000, Sha(Long)) }).Problem);
+        Assert.Null(With(a => a with { Actual = "\"over\"", Cut = new AppCut(5, Sha("over!")) }).Problem);
     }
 
     [Fact]

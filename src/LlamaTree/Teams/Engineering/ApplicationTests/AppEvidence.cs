@@ -48,6 +48,30 @@ internal static class AppCleanup
     public static readonly IReadOnlyList<string> All = [Complete, Failed, Uncertain, NotRun];
 }
 
+/// <summary>
+/// What the driver that wrote a piece of evidence can say, beyond what every driver says. Evidence lists the words
+/// that hold for its driver (<see cref="AppEvidence.Says"/>); a word that isn't listed is something that driver
+/// can't say, so its silence about it says nothing.
+/// </summary>
+internal static class AppSays
+{
+    /// <summary>
+    /// It tells a field that is not there from one that is there and null, and says so of each thing it saw
+    /// (<see cref="AppAssertion.Absent"/>). From such a driver a null with no "absent" is a field that was there.
+    /// </summary>
+    public const string Absent = "absent";
+
+    public static readonly IReadOnlyList<string> All = [Absent];
+}
+
+/// <summary>
+/// That what is kept of a text that was seen is only its beginning, with what tells the whole apart: the text was
+/// too long to keep (<see cref="FactObject.MaxText"/>).
+/// </summary>
+/// <param name="Characters">How long the whole text was, in UTF-16 code units, as a .NET or JavaScript string counts them. More than the beginning that is kept.</param>
+/// <param name="Sha256">The SHA-256 of the whole text as the driver had it, in UTF-8, as "sha256:" and lowercase hex.</param>
+internal sealed record AppCut(long Characters, string Sha256);
+
 /// <summary>One thing a scenario expects, and what was seen for it.</summary>
 /// <param name="Step">The step it belongs to (<see cref="AppStep.Id"/>).</param>
 /// <param name="Id">Its name within the step ("status", "json.count").</param>
@@ -59,9 +83,29 @@ internal static class AppCleanup
 /// It was looked for and was not there: no such field, which is neither a field that is null nor not having looked.
 /// So it is said only of something looked at, with "null" as what was seen. Written as "absent": true and left out
 /// otherwise, so a record that doesn't say it is the record it was before this could be said; where it is said it is
-/// part of what the evidence says, and of its fingerprint.
+/// part of what the evidence says, and of its fingerprint. Only a driver that says it can tell says it
+/// (<see cref="AppSays.Absent"/> in <see cref="AppEvidence.Says"/>).
 /// </param>
-internal sealed record AppAssertion(string Step, string Id, int Ordinal, string Outcome, string Expected, string Actual, bool Absent = false);
+/// <param name="Cut">
+/// There when <paramref name="Actual"/> is only the beginning of a text that was too long to keep: how long the
+/// whole was and its digest. Only a text has a beginning, so it is said of a text that was seen and of nothing else,
+/// never of something not looked at or not there. Written as "cut": {"characters": N, "sha256": "sha256:…"} and left
+/// out otherwise; where it is said it is part of what the evidence says, and of its fingerprint. A text too long
+/// that isn't said to be cut is refused, as it was.
+/// </param>
+internal sealed record AppAssertion(string Step, string Id, int Ordinal, string Outcome, string Expected, string Actual, bool Absent = false, AppCut? Cut = null)
+{
+    /// <summary>The text <see cref="Actual"/> holds, when it is a text; null when it is anything else.</summary>
+    public string? ActualText
+    {
+        get
+        {
+            if (!Actual.StartsWith('"') || !Canonical.IsCanonical(Actual)) return null;
+            try { return JsonNode.Parse(Actual)?.GetValue<string>(); }
+            catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidOperationException or FormatException) { return null; }
+        }
+    }
+}
 
 /// <summary>What the host itself saw of what was run. Each is null where it wasn't seen, which is never taken for a match.</summary>
 /// <param name="Process">The identity of the process that answered (what it was started from and when), as a digest.</param>
@@ -119,13 +163,34 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         : Assertions.Any(a => a.Outcome == AssertionOutcome.NotObserved && a.Actual != "null") ? "Something that wasn't looked at has nothing that was seen for it."
         : Assertions.Any(a => a.Absent && a.Outcome == AssertionOutcome.NotObserved) ? "Something that wasn't looked at can't have been found not to be there."
         : Assertions.Any(a => a.Absent && a.Actual != "null") ? "Something that was not there has nothing that was seen for it."
+        : Says.FirstOrDefault(w => !AppSays.All.Contains(w)) is { } word ? $"\"{(word.Length > 80 ? word[..80] + "…" : word)}\" is not something this LlamaTree knows a driver to say."
+        : FactRules.Twice(Says, w => w) is { } again ? $"The driver is said twice to say \"{again}\"."
+        : !Says.Contains(AppSays.Absent) && Assertions.Any(a => a.Absent) ? "Something is said not to have been there by a driver that doesn't say it can tell that from null (\"says\" has no \"absent\")."
+        : Assertions.Any(a => a.Cut != null && (a.Outcome == AssertionOutcome.NotObserved || a.Absent)) ? "Something that wasn't looked at, or was not there, has nothing that was cut."
+        : Assertions.Any(a => a.Cut != null && a.ActualText == null) ? "Only a text is kept as its beginning: what was cut is seen as a text."
+        : Assertions.Any(a => a.Cut != null && a.Cut.Characters <= a.ActualText!.Length) ? "A text that was cut was longer than the beginning that is kept of it."
+        : Assertions.Any(a => a.Cut != null && !Canonical.IsDigest(a.Cut.Sha256)) ? "A text that was cut is named by the digest of the whole of it."
         : !AppCompletion.All.Contains(Completion) ? $"\"{Completion}\" is not a way a go ends."
         : !AppCleanup.All.Contains(Cleanup) ? $"\"{Cleanup}\" is not something that can be said of what was put away."
         : Artifacts.Any(a => !FactRules.Id(a.Id) || !Canonical.IsDigest(a.Digest)) || FactRules.Twice(Artifacts, a => a.Id) != null ? "Each thing kept beside it is named by an id, once, and the digest of its contents."
         : null;
 
+    /// <summary>
+    /// What the driver that wrote this can say, each an <see cref="AppSays"/>. A set. Empty for a driver that says
+    /// none of them, which is every record written before there were any: it is written as "says" only when there
+    /// is something in it, so such a record keeps the bytes and the fingerprint it had.
+    /// </summary>
+    public IReadOnlyList<string> Says { get; init; } = [];
+
     /// <summary>What it says, without when: every set in one order.</summary>
-    private JsonObject Said() => new()
+    private JsonObject Said()
+    {
+        var said = Written();
+        if (Says.Count > 0) said["says"] = new JsonArray([.. Says.Order(StringComparer.Ordinal).Select(w => (JsonNode)w)]);
+        return said;
+    }
+
+    private JsonObject Written() => new()
     {
         ["schema"] = Schema, ["evidenceId"] = EvidenceId, ["run"] = RunId, ["task"] = TaskId, ["attempt"] = AttemptId, ["invocation"] = InvocationId, ["purpose"] = Purpose,
         ["commit"] = Commit, ["tree"] = Tree, ["base"] = Base, ["target"] = Target, ["landingId"] = LandingId,
@@ -137,6 +202,7 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
             var seen = new JsonObject { ["step"] = a.Step, ["id"] = a.Id, ["ordinal"] = a.Ordinal, ["outcome"] = a.Outcome, ["expected"] = FactRules.Node(a.Expected), ["actual"] = FactRules.Node(a.Actual) };
             // Only where it is so: a record that doesn't say it keeps the bytes and the fingerprint it had.
             if (a.Absent) seen["absent"] = true;
+            if (a.Cut != null) seen["cut"] = new JsonObject { ["characters"] = a.Cut.Characters, ["sha256"] = a.Cut.Sha256 };
             return (JsonNode)seen;
         })]),
         ["completion"] = Completion, ["cleanup"] = Cleanup,
@@ -172,6 +238,15 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         return absent;
     }
 
+    /// <summary>What one thing seen says was cut: "cut", which may be left out (or null) and is otherwise an object with how long the whole was and its digest, and nothing else.</summary>
+    private static AppCut? WasCut(FactObject seen)
+    {
+        if (seen.ObjectIfAny("cut") is not { } cut) return null;
+        var whole = new AppCut(cut.Long("characters", 1), cut.Text("sha256"));
+        cut.Done();
+        return whole;
+    }
+
     /// <summary>The evidence kept as <paramref name="json"/>, or why it isn't read.</summary>
     public static FactRead<AppEvidence> Read(string? json) => FactObject.Read(json, "The application evidence", Schema, o =>
     {
@@ -182,13 +257,14 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         var seen = o.Object("observed");
         var observed = new AppObserved(seen.TextOrNull("process"), seen.TextOrNull("build"));
         seen.Done();
-        var assertions = o.List("assertions", a => new AppAssertion(a.Text("step"), a.Text("id"), a.Int("ordinal", int.MinValue), a.Text("outcome"), a.Json("expected"), a.Json("actual"), NotThere(a)));
+        var assertions = o.List("assertions", a => new AppAssertion(a.Text("step"), a.Text("id"), a.Int("ordinal", int.MinValue), a.Text("outcome"), a.Json("expected"), a.Json("actual"), Cut: WasCut(a), Absent: NotThere(a)));
         var (completion, cleanup) = (o.Text("completion"), o.Text("cleanup"));
         var artifacts = o.List("artifacts", a => new ArtifactRef(a.Text("id"), a.Text("digest")));
         var at = o.Time("observedAt");
+        var says = o.Texts("says", optional: true);
         o.Done();
         var evidence = new AppEvidence(id, run, task, attempt, invocation, purpose, commit, tree, @base, target, landing, scenario, scenarioVersion, spec, environment, profile, profileVersion, driver, driverVersion,
-            observed, assertions, completion, cleanup, artifacts, at);
+            observed, assertions, completion, cleanup, artifacts, at) { Says = says };
         return evidence.Problem is { } problem ? throw o.NotWhole(problem) : evidence;
     });
 }
