@@ -1206,4 +1206,53 @@ public class EngineeringJournalEighthReviewTests(ITestOutputHelper output)
             Assert.False(JournalSecrets.In($"-----BEGIN {label}-----"));
         }
     }
+
+    public static TheoryData<string, bool> Reviewed => new()
+    {
+        // Ordinary things a review says, which were taken for a secret and blanked.
+        { "https://github.com/acme/widgets/blob/3f786850e387550fdab836ed7e6dc881de23001b/src/LlamaTree/Teams/Engineering/PullRequests/PullRequestFeedbackReader.cs#L120-L134", false },
+        { "See https://github.com/acme/widgets/blob/3f786850e387550fdab836ed7e6dc881de23001b/src/LlamaTree/Teams/Engineering/Journal/EngineeringJournal.cs#L10 for where it goes wrong.", false },
+        { "See the cookie: it is set twice", false },
+        { "Set-Cookie: theme=dark; Path=/", false },
+        { "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl dev@example", false },
+        { "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7vbqajDhA1x2yAbCdEfGhIjKlMn+pQrStUvWx12Zz/0aB dev@example", false },
+        { "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N8 dev@example", false },
+        { "<script src=\"a.js\" integrity=\"sha512-z3PuS8y0a1b2C3d4E5f6G7h8I9j0KlMnOpQrStUvWxYzAbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIj==\"></script>", false },
+        { "integrity sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC", false },
+        { "{\"token\":\"expired\",\"signature\":\"verified\"}", false },
+        { "{\"author\":\"someone1234\",\"password\":null}", false },
+        { "password: required", false },
+        { "password: incorrect", false },
+        { "CI pass: everything", false },
+        { "token: expired", false },
+        { "password: correcthorsebatterystaple is what the comic says", false },     // the sentence goes on: stated
+        // What is still taken for one, as before.
+        { "dGhpcyBpcyBhIGxvbmcgYmFzZTY0IGxpbmUgYnkgaXRzZWxmIDEyMzQ1Njc4OTA", true },   // a long run of base64 by itself
+        { "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl", true },   // and one that says nothing of what it is
+        { "Cookie: session=abc123def456ghi789", true },
+        { "Set-Cookie: sid=0f1e2d3c4b5a69788796a5b4c3d2e1f0; HttpOnly", true },
+        // What was missed.
+        { "{\"password\":\"Sup3rS3cret!\",\"token\":\"abc123def456\"}", true },
+        { "{\"password\":null,\"token\":\"abc123def456\"}", true },
+        { "{ \"userPassword\" : \"correct horse\" }", true },
+        { "{'client_secret': 'q8Zr2LmX0pVt'}", true },
+        { "password: correcthorsebatterystaple", true },
+        { "pwd: correcthorsebatterystaple.", true },
+        { "gh\u0440_abcdefghijklmnopqrstuvwxyzABCDEFGHI", true },                      // a Cyrillic letter in a known beginning
+        { "ghp&lowbar;abcdefghijklmnopqrstuvwxyzABCDEFGHI", true },                     // a named entity
+        { "https%3A//deploy%3Ahunter2secret@example.com/hook", true },                  // encoded twice, decoded once by whoever asks
+        { "password%3Dhunter2a", true },
+        // Stated limits.
+        { "ghp_abcdefghijklmnopq\nrstuvwxyzABCDEFGHI", false },                         // a token cut in two by a line break
+        { "ghp&UnderBar2;abcdefghijklmnopqrstuvwxyzABCDEFGHI", false },                 // an entity that is not in the list
+        { "password%25253Dhunter2a", false },                                           // encoded more often than that
+    };
+
+    [Theory]
+    [MemberData(nameof(Reviewed))]
+    public void What_a_review_says_is_told_from_a_secret_in_the_texts_the_feedbacks_reader_gave(string text, bool secret)
+    {
+        Assert.Equal(secret, JournalSecrets.Kind(text, words: true) != null);
+        Assert.Equal(secret, JournalSecrets.InWords(text));
+    }
 }
