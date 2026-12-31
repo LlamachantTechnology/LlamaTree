@@ -194,7 +194,8 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
         f.Git(f.Owner, "config", "--file", f.Global, key, opposite);
 
         var every = await GitService.RunAsync(f.Owner, ["config", "--get", key], environment: PullRequestHeads.SafeEnvironment(f.Options));
-        Assert.True(every.Ok || value.Length == 0, every.Error);
+        // Set, and to this: a setting that is not there at all is no answer (git then says so by failing), also where what it is set to is nothing.
+        Assert.True(every.Ok, key + " is not set for the gits of the preparation: " + every.Error);
         Assert.Equal(value, every.Text.Trim());
 
         f.Git(f.Owner, "config", "--unset", key);
@@ -205,6 +206,7 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
         // A setting that names a program is one the person has to trust again before anything is sent; the push is then asked for.
         await f.TrustAsync();
         var push = await GitService.RunAsync(f.Owner, ["config", "--get", key], environment: (await asked.Publication.Permit.PushAsync())!.Started());
+        Assert.True(push.Ok, key + " is not set for the git that sends: " + push.Error);
         Assert.Equal(value, push.Text.Trim());
     }
 
@@ -639,12 +641,12 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
     }
 
     [Theory]
-    [InlineData("the candidate's ref is gone")]
-    [InlineData("the candidate's ref is at another commit")]
-    [InlineData("the repository's settings are others than were trusted")]
-    [InlineData("the candidate's bytes are others than its id says")]
-    [InlineData("the repository has only part of its history")]
-    public async Task No_push_is_given_where_the_repository_is_no_longer_what_the_permit_was_given_on(string what)
+    [InlineData("the candidate's ref is gone", "its ref is gone")]
+    [InlineData("the candidate's ref is at another commit", "another commit than the one that was permitted")]
+    [InlineData("the repository's settings are others than were trusted", "own settings")]
+    [InlineData("the candidate's bytes are others than its id says", "not what its id says")]
+    [InlineData("the repository has only part of its history", "only part of its history")]
+    public async Task No_push_is_given_where_the_repository_is_no_longer_what_the_permit_was_given_on(string what, string said)
     {
         var (permit, candidate, _) = await PermitAsync();
         var kept = CandidateBuilder.RefOf(Run, PullRequestRefs.CandidateName("c1"));
@@ -658,14 +660,37 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
                 Assert.NotNull(await RepoTrust.RefusalAsync(f.Owner, "send"));
                 break;
             case "the candidate's bytes are others than its id says":
+                // The same commit but for what it says of itself: built on the same commit, with the same files. Nothing but its bytes held to its id tells it apart.
                 var truly = System.Text.Encoding.ASCII.GetString(await RawAsync(f.Owner, "commit", candidate));
-                WriteLoose(f.Owner, candidate, "commit", System.Text.Encoding.ASCII.GetBytes(truly.Replace($"parent {f.H1}\n", $"parent {f.Local}\n")));
+                WriteLoose(f.Owner, candidate, "commit", System.Text.Encoding.ASCII.GetBytes(truly + "and a line nobody wrote\n"));
+                Assert.Contains("a line nobody wrote", f.Git(f.Owner, "cat-file", "commit", candidate));
                 break;
             case "the repository has only part of its history": File.WriteAllText(Path.Combine(f.Owner, ".git", "shallow"), f.H1 + "\n"); break;
             default: throw new ArgumentException(what);
         }
 
         Assert.Null(await permit.PushAsync());
+        // And why, each for its own reason.
+        Assert.Contains(said, permit.NotGiven);
+    }
+
+    [Fact]
+    public async Task Bytes_put_under_the_candidates_id_before_the_command_is_asked_for_give_no_command()
+    {
+        var pins = await PinsAsync("p1");
+        var candidate = f.CommitOn(f.Owner, f.H1, ("a.txt", "7\n"));
+        var asked = await AskAsync("c1", pins, candidate);
+        Assert.NotNull(asked.Publication.Permit);
+
+        // After the look and before the command is asked for: under the candidate's id, a commit built on the person's own unpublished commit.
+        var truly = System.Text.Encoding.ASCII.GetString(await RawAsync(f.Owner, "commit", candidate));
+        WriteLoose(f.Owner, candidate, "commit", System.Text.Encoding.ASCII.GetBytes(truly.Replace($"parent {f.H1}\n", $"parent {f.Local}\n")));
+        Assert.Equal($"{candidate} {f.Local}", f.Git(f.Owner, "rev-list", "--parents", "-n", "1", candidate, "--"));
+
+        // Here it is this code that refuses, not the repository sent to: there is no command to start.
+        Assert.Null(await asked.Publication.Permit.PushAsync());
+        Assert.Contains("not what its id says", asked.Publication.Permit.NotGiven);
+        Assert.Equal(f.H1, f.Git(f.Remote, "rev-parse", "refs/heads/fix"));
     }
 
     [Theory]

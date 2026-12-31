@@ -586,7 +586,7 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     }
 
     /// <summary>Removes a sending repository's folder, and only such a one: a folder named by 32 hexadecimal digits in a folder named "send". Whatever keeps it there is left to the next sweep.</summary>
-    private static void Remove(string folder)
+    internal static void Remove(string folder)
     {
         try
         {
@@ -624,7 +624,7 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     /// A bare repository of the app's own under the safe root, made as <see cref="SendingAsync"/> says. With
     /// <paramref name="objects"/> it reaches those object folders; with none (null) it reaches nothing: it holds
     /// only what is written into it (<see cref="TrueStore"/>). The folder all of them lie in is looked at for a
-    /// link before anything is done to it, and again after: an access list is never set through a link.
+    /// link before anything is done to it: an access list is never set through a link.
     /// </summary>
     private static async Task<(SendingRepository? Repository, string? Why)> OwnAsync(PullRequestHeadsOptions options, string format, IReadOnlyList<string>? objects, string No, CancellationToken ct)
     {
@@ -636,7 +636,6 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
             var maker = new JournalFiles();
             if (Linked(root)) return (null, No + ": its folder is a link.");
             maker.MakeFolder(root);
-            if (Linked(root)) return (null, No + ": its folder is a link.");
             foreach (var old in new DirectoryInfo(root).EnumerateDirectories().Where(d => d.CreationTimeUtc < DateTime.UtcNow.AddDays(-1)).Take(20)) Remove(old.FullName);
             folder = Path.Combine(root, Guid.NewGuid().ToString("N"));
             maker.MakeFolder(folder);
@@ -857,7 +856,7 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     /// prepared from such a repository, and the person is told which file says so and how to make the repository
     /// whole. A borrowed folder that borrows again is refused the same way. Never said: a path.
     /// </summary>
-    private static async Task<(string? Format, IReadOnlyList<string>? Objects, string? Why)> ObjectsAsync(PullRequestHeadsOptions options, string repo, CancellationToken ct)
+    internal static async Task<(string? Format, IReadOnlyList<string>? Objects, string? Why)> ObjectsAsync(PullRequestHeadsOptions options, string repo, CancellationToken ct)
     {
         var asked = await GitAsync(options, repo, ["rev-parse", "--show-object-format", "--path-format=absolute", "--git-common-dir", "--git-path", "objects"], ct);
         if (!asked.Ok || asked.Text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is not [var format, var common, var own])

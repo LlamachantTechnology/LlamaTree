@@ -200,6 +200,11 @@ internal sealed class MaySend
         if (moved != null) return No(moved);
         if (!StillGood()) return No(Late);
 
+        // Where the person's repository keeps its objects is asked again: the push reads them from the folders that were looked at, and a folder it borrows from since (which git would follow from there) was not.
+        var (formatNow, objectsNow, borrows) = await PullRequestHeads.ObjectsAsync(options, target.Repository, ct);
+        if (objectsNow == null) return No(borrows ?? "Where this repository keeps its objects can't be said now, so nothing is sent.");
+        if (formatNow != target.Format || !objectsNow.SequenceEqual(target.Objects, StringComparer.Ordinal))
+            return No("This repository keeps its objects in other folders than when the permit was given (objects/info/alternates in its git folder was changed), so nothing is sent from it. Observe the pull request again and ask for a permit again.");
         var (host, unmade) = await PullRequestHeads.SendingAsync(options, target.Format, target.Objects, ct);
         if (host == null) return No(unmade ?? "A repository to start the push in couldn't be made.");
         try
@@ -214,19 +219,15 @@ internal sealed class MaySend
             {
                 ["GIT_SSL_NO_VERIFY"] = null, ["GIT_PUSH_OPTION_COUNT"] = null, ["GIT_DIR"] = host.Folder.Replace('\\', '/'),
             };
-            // The candidate is reached from there, and git there still turns the stand-in into the address and nothing else (the person's own settings are read, and may have changed since the look).
-            if (await PullRequestHeads.GitAsync(options, host.Folder, [.. host.Named, "cat-file", "-e", Commit + "^{commit}"], ct) is { Ok: false })
-            {
-                host.Dispose();
-                return No("The candidate can't be read from the repository the push is started in, so nothing is sent.");
-            }
+            // Git there still turns the stand-in into the address and nothing else (the person's own settings are read, and may have changed since the look).
+            // (That the candidate is read from there is not asked on its own: it was just read from the same folders, and a push of a commit that can't be read sends nothing.)
             if (await PullRequestHeads.StandsAsync(options, host.Folder, target.Settings, target.Stand, target.Address, ct, host.Named) is { } not)
             {
                 host.Dispose();
                 return No("The push can no longer be pinned to its address: " + not);
             }
             return new PushCommand([
-                "push", "--porcelain", "--no-verify", "--no-follow-tags", "--no-tags", "--recurse-submodules=no", "--no-signed",
+                "push", "--porcelain", "--no-verify", "--no-follow-tags", "--recurse-submodules=no", "--no-signed",
                 $"--force-with-lease={Branch}:{ExpectedOld}", "--end-of-options", target.Stand, $"{Commit}:{Branch}",
             ], environment, host.Folder, host);
         }

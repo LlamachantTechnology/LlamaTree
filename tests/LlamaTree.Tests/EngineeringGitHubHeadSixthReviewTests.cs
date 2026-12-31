@@ -813,8 +813,8 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
             var denied = false;
             try { _ = Directory.EnumerateFileSystemEntries(closed).Any(); }
             catch (UnauthorizedAccessException) { denied = true; }
-            // An account that may read whatever is denied (root) can't show this: then there is nothing to see here.
-            if (!denied) return;
+            // An account that may read whatever is denied to it can't show this, and saying nothing would look like a pass: it is said.
+            Assert.True(denied, "This account may list a folder that listing was denied for (an administrator's or root's account): what this test is for can't be shown under it. Run the tests as an ordinary account.");
 
             var written = await PullRequestCombinations.WriteOutAsync(f.Options, f.Owner, f.H1, closed);
 
