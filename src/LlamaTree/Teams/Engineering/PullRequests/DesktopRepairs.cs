@@ -45,12 +45,20 @@ internal sealed partial class DesktopPull
         return new(b.Link, s, decision, sorted, null, request.Policy, 1, request.Files);
     }
 
+    internal static CheckProfile ReproductionProfile(EngineeringRun parent, RepairAllowance allowance, string? reserved = null)
+    {
+        // Like RepairStart, charge a fresh child once. Checking the same child again
+        // must still work after the last allowed attempt was reserved.
+        RepairOrder.CheckBudget(parent, allowance, reserved);
+        if (parent.Checks is not [var profile]) throw new ArgumentException("Choose a run with one approved check profile.");
+        return profile;
+    }
+
     private async Task<LocalRepair> Reproduce(PrBinding b, Request request, int attempt, CancellationToken ct,
         EngineeringRun? original = null)
     {
         var parent = original ?? Run;
-        RepairOrder.CheckBudget(parent, request.Limit);
-        if (parent.Checks is not [var profile]) throw new ArgumentException("Choose a run with one approved check profile.");
+        var profile = ReproductionProfile(parent, request.Limit, original == null ? null : Run.Repair!.Intent.IntentId);
         var (snapshot, _, decision) = await Fresh(b, ct);
         var match = Check(decision, request.Name, request.Producer);
         if (Grade(match.State, decision.State) != HostedFact.Failing || snapshot.Head != b.Head || snapshot.Base != b.Base ||
