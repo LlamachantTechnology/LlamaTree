@@ -448,6 +448,8 @@ internal sealed class AppRunRecord
 /// <param name="Reference">What the run is told (<see cref="ApproveScenario"/>).</param>
 internal sealed record AppApproved(AppKept Kept, IReadOnlyList<AppChange> Changes, ScenarioRef Reference)
 {
+    /// <summary>What whoever approved or defined it is told of what it runs with, as <see cref="AppPreview.Notes"/> says it to whoever is shown the change: a line for each program of the profile that the command rules know nothing of.</summary>
+    public IReadOnlyList<string> Notes { get; init; } = [];
     /// <summary>The revision the run is told the approval was made on (<see cref="ApproveScenario.ExpectedRevision"/>): the one the approver read.</summary>
     public int Revision => Kept.Revision;
     /// <summary>What the run's side keeps with the approval, under <see cref="AppRunRecord.Key"/>: the identity it was approved with.</summary>
@@ -971,7 +973,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     private static AppOutcome<T> No<T>(string code, string why) where T : class => AppOutcome<T>.No(code, why);
 
     /// <summary>Why nothing is read from or written to this store at all; null when it is where it may be and of a collection there is.</summary>
-    private AppRefusal? Unusable() => Unplaced() ?? (Other() is { } other ? new AppRefusal(AppRefused.NotAllowed, Foreign(other)) : null);
+    private AppRefusal? Unusable() => Unplaced() ?? (Other() is not { } other ? null
+        : other.Says == HeldWord ? new AppRefusal(AppRefused.Busy, $"The file that says which run these scenarios are of ({OfFile}, or the run's own file beside the folder) could not be read: something else has it open. Nothing was read or changed, and nothing is concluded from it: try again.")
+        : new AppRefusal(AppRefused.NotAllowed, Foreign(other)));
 
     /// <summary>As <see cref="Unusable"/>, without asking the folder which run it is of: what is wrong with the store as it was made.</summary>
     private AppRefusal? Unplaced() =>
@@ -994,8 +998,13 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
             using var read = JsonDocument.Parse(bytes.AsMemory(bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0));
             return read.RootElement.ValueKind == JsonValueKind.Object && read.RootElement.TryGetProperty(member, out var said) && said.ValueKind == JsonValueKind.String ? (1, said.GetString()) : (0, null);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or NotSupportedException) { return (0, null); }
+        // Held by something else, or not this account's to read: that is no damage, and nothing is concluded from it (State 2).
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return (2, null); }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or NotSupportedException) { return (0, null); }
     }
+
+    /// <summary>What <see cref="Other"/> answers where the folder's word, or the run's own file, is there and could not be read now: busy, and nothing against anyone.</summary>
+    private const string HeldWord = "\u0000held";
 
     /// <summary>Whether the folder holds anything a store keeps: anything at all but the file it is locked by and what a write left unfinished.</summary>
     private bool Holds()
@@ -1020,7 +1029,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
     {
         var of = Said(Path.Combine(Root, OfFile), "run");
         if (of.State == 1) return of.Text == run ? null : ("they are of another run", false);
+        if (of.State == 2) return (HeldWord, false);
         var own = Said(Path.Combine(runFolder, "run.json"), "runId");
+        if (own.State == 2) return (HeldWord, false);
         if (own.State == 1 && own.Text != run) return ("it is the folder of another run", false);
         if (of.State == 0) return ("nothing that can be read of which run they are of", true);
         return own.State == 1 || !Holds() ? null : ("nothing of which run they are of", true);
@@ -1083,6 +1094,9 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
         {
             var path = Path.Combine(Root, OfFile);
             var (of, own) = (Said(path, "run"), Said(Path.Combine(runFolder, "run.json"), "runId"));
+            // A word that is only held is not a damaged word: it is not moved out of the way, and nothing is written beside it.
+            if (of.State == 2 || own.State == 2)
+                return No<string>(AppRefused.Busy, $"The file that says which run these scenarios are of ({OfFile}, or the run's own file beside the folder) could not be read: something else has it open. Nothing was changed: try again.");
             if (of.State == 1) return of.Text == run ? new AppOutcome<string>(run) : No<string>(AppRefused.NotAllowed, Foreign(("they are of another run", false)) + " Nothing was changed.");
             if (own.State == 1 && own.Text != run) return No<string>(AppRefused.NotAllowed, Foreign(("it is the folder of another run", false)) + " Nothing was changed.");
             if (own.State != 1 && by.Role != AppActorRole.Owner && Holds())
@@ -1114,6 +1128,10 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
             return No<T>(AppRefused.Busy, $"A file or folder of this run's scenarios could not be read, moved or written: something else has it open, or it is not this account's to change ({AppText.Shown(ex.Message, 300)}). Nothing was destroyed, and what was asked was not finished: try again, and bring the store back in step (reconcile) before anything is run.");
+        }
+        catch (NullReferenceException)
+        {
+            return No<T>(FactProblem.Invalid, "Something a call of the store has to be given was not given: a name, the trusted profiles, a reading of the run, or who is asking. Nothing was changed.");
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException or ArgumentException or NotSupportedException)
         {
@@ -1264,7 +1282,7 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
         AppOutcome<AppKept> Changed(string why) => No<AppKept>(AppRefused.ChangedSinceKept, $"Version {version} of {id} is not as it was kept: {why} It is not used, and no earlier version is used in its place.");
         string? scenario, kept;
         try { (scenario, kept) = (Text(Path.Combine(folder, ScenarioFile)), Text(Path.Combine(folder, KeptFile))); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return No<AppKept>(AppRefused.Unreadable, $"Version {version} of {id} can't be read: {ex.Message}"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return No<AppKept>(AppRefused.Busy, $"Version {version} of {id} could not be read now: something else has a file of it open, or it is not this account's to read ({AppText.Shown(ex.Message, 300)}). Nothing is concluded from that: try again."); }
         if (scenario == null || kept == null) return Changed("a file of it is gone.");
         var read = AppActions.Read(scenario);
         if (read.Value is not { } spec) return Changed(read.Why!);
@@ -1487,7 +1505,7 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
         if (id.Length != 32 || id.AsSpan().IndexOfAnyExcept("0123456789abcdef") >= 0 || !Directory.Exists(folder)) return No<AppProposal>(AppRefused.UnknownProposal, "No such change is waiting to be approved.");
         string? scenario, written;
         try { (scenario, written) = (Text(Path.Combine(folder, ScenarioFile)), Text(Path.Combine(folder, ProposalFile))); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return No<AppProposal>(AppRefused.Unreadable, $"The proposed change can't be read: {AppText.Shown(ex.Message, 300)}"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return No<AppProposal>(AppRefused.Busy, $"The proposed change could not be read now: something else has a file of it open ({AppText.Shown(ex.Message, 300)}). Nothing was changed: try again."); }
         var read = AppActions.Read(scenario);
         if (read.Value is not { } spec) return No<AppProposal>(AppRefused.ChangedSinceKept, $"The proposed change is not as it was kept: {read.Why}");
         var proposal = FactObject.Read(written, "The proposed change", Schema, o =>
@@ -1798,13 +1816,13 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
             foreach (var other in Waiting().Where(w => w.Approving != null && w.Spec.Id == p.Spec.Id))
             {
                 if (other.Id == p.Id && Intent(p).Value is { } given && given.Spec.Authority!.Approval == approval && given.ApprovedBy == by.Who && given.Identity == next.Identity)
-                    return new AppOutcome<AppApproved>(new AppApproved(given, changes, reference));
+                    return new AppOutcome<AppApproved>(new AppApproved(given, changes, reference) { Notes = next.Unruled });
                 return No<AppApproved>(AppRefused.ApprovalPending, $"An approval of {p.Spec.Id} was given and is waiting for the run to record it. It is completed, or abandoned, before another is given.");
             }
             var kept = new AppKept(collection, approved, next.Environment, next.Identity, p.Base, p.Reason, p.Id, p.By, by.Who, stage, _time.GetUtcNow().UtcDateTime, p.Example, less, record.Revision, by.Role == AppActorRole.Owner ? by.Surface : null);
             Remove(Path.Combine(ProposalFolder(p.Id), ApprovedFolder));   // what a changed or broken earlier approval left
             Keep(Path.Combine(ProposalFolder(p.Id), ApprovedFolder), (ScenarioFile, approved.ToJson()), (KeptFile, Envelope(kept)));
-            return new AppOutcome<AppApproved>(new AppApproved(kept, changes, reference));
+            return new AppOutcome<AppApproved>(new AppApproved(kept, changes, reference) { Notes = next.Unruled });
         });
     }
 
@@ -1991,6 +2009,7 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
             // older than it, for ever. The person, from the window, says this reading is the run's, and the note is set to it. Nothing done below destroys anything.
             if (by.Role != AppActorRole.Owner && Stale(record) is { } stale) return AppOutcome<AppReconciled>.No(stale);
             See(record.Revision, whatever: by.Role == AppActorRole.Owner);
+            var unread = new List<string>();
             var (completed, dropped, aside, missing, restored, waiting, ages) = (new List<AppKept>(), new List<string>(), new List<AppSetAside>(), new List<ScenarioRef>(), new List<AppKept>(), new List<string>(), new List<AppWaiting>());
             var mine = record.Approved.Where(r => AppCollection.Of(r.Id) == collection).ToList();
             // What was put among the versions and the run never approved goes first, newest first: nothing is completed on top of it.
@@ -2015,7 +2034,11 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
                     }
                     // And what stands under a number the run recorded with other content, another approval or another identity: it is not what the run approved either.
                     var there = Open(folder, id, version);
-                    if (there.Code == AppRefused.Unreadable) continue;
+                    if (there.Code is AppRefused.Unreadable or AppRefused.Busy)
+                    {
+                        if (there.Code == AppRefused.Busy) unread.Add($"version {version} of {id}");
+                        continue;
+                    }
                     if (there.Value is not { } kept || record.Version(id, version) is { } was && !Is(kept, was, record))
                         aside.Add(SetAside(id, version, folder, V(version), $"What the store holds as version {version} of {id} is not what this run approved under that number."));
                 }
@@ -2066,8 +2089,15 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
             foreach (var p in Waiting().ToList())
                 if (Chain(p.Spec.Id).Value is { } versions && versions.Any(v => v.Proposal == p.Id)) Remove(ProposalFolder(p.Id));
             foreach (var recorded in mine.OrderBy(r => r.Id, StringComparer.Ordinal))
-                if (Recorded(recorded, record).Value == null) missing.Add(recorded);
-            return new AppOutcome<AppReconciled>(new AppReconciled(completed, dropped, aside, missing) { Restored = restored, Waiting = waiting, Held = ages });
+                switch (Recorded(recorded, record))
+                {
+                    // A read that failed because something holds the file says nothing of whether the version is there.
+                    case { Value: null, Code: AppRefused.Busy }: unread.Add($"version {recorded.Version} of {recorded.Id}"); break;
+                    case { Value: null }: missing.Add(recorded); break;
+                }
+            var done = new AppReconciled(completed, dropped, aside, missing) { Restored = restored, Waiting = waiting, Held = ages };
+            return unread.Count == 0 ? new AppOutcome<AppReconciled>(done)
+                : new AppOutcome<AppReconciled>(done, AppRefused.Busy, $"Not everything could be looked at: {string.Join(", ", unread.Distinct(StringComparer.Ordinal).Take(10))} could not be read now (something else has a file of it open). Nothing of it was set aside or called missing; what could be done was done. Bring the store in step again.");
         });
     }
 

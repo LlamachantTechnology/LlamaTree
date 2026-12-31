@@ -1120,11 +1120,21 @@ internal static class AppActions
         // Everything a scenario expects is reported under a name of its own, and a record of what was seen holds such a name to MaxExpectedId characters.
         if (Named(spec).FirstOrDefault(x => x.Id.Length > MaxExpectedId) is { } longer)
             return new AppRefusal(AppRefused.InvalidExpectation, $"Step \"{longer.Step}\": \"{longer.Id[..60]}…\" is {longer.Id.Length.ToString(CultureInfo.InvariantCulture)} characters, and what a step expects is reported under a name of at most {MaxExpectedId} (\"json.\" and the field, \"header.\" and the header, \"capture.\" and the name, \"value.\" and the id). Name the field more shortly, or expect the object above it.");
+        // And a record of what was seen lists no more than MaxExpected things: a scenario that expects more could be driven and never be read back.
+        if (Named(spec).Count is > MaxExpected and var count)
+            return new AppRefusal(AppRefused.InvalidExpectation, $"The scenario expects {count.ToString(CultureInfo.InvariantCulture)} things in all (each status, header, field, value kept, and thing looked for is one), and a record of what was seen lists at most {MaxExpected}: what it saw could never be read. Expect fewer things, or make two scenarios of it.");
         return null;
     }
 
     /// <summary>The longest name something a step expects is reported under (<see cref="Expected"/>): what a record of what was seen holds the name of an assertion to.</summary>
     public const int MaxExpectedId = 200;
+
+    /// <summary>
+    /// How many things a scenario may expect in all (<see cref="Expected"/>): as many as a record of what was seen
+    /// lists, which is as long as any list of a record (<see cref="FactObject.MaxItems"/>). Said here, in one
+    /// place, until the evidence record names its own limits; then it is that number.
+    /// </summary>
+    public const int MaxExpected = FactObject.MaxItems;
 
     /// <summary>
     /// Every text a scenario's steps hold, with where it stands ("steps.ID.body.name", "steps.ID.expect.json.code"):
