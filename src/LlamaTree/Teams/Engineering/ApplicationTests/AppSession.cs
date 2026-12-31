@@ -1037,7 +1037,11 @@ internal sealed partial class AppSession : IAsyncDisposable
     /// <summary>
     /// What one of them holds, as it is compared. A file: the digest of all of it, whatever its size up to <see cref="HeldAboveBytes"/>; a larger one is not held, and
     /// says so ("notHeld:tooLarge"), never taken for the same by its size and time. A folder (node_modules, .cargo): the digest of a listing of everything in it,
-    /// each by its path, its size and when it was last written, links not followed, up to <see cref="HeldAboveEntries"/> entries ("listing:…"); what a file in it
+    /// links not followed, up to <see cref="HeldAboveEntries"/> entries ("listing:…"): a file by its path, its size and when it was last written, a folder by its
+    /// path alone, a link by its path and where it leads. A folder's own time is left out because looking changes it (the system brings up to date what a folder
+    /// shows of the folders in it when one of them is let go of, and a listing opens each), so that a listing never changes what the next one holds. What goes
+    /// unseen by that: a folder's time set to another by hand, and a file put in a folder and taken out again between two looks; neither leaves anything
+    /// there to be read. Every file that is added, removed, renamed, of another size or written at another time is still seen. What a file in it
     /// holds is not read, so a file changed with its size and time kept is not seen. A folder with more is not held ("notHeld:tooMany"), and one that can't be
     /// listed neither ("notHeld:unlisted"). What can't be read is "unread".
     /// </summary>
@@ -1057,7 +1061,10 @@ internal sealed partial class AppSession : IAsyncDisposable
                         {
                             if (lines.Count >= HeldAboveEntries) return "notHeld:tooMany";
                             var link = entry.Attributes.HasFlag(FileAttributes.ReparsePoint) || entry.LinkTarget != null;
-                            lines.Add($"{Path.GetRelativePath(path, entry.FullName).Replace('\\', '/')}|{(link ? "link" : entry is FileInfo file ? file.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) : "folder")}|{entry.LastWriteTimeUtc.Ticks}");
+                            // A folder's line holds no time, and a link's none either: what a folder shows of when the folders in it were written is brought up to date by the system
+                            // when one of them is let go of, and this listing opens each. With the time in the line, one listing changed what the next one held.
+                            var held = link ? "link|" + entry.LinkTarget : entry is FileInfo file ? $"{file.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)}|{file.LastWriteTimeUtc.Ticks}" : "folder";
+                            lines.Add($"{Path.GetRelativePath(path, entry.FullName).Replace('\\', '/')}|{held}");
                             if (entry is DirectoryInfo && !link) open.Push(entry.FullName);
                         }
                 }
@@ -1917,6 +1924,14 @@ internal sealed partial class AppSession : IAsyncDisposable
     /// </summary>
     public async Task<AppSession> DriveAsync(Func<AppBound, CancellationToken, Task> driver, CancellationToken ct = default)
     {
+        // Asked again once a driver was started, while it drives or after its go ended, and before the session is put away: the second driver is not run, and the session
+        // ends as refused by a word of its own. Whoever asked is not left with "ok" for a driver that never ran, and a go its asker took for another's is not vouched for.
+        // (A session that was put away answers nothing more: what it reported stands.)
+        if (Volatile.Read(ref drives) != 0 && Stage is AppSessionStage.Ready or AppSessionStage.Exercised)
+        {
+            End(AppSessionOutcome.Refused, AppSessionReason.AlreadyDriven, "The session was asked to be driven again, while a driver was driving it or after its go had ended. The second driver was not run, and the go is not vouched for: one session is one go by one driver.");
+            return this;
+        }
         if (Ended || Stage != AppSessionStage.Ready) return this;
         // One session is one go by one driver. A second asking while the first driver is at it is not run, and ends the session as refused: a go two drivers had a hand in is
         // nobody's to vouch for. (After a go that ended, the stage is no longer "ready", and the asking changed nothing above.)
@@ -2141,7 +2156,7 @@ internal sealed partial class AppSession : IAsyncDisposable
         foreach (var held in above)
             all.Add(held.Digest == NotListedAbove ? $"{held.Path}, a folder above the sessions' folder, can't be listed: it was asked for each name a builder reads by itself, and a name that only begins as one of them was not found if it is there."
                 : held.Digest.StartsWith("notHeld:", StringComparison.Ordinal) ? $"{held.Path} stands in a folder above the sessions' folder and is read by the build or the application by itself. It is not in the commit, nobody approved it for this run, and it is NOT HELD ({held.Digest}: {(held.Digest.EndsWith("tooLarge", StringComparison.Ordinal) ? $"a file of more than {HeldAboveBytes >> 20} MiB" : held.Digest.EndsWith("tooMany", StringComparison.Ordinal) ? $"a folder with more than {HeldAboveEntries:N0} entries" : "a folder that can't be listed")}): whether it changed while the session ran was not looked at."
-                : held.Digest.StartsWith("listing:", StringComparison.Ordinal) ? $"{held.Path}, a folder, stands in a folder above the sessions' folder and is read by the build or the application by itself. It is not in the commit and nobody approved it for this run: it is held by a listing of what is in it (each path, size and time of writing, {held.Digest}), which {again}. What its files hold was not read."
+                : held.Digest.StartsWith("listing:", StringComparison.Ordinal) ? $"{held.Path}, a folder, stands in a folder above the sessions' folder and is read by the build or the application by itself. It is not in the commit and nobody approved it for this run: it is held by a listing of what is in it (each file by its path, size and time of writing, each folder by its path, {held.Digest}), which {again}. What its files hold was not read."
                 : $"{held.Path} stands in a folder above the sessions' folder and is read by the build or the application by itself. It is not in the commit and nobody approved it for this run: it was there as the session began ({held.Digest}) and {again}.");
         if (launched != null && readiness?.WorkingFolder is null or "notObservable")
             all.Add("The application's working folder is not seen on this system after the start: it was started in the copy, and whether it stayed there was not looked at. "
