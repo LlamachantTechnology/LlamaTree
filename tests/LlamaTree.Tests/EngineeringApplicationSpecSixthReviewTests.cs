@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using LlamaTree.Teams.Engineering;
 using LlamaTree.Teams.Engineering.ApplicationTests;
+using LlamaTree.Teams.Engineering.Facts;
 using LlamaTree.Teams.Engineering.Journal;
 using static LlamaTree.Tests.AppSpecs;
 
@@ -647,6 +648,130 @@ public class EngineeringApplicationSpecSixthReviewTests
         var window = Window();
         Step(window, 1)["expect"]!["values"]![new string('c', 195)] = "x";
         Assert.Equal(AppRefused.InvalidExpectation, Code(window));
+    }
+
+    // ---------------------------------------------------------------- the ninth reading
+
+    [Fact]
+    public void Nothing_that_was_not_given_makes_a_call_throw_it_is_refused_with_a_code_and_words()
+    {
+        using var place = new Place();
+        var (store, trusted) = (place.Store(), Trusted());
+        var first = Defined(store, place.Run).Kept;
+        var change = Ok(store.Propose(Writer, Booking(n => n["version"] = 2), "Two.", first.Spec.Digest, record: place.Run.Now));
+        Assert.Equal(FactProblem.Invalid, Refused(store.Use(Host, null!, trusted, place.Run.Now)));
+        Assert.Equal(FactProblem.Invalid, Refused(store.Use(Host, Name, null!, place.Run.Now)));
+        Assert.Equal(FactProblem.Invalid, Refused(store.Diff(Owner, change.Id, null!, place.Run.Now)));
+        Assert.Equal(FactProblem.Invalid, Refused(store.Approve(Owner, change.Id, "sha256:" + new string('0', 64), "approval-2", null!, place.Run.Now)));
+        Assert.Equal(FactProblem.Invalid, Refused(store.Define(Owner, Booking(n => n["id"] = "booking.other"), "approval-3", null!, place.Run.Now)));
+        Assert.Contains("trusted profiles", store.Use(Host, Name, null!, place.Run.Now).Why);
+        Assert.NotNull(store.Read(Owner, null!).Code);
+        Assert.NotNull(store.Diff(Owner, null!, trusted, place.Run.Now).Code);
+        Assert.NotNull(store.Reject(Owner, null!).Code);
+        // Nothing was left of the definition that was refused.
+        Assert.Equal(change.Id, Assert.Single(store.Proposals(Owner)).Id);
+    }
+
+    [Fact]
+    public void A_file_that_something_else_holds_is_busy_everywhere_and_nothing_is_moved_aside_or_called_missing_for_it()
+    {
+        // The folder's word held by another program that shares nothing: every call is busy, the word is not taken for damaged, and nothing is moved.
+        using (var place = new Place())
+        {
+            var (store, trusted) = (place.Store(), Trusted());
+            Defined(store, place.Run);
+            var before = place.Everything();
+            using (new FileStream(place.Of, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.Equal(AppRefused.Busy, Refused(store.Use(Host, Name, trusted, place.Run.Now)));
+                Assert.Equal(AppRefused.Busy, Refused(store.Read(Owner, Name)));
+                Assert.Equal(AppRefused.Busy, Refused(store.Reconcile(Host, place.Run.Now)));
+                Assert.Equal(AppRefused.Busy, Refused(store.Propose(Writer, Booking(n => n["version"] = 2), "Two.", null, record: place.Run.Now)));
+                Assert.Equal(AppRefused.Busy, (string?)Get(Call(store, "Begin", Owner, place.Run.Now), "Code"));
+                Assert.Equal(AppRefused.Busy, (string?)Get(Call(store, "Begin", Host, place.Run.Now), "Code"));
+                Assert.Empty(Directory.GetFiles(place.Root, "of.damaged.*"));
+            }
+            Assert.Equal(before, place.Everything());
+            Assert.Equal(1, Ok(store.Use(Host, Name, trusted, place.Run.Now)).Spec.Version);
+        }
+        // A file of an approved version held: reading it is busy, not unreadable; bringing the store in step sets nothing aside and calls nothing missing, and says it could not look.
+        foreach (var held in new[] { AppScenarioStore.KeptFile, AppScenarioStore.ScenarioFile })
+        {
+            using var place = new Place();
+            var (store, trusted) = (place.Store(), Trusted());
+            Defined(store, place.Run);
+            using (new FileStream(Path.Combine(place.Top, Name, "v1", held), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.Equal((held, AppRefused.Busy), (held, Refused(store.Use(Host, Name, trusted, place.Run.Now))));
+                Assert.Equal((held, AppRefused.Busy), (held, Refused(store.Read(Owner, Name))));
+                foreach (var by in new[] { Host, Owner })
+                {
+                    var stepped = store.Reconcile(by, place.Run.Now);
+                    Assert.Equal((held, AppRefused.Busy), (held, stepped.Code));
+                    Assert.False(string.IsNullOrWhiteSpace(stepped.Why));
+                    if (stepped.Value is { } done) Assert.Equal((0, 0), (done.Missing.Count, done.SetAside.Count));
+                }
+                Assert.Empty(place.SetAside);
+            }
+            var after = Ok(store.Reconcile(Host, place.Run.Now));
+            Assert.Null(store.Reconcile(Host, place.Run.Now).Code);
+            Assert.Equal((0, 0), (after.Missing.Count, after.SetAside.Count));
+            Assert.Equal(1, Ok(store.Use(Host, Name, trusted, place.Run.Now)).Spec.Version);
+        }
+        // A change's own file held: busy, and the change is still there afterwards.
+        using (var place = new Place())
+        {
+            var store = place.Store();
+            var first = Defined(store, place.Run).Kept;
+            var change = Ok(store.Propose(Writer, Booking(n => n["version"] = 2), "Two.", first.Spec.Digest, record: place.Run.Now));
+            using (new FileStream(Path.Combine(place.Change(change.Id), AppScenarioStore.ProposalFile), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.Equal(AppRefused.Busy, Refused(store.Diff(Owner, change.Id, Trusted(), place.Run.Now)));
+                Assert.Equal(AppRefused.Busy, Refused(store.Reject(Owner, change.Id)));
+            }
+            Ok(store.Diff(Owner, change.Id, Trusted(), place.Run.Now));
+        }
+    }
+
+    [Fact]
+    public void A_scenario_that_expects_more_than_a_record_of_what_was_seen_can_list_is_refused_with_the_number_said()
+    {
+        // 200 steps of 9 fields and a status each are 2000 things to report, which a record lists; one more field is one too many.
+        static string Many(int extra) => Booking(n =>
+        {
+            var steps = new JsonArray();
+            for (var s = 0; s < 200; s++)
+            {
+                var fields = new JsonObject();
+                for (var f = 0; f < 9 + (s == 0 ? extra : 0); f++) fields["f" + f] = 1;
+                steps.Add(new JsonObject { ["id"] = "s" + s, ["action"] = "getJson", ["path"] = "/bookings", ["expect"] = new JsonObject { ["status"] = 200, ["json"] = fields } });
+            }
+            n["steps"] = steps;
+        });
+        var whole = Ok(AppActions.Read(Many(0)));
+        Assert.Equal(2000, AppActions.Expected(whole).Count);
+        var more = AppActions.Read(Many(1));
+        Assert.Equal(AppRefused.InvalidExpectation, Refused(more));
+        Assert.Contains("2001", more.Why);
+        Assert.Contains("2000", more.Why);
+        // So it is refused where it is proposed and where it is defined, before anything is kept.
+        using var place = new Place();
+        Assert.Equal(AppRefused.InvalidExpectation, Refused(place.Store().Define(Owner, Many(1), "approval-1", Trusted(), place.Run.Now)));
+    }
+
+    [Fact]
+    public void Whoever_defines_or_approves_is_given_the_same_notes_of_the_profile_as_whoever_is_shown_the_change()
+    {
+        using var place = new Place();
+        var (store, trusted) = (place.Store(), Trusted());
+        var defined = Ok(store.Define(Owner, Booking(), "approval-1", trusted, place.Run.At(AppStage.Planning)));
+        var notes = Items(Get(defined, "Notes")).Cast<string>().ToList();
+        Assert.Contains("runs a program LlamaTree has no rules for: " + Path.GetFileNameWithoutExtension(Tool), notes);
+        place.Run.Take(defined, Owner);
+        Ok(store.Complete(Host, defined.Kept.Proposal, place.Run.Now));
+        var (change, given) = Approved(place, store, defined.Kept);
+        Assert.Equal(notes, Items(Get(given, "Notes")).Cast<string>().ToList());
+        Assert.Equal(notes, Items(Get(Ok(store.Diff(Owner, change.Id, trusted, place.Run.Now)), "Notes")).Cast<string>().ToList());
     }
 
     // ---------------------------------------------------------------- text: how long a look takes
