@@ -331,6 +331,9 @@ internal sealed record AppHttpCompared(string Id, string Outcome, string Expecte
 /// <param name="Inspection">It was asked only to see what the application kept after a request whose outcome is unknown: nothing compared in it is evidence.</param>
 internal sealed record AppHttpExchange(string Step, string Method, string Route, string Given, string Result, int Tries, long DurationMs, int? Status, long? Bytes, string? Why, bool Inspection, IReadOnlyList<AppHttpCompared> Compared)
 {
+    /// <summary>How many things compared in this exchange are not in <see cref="Compared"/>, for want of room in what is kept beside the go (<see cref="AppHttpDelivery.MaxTraceBytes"/>). They are all in the evidence.</summary>
+    public int LeftOut { get; init; }
+
     public JsonObject ToJson() => new()
     {
         ["step"] = Step, ["method"] = Method, ["route"] = Route, ["given"] = Given, ["result"] = Result, ["tries"] = Tries, ["durationMs"] = DurationMs, ["status"] = Status, ["bytes"] = Bytes, ["why"] = Why, ["inspection"] = Inspection,
@@ -372,6 +375,15 @@ internal sealed record AppHttpDelivery(AppPinned Pinned, string Completion, IRea
     /// that go: a fixture is a session's, and a new one is a new session.
     /// </summary>
     public bool Again => Unknown != null;
+
+    /// <summary>The most that what is kept beside a go (<see cref="ToJson"/>) is as it is written out, in bytes.</summary>
+    public const int MaxTraceBytes = 512 * 1024;
+
+    /// <summary>What stands for a value that is left out of what is kept beside the go.</summary>
+    public const string NoRoom = "(left out: no more room beside the go)", NoTime = "(left out: the driver was told to stop, or writing the go down took too long)";
+
+    /// <summary>How many requests of the go are not in <see cref="Exchanges"/>, for want of room.</summary>
+    public int LeftOut { get; init; }
 
     /// <summary>
     /// The evidence of this go. What the driver saw is the driver's; everything else is given by whoever ran the
