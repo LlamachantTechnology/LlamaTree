@@ -146,6 +146,50 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
         "query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{id comments(first:100,after:$after){totalCount pageInfo{hasNextPage endCursor} nodes{databaseId isMinimized minimizedReason lastEditedAt editor{__typename ... on User{databaseId} ... on Bot{databaseId}}}}}}}";
 
     /// <summary>
+    /// The first two questions without what they ask of each comment beside its number (who edited it, whether it is minimised):
+    /// asked once more in place of them when GitHub answers that it knows no such field, so that a wrong name there costs those facts
+    /// and not the threads.
+    /// </summary>
+    internal const string ReviewThreadsPlainQuery =
+        "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){id reviewThreads(first:100,after:$after){totalCount pageInfo{hasNextPage endCursor} "
+        + "nodes{id isResolved isOutdated comments(first:100){totalCount pageInfo{hasNextPage endCursor} nodes{databaseId}}}}}}}";
+
+    internal const string ThreadCommentsPlainQuery =
+        "query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{id comments(first:100,after:$after){totalCount pageInfo{hasNextPage endCursor} nodes{databaseId}}}}}";
+
+    /// <summary>
+    /// The third and fourth questions: of the comments of a pull request's conversation, and of its reviews, who last edited each and
+    /// whether it is minimised, a hundred at a request. They read; they are constant, and a value is never part of them.
+    /// UNVERIFIED (from memory): that <c>comments</c> and <c>reviews</c> of a <c>PullRequest</c> give these fields, and that
+    /// <c>databaseId</c> there is the number the REST API gives as the comment's or the review's <c>id</c>. A wrong name makes the
+    /// whole question fail: then the facts are not known, and nothing else is lost.
+    /// </summary>
+    internal const string ConversationFactsQuery =
+        "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){id comments(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{databaseId isMinimized minimizedReason lastEditedAt editor{__typename ... on User{databaseId} ... on Bot{databaseId}}}}}}}";
+
+    internal const string ReviewFactsQuery =
+        "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){id reviews(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{databaseId isMinimized minimizedReason lastEditedAt editor{__typename ... on User{databaseId} ... on Bot{databaseId}}}}}}}";
+
+    /// <summary>The questions GitHub's GraphQL API is ever asked, each word for word: see <see cref="TheQuestion"/>.</summary>
+    internal static readonly IReadOnlyList<string> Questions = [ReviewThreadsQuery, ThreadCommentsQuery, ReviewThreadsPlainQuery, ThreadCommentsPlainQuery, ConversationFactsQuery, ReviewFactsQuery];
+
+    /// <summary>
+    /// A page of what GitHub says of the comments of a pull request's conversation, or of its reviews, beside their words
+    /// (<see cref="ConversationFactsQuery"/>, <see cref="ReviewFactsQuery"/>), with the same four checked values as the first question. Not asked without a credential.
+    /// </summary>
+    public async Task<GitHubPage> CommentFactsAsync(string host, string owner, string repo, int number, bool reviews, string? after = null, CancellationToken ct = default, string? only = null)
+    {
+        if (!Named(owner, repo) || number <= 0 || !Cursor(after))
+            return new(GitHubStatus.NameRefused, "Nothing was asked: a name, a number or a cursor in the question is not one LlamaTree sends.", null, null, null, 0, Anonymous);
+        var body = new System.Text.Json.Nodes.JsonObject
+        {
+            ["query"] = reviews ? ReviewFactsQuery : ConversationFactsQuery,
+            ["variables"] = new System.Text.Json.Nodes.JsonObject { ["owner"] = owner, ["name"] = repo, ["number"] = number, ["after"] = after },
+        }.ToJsonString();
+        return Page(await SendAsync(host, HttpMethod.Post, "/graphql", null, body, ct, only), null);
+    }
+
+    /// <summary>
     /// A page of a pull request's review threads, with whether each is resolved or outdated: the one thing asked of
     /// GitHub's GraphQL API (<c>POST /graphql</c>), which has no other way to be asked. The body is exactly
     /// <see cref="ReviewThreadsQuery"/>, word for word, and beside it four values that were each checked (an owner's and a
@@ -156,13 +200,14 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     /// </summary>
     /// <param name="after">Where the page before ended (<c>pageInfo.endCursor</c>), for the next.</param>
     /// <param name="only">Who it has to be asked as (see <see cref="Only"/>); null for whoever the credential store gives.</param>
-    public async Task<GitHubPage> ReviewThreadsAsync(string host, string owner, string repo, int number, string? after = null, CancellationToken ct = default, string? only = null)
+    /// <param name="plain">Asked without what is asked of each comment beside its number (<see cref="ReviewThreadsPlainQuery"/>).</param>
+    public async Task<GitHubPage> ReviewThreadsAsync(string host, string owner, string repo, int number, string? after = null, CancellationToken ct = default, string? only = null, bool plain = false)
     {
         if (!Named(owner, repo) || number <= 0 || !Cursor(after))
             return new(GitHubStatus.NameRefused, "Nothing was asked: a name, a number or a cursor in the question is not one LlamaTree sends.", null, null, null, 0, Anonymous);
         var body = new System.Text.Json.Nodes.JsonObject
         {
-            ["query"] = ReviewThreadsQuery,
+            ["query"] = plain ? ReviewThreadsPlainQuery : ReviewThreadsQuery,
             ["variables"] = new System.Text.Json.Nodes.JsonObject { ["owner"] = owner, ["name"] = repo, ["number"] = number, ["after"] = after },
         }.ToJsonString();
         return Page(await SendAsync(host, HttpMethod.Post, "/graphql", null, body, ct, only), null);
@@ -173,13 +218,13 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     /// gave it and where the page before ended: both of plain characters only, checked here and again as the body is about to be
     /// sent (<see cref="TheQuestion"/>). Not asked without a credential.
     /// </summary>
-    public async Task<GitHubPage> ThreadCommentsAsync(string host, string thread, string? after, CancellationToken ct = default, string? only = null)
+    public async Task<GitHubPage> ThreadCommentsAsync(string host, string thread, string? after, CancellationToken ct = default, string? only = null, bool plain = false)
     {
         if (!NodeId(thread) || !Cursor(after))
             return new(GitHubStatus.NameRefused, "Nothing was asked: an id or a cursor in the question is not one LlamaTree sends.", null, null, null, 0, Anonymous);
         var body = new System.Text.Json.Nodes.JsonObject
         {
-            ["query"] = ThreadCommentsQuery,
+            ["query"] = plain ? ThreadCommentsPlainQuery : ThreadCommentsQuery,
             ["variables"] = new System.Text.Json.Nodes.JsonObject { ["id"] = thread, ["after"] = after },
         }.ToJsonString();
         return Page(await SendAsync(host, HttpMethod.Post, "/graphql", null, body, ct, only), null);
@@ -210,10 +255,10 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
             if (asked == null || !asked.StartsWith("query(", StringComparison.Ordinal)) return false;
             var values = parts[1].Value.EnumerateObject().ToList();
             static bool After(JsonElement after) => after.ValueKind == JsonValueKind.Null || after.ValueKind == JsonValueKind.String && after.GetString() is { } cursor && Cursor(cursor);
-            if (asked == ReviewThreadsQuery)
+            if (asked is ReviewThreadsQuery or ReviewThreadsPlainQuery or ConversationFactsQuery or ReviewFactsQuery)
                 return values is [{ Name: "owner", Value.ValueKind: JsonValueKind.String } owner, { Name: "name", Value.ValueKind: JsonValueKind.String } name, { Name: "number", Value.ValueKind: JsonValueKind.Number } number, { Name: "after" } after]
                     && GitHubNames.Owner(owner.Value.GetString()) && GitHubNames.Repo(name.Value.GetString()) && number.Value.TryGetInt32(out var n) && n > 0 && After(after.Value);
-            if (asked == ThreadCommentsQuery)
+            if (asked is ThreadCommentsQuery or ThreadCommentsPlainQuery)
                 return values is [{ Name: "id", Value.ValueKind: JsonValueKind.String } id, { Name: "after" } from] && NodeId(id.Value.GetString()) && After(from.Value);
             return false;
         }
@@ -222,7 +267,7 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
 
     private GitHubPage Page(Raw raw, GitHubResource? resource)
     {
-        if (raw.Status != GitHubStatus.Ok) return new(raw.Status, raw.Message, null, raw.Status == GitHubStatus.NotModified ? raw.ETag : null, null, 0, raw.Principal, raw.ResetAt, raw.Authenticated);
+        if (raw.Status != GitHubStatus.Ok) return new(raw.Status, raw.Message, null, raw.Status == GitHubStatus.NotModified ? raw.ETag : null, null, 0, raw.Principal, raw.ResetAt, raw.Authenticated) { SaysLimit = raw.SaysLimit };
         try
         {
             using var doc = JsonDocument.Parse(raw.Text!, new JsonDocumentOptions { MaxDepth = 64 });
@@ -271,7 +316,10 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
     }
 
     /// <summary>What one request came to, before anything is made of the answer.</summary>
-    private sealed record Raw(string Status, string Message, string? Text, int Bytes, string? ETag, string? NextLink, bool More, DateTimeOffset? ResetAt, bool Authenticated, string Principal);
+    private sealed record Raw(string Status, string Message, string? Text, int Bytes, string? ETag, string? NextLink, bool More, DateTimeOffset? ResetAt, bool Authenticated, string Principal)
+    {
+        public bool SaysLimit { get; init; }
+    }
 
     /// <summary>Who a credential is, as far as two of them can be told apart, with nothing in it that leads back to the credential.</summary>
     /// <summary>Who would ask <paramref name="host"/> now (<see cref="GitHubPage.Principal"/>), found out from the credential store alone: nothing is sent.</summary>
@@ -639,5 +687,12 @@ internal sealed record GitHubCondition(string ETag, string Principal);
 /// <param name="NextRefused">GitHub named a next page that is somewhere else, or of something else. It is not followed, and what was read is not all there is.</param>
 internal sealed record GitHubPage(string Status, string Message, string? Body, string? ETag, string? Next, int Bytes, string Principal, DateTimeOffset? ResetAt = null, bool Authenticated = false, bool NextRefused = false)
 {
+    /// <summary>
+    /// For <see cref="GitHubStatus.Forbidden"/>: the refusal's own message names a rate limit or abuse detection, though no header
+    /// did. Not gone by for anything but whether asking again later can help (<see cref="GitHubClears"/>): the words are GitHub's,
+    /// and none of them is kept. UNVERIFIED: that GitHub's secondary limit says so in its message.
+    /// </summary>
+    public bool SaysLimit { get; init; }
+
     public bool Ok => Status == GitHubStatus.Ok && Body != null;
 }

@@ -228,10 +228,12 @@ internal sealed record GitHubJob(string Id, string RunId, int Attempt, string Na
 /// <param name="Commit">The commit it was of, in full; null when GitHub doesn't say.</param>
 internal sealed record GitHubReview(string Id, GitHubAuthor Author, string State, string? Commit, DateTime? SubmittedAt, GitHubBody Body)
 {
-    /// <summary>A <see cref="GitHubMark"/>. Always <see cref="GitHubMark.NotGiven"/>: reviews are read from the REST API, which does not say who edited one.</summary>
+    /// <summary>Whether the review's own words were last edited by another account than its author: a <see cref="GitHubMark"/>, from the GraphQL question about the reviews.</summary>
     public string EditedByAnother { get; init; } = GitHubMark.NotGiven;
-    /// <summary>A <see cref="GitHubMark"/>. Always <see cref="GitHubMark.NotGiven"/>: the REST API does not say whether a review is minimised.</summary>
+    /// <summary>Whether the review is minimised (hidden) on GitHub: a <see cref="GitHubMark"/>, from the same.</summary>
     public string Minimized { get; init; } = GitHubMark.NotGiven;
+    /// <summary>GitHub's word for why it is minimised, a plain word of at most 40 characters; null when it is not, or no reason is given.</summary>
+    public string? MinimizedReason { get; init; }
 }
 
 /// <summary>
@@ -302,10 +304,12 @@ internal sealed record GitHubReviewComment(string Id, string? ReviewId, string? 
 /// <summary>One comment of the conversation: on no line, and by default no request to change anything.</summary>
 internal sealed record GitHubComment(string Id, GitHubAuthor Author, DateTime? UpdatedAt, GitHubBody Body)
 {
-    /// <summary>A <see cref="GitHubMark"/>. Always <see cref="GitHubMark.NotGiven"/>: the conversation is read from the REST API, which does not say who edited a comment.</summary>
+    /// <summary>Whether the comment was last edited by another account than its author: a <see cref="GitHubMark"/>, from the GraphQL question about the conversation.</summary>
     public string EditedByAnother { get; init; } = GitHubMark.NotGiven;
-    /// <summary>A <see cref="GitHubMark"/>. Always <see cref="GitHubMark.NotGiven"/>: the REST API does not say whether a comment is minimised.</summary>
+    /// <summary>Whether the comment is minimised (hidden) on GitHub: a <see cref="GitHubMark"/>, from the same.</summary>
     public string Minimized { get; init; } = GitHubMark.NotGiven;
+    /// <summary>GitHub's word for why it is minimised, a plain word of at most 40 characters; null when it is not, or no reason is given.</summary>
+    public string? MinimizedReason { get; init; }
 }
 
 /// <summary>One review thread, with the comments in it.</summary>
@@ -487,6 +491,16 @@ internal static class GitHubClears
     /// same again: <see cref="Never"/>. GitHub having failed, or not answered, may pass: <see cref="Later"/>.
     /// </summary>
     public static string OfRefusals(string? status) => status is GitHubStatus.Forbidden or GitHubStatus.Redirected ? Never : Later;
+
+    /// <summary>
+    /// As <see cref="OfRefusals(string?)"/>, with what the refusals themselves said: a 403 that names a rate limit or abuse detection
+    /// in its message (<see cref="GitHubPage.SaysLimit"/>; one that names it in its headers is no 403 here but "rateLimit") passes,
+    /// any other does not. Of several, the one that clears soonest decides: <see cref="Never"/> only when none of them passes.
+    /// </summary>
+    public static string OfRefusals(string? status, bool saidLimit) => status == GitHubStatus.Forbidden && saidLimit ? Later : OfRefusals(status);
+
+    /// <summary>The fields asked of a comment beside its number: a question refused for one of them is asked again without them.</summary>
+    public static readonly IReadOnlyList<string> OptionalFields = ["isMinimized", "minimizedReason", "lastEditedAt", "editor"];
 
     /// <summary>The kinds of error of GitHub's GraphQL API that asking again does not clear. UNVERIFIED: the words.</summary>
     public static readonly IReadOnlyList<string> GraphForGood = ["FORBIDDEN", "INSUFFICIENT_SCOPES", "NOT_FOUND"];

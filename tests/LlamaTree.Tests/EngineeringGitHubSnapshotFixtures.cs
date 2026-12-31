@@ -117,15 +117,52 @@ internal sealed class PrScene
         return this;
     }
 
-    /// <summary>The bodies sent to the GraphQL API.</summary>
+    /// <summary>The bodies sent to the GraphQL API about the threads.</summary>
     public List<string> Asked { get; } = [];
+
+    /// <summary>The bodies sent to the GraphQL API about what it says of the conversation's comments and of the reviews beside their words.</summary>
+    public List<string> AskedFacts { get; } = [];
+
+    /// <summary>
+    /// What the GraphQL API answers about the reviews (true) or the conversation's comments (false). Without one: the scene's own
+    /// review and comment, never edited and not minimised.
+    /// </summary>
+    public Func<bool, JsonNode>? Facts { get; set; }
+
+    /// <summary>The same, as a whole answer (a failure, say); null from it to answer as <see cref="Facts"/> says.</summary>
+    public Func<bool, HttpResponseMessage?>? FactsAnswered { get; set; }
+
+    /// <summary>An answer to that question: these, and no more of them.</summary>
+    public static JsonObject FactsOf(bool reviews, params JsonObject[] nodes) => new()
+    {
+        ["data"] = new JsonObject
+        {
+            ["repository"] = new JsonObject
+            {
+                ["pullRequest"] = new JsonObject
+                {
+                    ["id"] = "PR_kwDO7",
+                    [reviews ? "reviews" : "comments"] = new JsonObject { ["pageInfo"] = new JsonObject { ["hasNextPage"] = false, ["endCursor"] = null }, ["nodes"] = new JsonArray([.. nodes]) },
+                },
+            },
+        },
+    };
 
     public PrScene Graph(Func<JsonNode> json)
     {
         GitHub.On("/graphql", request =>
         {
             Before?.Invoke("/graphql");
-            lock (Asked) Asked.Add(request.Content!.ReadAsStringAsync().Result);
+            var body = request.Content!.ReadAsStringAsync().Result;
+            var query = (string?)JsonNode.Parse(body)!["query"];
+            if (query is GitHubClient.ConversationFactsQuery or GitHubClient.ReviewFactsQuery)
+            {
+                lock (AskedFacts) AskedFacts.Add(body);
+                var reviews = query == GitHubClient.ReviewFactsQuery;
+                if (FactsAnswered?.Invoke(reviews) is { } whole) return whole;
+                return FakeGitHub.Answer((Facts?.Invoke(reviews) ?? FactsOf(reviews, ThreadComment(reviews ? 801 : 401))).ToJsonString());
+            }
+            lock (Asked) Asked.Add(body);
             return FakeGitHub.Answer(json().ToJsonString());
         });
         return this;
@@ -243,7 +280,7 @@ internal sealed class PrScene
         Assert.All(Asked, body =>
         {
             // The words are the constant ones; what stands beside them is values, which may hold any word and are no part of the question.
-            Assert.Contains((string)JsonNode.Parse(body)!["query"]!, new[] { GitHubClient.ReviewThreadsQuery, GitHubClient.ThreadCommentsQuery });
+            Assert.Contains((string)JsonNode.Parse(body)!["query"]!, GitHubClient.Questions);
             Assert.DoesNotContain("mutation", (string)JsonNode.Parse(body)!["query"]!, StringComparison.OrdinalIgnoreCase);
             Assert.Equal(["query", "variables"], JsonNode.Parse(body)!.AsObject().Select(p => p.Key));
         });

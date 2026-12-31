@@ -98,8 +98,10 @@ public partial class EngineeringGitHubSnapshotTests
         scene.GitHub.On("/graphql", request =>
         {
             var body = JsonNode.Parse(request.Content!.ReadAsStringAsync().Result)!;
-            lock (asked) asked.Add(body);
             Assert.True(GitHubClient.TheQuestion(body.ToJsonString()));
+            // What is asked of the reviews and of the conversation beside the threads is answered, and not what these tests are about.
+            if ((string)body["query"]! is GitHubClient.ReviewFactsQuery or GitHubClient.ConversationFactsQuery) return FakeGitHub.Answer(FactsOf((string)body["query"]! == GitHubClient.ReviewFactsQuery).ToJsonString());
+            lock (asked) asked.Add(body);
             if ((string)body["query"]! == GitHubClient.ReviewThreadsQuery)
             {
                 var thread = Thread("PRRT_1", false, false);
@@ -217,8 +219,9 @@ public partial class EngineeringGitHubSnapshotTests
         foreach (var source in new[] { PrSource.Statuses, PrSource.Actions, PrSource.Reviews, PrSource.ReviewComments, PrSource.Conversation, PrSource.Threads, PrSource.Policy })
         {
             Short(snapshot, source, PrSourceState.NotRead, "refusedTwice");
-            // Whether reading again clears it goes by the refusal that came twice (since the eighth review): refused with no reason, or sent elsewhere, reads the same again.
-            Assert.Equal(code == HttpStatusCode.InternalServerError ? GitHubClears.Later : GitHubClears.Never, CutOf(reading, source).Clears);
+            // Whether reading again clears it goes by the refusal that came twice (since the eighth review): sent elsewhere reads the same again; refused with
+            // no reason in the headers passes here, because the refusal's own message names a rate limit (see the test of the two kinds of 403).
+            Assert.Equal(code == HttpStatusCode.MovedPermanently ? GitHubClears.Never : GitHubClears.Later, CutOf(reading, source).Clears);
             Assert.Contains("twice", Source(snapshot, source).Why);
         }
         Assert.DoesNotContain("secondary", Everything(reading));

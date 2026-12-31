@@ -106,6 +106,10 @@ public partial class EngineeringGitHubSnapshotTests
     public async Task Who_last_edited_a_comment_and_whether_it_is_minimised_are_read_where_the_interface_says_and_said_not_given_where_it_does_not()
     {
         var scene = new PrScene();
+        scene.Route($"{R}/issues/7/comments?per_page=100", () => new JsonArray(Comment(401, 2003, "Thanks for picking this up."), Comment(402, 2003, "b"), Comment(403, 2003, "c")));
+        scene.Route($"{R}/pulls/7/reviews?per_page=100", () => new JsonArray(Review(801, 2001, "APPROVED", HeadA), Review(802, 2001, "COMMENTED", HeadA)));
+        // Of the conversation: one edited by another account, one minimised, one the answer leaves out. Of the reviews: one edited by its author, one minimised.
+        scene.Facts = reviews => reviews ? FactsOf(true, ThreadComment(801, editor: 2001), ThreadComment(802, minimized: "outdated")) : FactsOf(false, ThreadComment(401, editor: 2099), ThreadComment(402, minimized: "off-topic"));
         scene.Route($"{R}/pulls/7/comments?per_page=100", () => new JsonArray(
             ReviewComment(301, 2001, "Check the end of the interval too.", HeadA), ReviewComment(302, 2002, "Done.", HeadA, inReplyTo: 301), ReviewComment(303, 2001, "a", HeadA, inReplyTo: 301),
             ReviewComment(304, 2001, "b", HeadA, inReplyTo: 301), ReviewComment(305, 2001, "c", HeadA, inReplyTo: 301), ReviewComment(306, 2001, "in no thread that came", HeadA)));
@@ -135,20 +139,160 @@ public partial class EngineeringGitHubSnapshotTests
         Assert.Equal("unknown unknown ", Of("306"));
         // As a yes or a no: held against the comment when it is so or could have been said and was not; never for what no interface that was read says.
         Assert.Equal((true, true, false, false, false), (GitHubMark.Holds(GitHubMark.Yes), GitHubMark.Holds(GitHubMark.Unknown), GitHubMark.Holds(GitHubMark.No), GitHubMark.Holds(GitHubMark.NotGiven), GitHubMark.Holds(null)));
-        // The REST API says neither of what is read from it alone.
-        Assert.All(reading.Observation!.Conversation, c => Assert.Equal((GitHubMark.NotGiven, GitHubMark.NotGiven), (c.EditedByAnother, c.Minimized)));
-        Assert.All(reading.Observation.Reviews, r => Assert.Equal((GitHubMark.NotGiven, GitHubMark.NotGiven), (r.EditedByAnother, r.Minimized)));
-        // Both questions ask for it, and neither is anything but a question.
-        foreach (var query in new[] { GitHubClient.ReviewThreadsQuery, GitHubClient.ThreadCommentsQuery })
+        // The same of the conversation's comments and of the reviews, each from a question of its own, asked once the REST API was read for them.
+        Assert.Equal(["401 yes no ", "402 no yes off-topic", "403 unknown unknown "], reading.Observation!.Conversation.Select(c => $"{c.Id} {c.EditedByAnother} {c.Minimized} {c.MinimizedReason}"));
+        Assert.Equal(["801 no no ", "802 no yes outdated"], reading.Observation.Reviews.Select(r => $"{r.Id} {r.EditedByAnother} {r.Minimized} {r.MinimizedReason}"));
+        Assert.Equal(2, scene.AskedFacts.Count);
+        var paths = scene.GitHub.Paths.ToList();
+        Assert.Equal("/graphql", paths[paths.IndexOf($"{R}/pulls/7/reviews?per_page=100") + 1]);
+        Assert.Equal("/graphql", paths[paths.IndexOf($"{R}/issues/7/comments?per_page=100") + 1]);
+        // Every question asked is one of the six, each a question and nothing else, and those that ask the facts ask for all of them.
+        Assert.Equal(6, GitHubClient.Questions.Distinct().Count());
+        foreach (var query in GitHubClient.Questions)
         {
-            Assert.Contains("isMinimized minimizedReason lastEditedAt editor{", query);
             Assert.StartsWith("query(", query);
             Assert.DoesNotContain("mutation", query, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(query is not (GitHubClient.ReviewThreadsPlainQuery or GitHubClient.ThreadCommentsPlainQuery), query.Contains("isMinimized minimizedReason lastEditedAt editor{"));
+            Assert.True(GitHubClient.TheQuestion(new JsonObject { ["query"] = query, ["variables"] = query.StartsWith("query($id") ? new JsonObject { ["id"] = "PRRT_1", ["after"] = null } : new JsonObject { ["owner"] = "up", ["name"] = "repo", ["number"] = 7, ["after"] = null } }.ToJsonString()));
         }
+        Assert.False(GitHubClient.TheQuestion(new JsonObject { ["query"] = GitHubClient.ReviewFactsQuery + " ", ["variables"] = new JsonObject { ["owner"] = "up", ["name"] = "repo", ["number"] = 7, ["after"] = null } }.ToJsonString()));
 
-        // Where the threads are not asked for at all, nothing is held against a comment.
+        // Where the GraphQL API is not asked at all, nothing is held against anything.
         var unasked = await Reads(scene, options: new GitHubReadOptions { ReviewThreads = false }).ReadAsync(Request());
         Assert.All(unasked.Observation!.ReviewComments, c => Assert.Equal((GitHubMark.NotGiven, GitHubMark.NotGiven), (c.EditedByAnother, c.Minimized)));
+        Assert.All(unasked.Observation.Conversation, c => Assert.Equal((GitHubMark.NotGiven, GitHubMark.NotGiven), (c.EditedByAnother, c.Minimized)));
+        Assert.All(unasked.Observation.Reviews, r => Assert.Equal((GitHubMark.NotGiven, GitHubMark.NotGiven), (r.EditedByAnother, r.Minimized)));
+        Assert.Equal(2, scene.AskedFacts.Count);
+    }
+
+    [Theory]
+    [InlineData("errors")]
+    [InlineData("http500")]
+    [InlineData("http403")]
+    [InlineData("otherPullRequest")]
+    [InlineData("notJsonObject")]
+    public async Task A_question_about_the_facts_that_fails_costs_the_facts_and_nothing_that_was_read(string how)
+    {
+        var scene = new PrScene();
+        var graph = 0;
+        scene.FactsAnswered = reviews =>
+        {
+            graph++;
+            var other = FactsOf(reviews, ThreadComment(801), ThreadComment(401));
+            other["data"]!["repository"]!["pullRequest"]!["id"] = "PR_another";
+            return (how switch
+            {
+                "errors" => FakeGitHub.Answer(new JsonObject { ["errors"] = new JsonArray(new JsonObject { ["type"] = "INTERNAL", ["message"] = "Something went wrong" }) }.ToJsonString()),
+                "http500" => FakeGitHub.Answer("{}", HttpStatusCode.InternalServerError),
+                "http403" => FakeGitHub.Answer("{\"message\":\"Resource not accessible by personal access token\"}", HttpStatusCode.Forbidden),
+                "otherPullRequest" => FakeGitHub.Answer(other.ToJsonString()),
+                _ => FakeGitHub.Answer("[]"),
+            });
+        };
+
+        var reading = await Reads(scene).ReadAsync(Request());
+
+        // Both were asked, each once; everything is read whole all the same, the threads and the conversation after them too: two answers that are no
+        // answer to this question do not end the asking.
+        Assert.Equal(2, graph);
+        Assert.Equal(PrCompleteness.Complete, Read(reading).Completeness);
+        Assert.Empty(reading.Observation!.Cuts);
+        Assert.Null(reading.StoppedAfter);
+        Assert.All(reading.Observation.Conversation, c => Assert.Equal((GitHubMark.Unknown, GitHubMark.Unknown), (c.EditedByAnother, c.Minimized)));
+        Assert.All(reading.Observation.Reviews, r => Assert.Equal((GitHubMark.Unknown, GitHubMark.Unknown), (r.EditedByAnother, r.Minimized)));
+        // The threads' own comments are known as before.
+        Assert.All(reading.Observation.ReviewComments, c => Assert.Equal((GitHubMark.No, GitHubMark.No), (c.EditedByAnother, c.Minimized)));
+    }
+
+    [Theory]
+    [InlineData("extensions", "isMinimized", "PullRequestReviewComment")]
+    [InlineData("extensions", "databaseId", "Bot")]
+    [InlineData("message", "editor", "PullRequestReview")]
+    public async Task A_question_refused_for_a_field_GitHub_does_not_know_is_asked_once_more_without_those_fields_and_the_threads_are_read(string said, string field, string type)
+    {
+        var scene = new PrScene();
+        var asked = new List<string>();
+        scene.GitHub.On("/graphql", request =>
+        {
+            var query = (string)JsonNode.Parse(request.Content!.ReadAsStringAsync().Result)!["query"]!;
+            lock (asked) asked.Add(query);
+            if (query is GitHubClient.ReviewThreadsPlainQuery)
+            {
+                // As GitHub answers the question without them: a comment's number, and nothing else of it.
+                var thread = Thread("PRRT_1", false, false);
+                thread["comments"] = new JsonObject { ["totalCount"] = 2, ["pageInfo"] = new JsonObject { ["hasNextPage"] = false, ["endCursor"] = null }, ["nodes"] = new JsonArray(new JsonObject { ["databaseId"] = 301 }, new JsonObject { ["databaseId"] = 302 }) };
+                return FakeGitHub.Answer(Threads(thread).ToJsonString());
+            }
+            var error = said == "extensions"
+                ? new JsonObject { ["message"] = "x", ["extensions"] = new JsonObject { ["code"] = "undefinedField", ["typeName"] = type, ["fieldName"] = field } }
+                : new JsonObject { ["message"] = $"Field '{field}' doesn't exist on type '{type}'" };
+            return FakeGitHub.Answer(new JsonObject { ["errors"] = new JsonArray(error) }.ToJsonString());
+        });
+
+        var reading = await Reads(scene).ReadAsync(Request());
+
+        // The reviews' question met the refusal first; the threads were then asked for without the fields at once, and the conversation's question not at all.
+        Assert.Equal([GitHubClient.ReviewFactsQuery, GitHubClient.ReviewThreadsPlainQuery], asked);
+        Assert.Equal(PrCompleteness.Complete, Read(reading).Completeness);
+        Assert.Equal((false, false), (reading.Observation!.Threads.Single().Resolved, reading.Observation.Threads.Single().Cut));
+        // The facts are not known, of anything: the interface could have said.
+        Assert.All(reading.Observation.ReviewComments, c => Assert.Equal((GitHubMark.Unknown, GitHubMark.Unknown), (c.EditedByAnother, c.Minimized)));
+        Assert.All(reading.Observation.Conversation, c => Assert.Equal((GitHubMark.Unknown, GitHubMark.Unknown), (c.EditedByAnother, c.Minimized)));
+        Assert.All(reading.Observation.Reviews, r => Assert.Equal((GitHubMark.Unknown, GitHubMark.Unknown), (r.EditedByAnother, r.Minimized)));
+    }
+
+    [Fact]
+    public async Task The_threads_question_refused_for_such_a_field_is_asked_once_more_without_it_and_no_third_time()
+    {
+        var scene = new PrScene();
+        // No review and no comment in the conversation: the threads' question is the first to meet the refusal.
+        scene.Route($"{R}/pulls/7/reviews?per_page=100", () => new JsonArray());
+        scene.Route($"{R}/issues/7/comments?per_page=100", () => new JsonArray());
+        scene.Graph(() => new JsonObject { ["errors"] = new JsonArray(new JsonObject { ["message"] = "Field 'minimizedReason' doesn't exist on type 'PullRequestReviewComment'" }) });
+
+        var reading = await Reads(scene).ReadAsync(Request());
+
+        // Refused without them too (here: by a fake that answers everything the same), the threads are not read, as for any error.
+        Assert.Equal([GitHubClient.ReviewThreadsQuery, GitHubClient.ReviewThreadsPlainQuery], scene.Asked.Select(b => (string)JsonNode.Parse(b)!["query"]!));
+        Assert.Empty(scene.AskedFacts);
+        Short(Read(reading), PrSource.Threads, PrSourceState.Unsupported, "graphqlErrors");
+    }
+
+    [Theory]
+    [InlineData("You have exceeded a secondary rate limit. Please wait a few minutes before you try again.", null, PrSourceState.Denied, GitHubClears.Later)]
+    [InlineData("You have triggered an abuse detection mechanism.", null, PrSourceState.Denied, GitHubClears.Later)]
+    [InlineData("Resource not accessible by integration", null, PrSourceState.Denied, GitHubClears.Never)]
+    [InlineData("not json", null, PrSourceState.Denied, GitHubClears.Never)]
+    [InlineData("Resource not accessible by integration", "retry-after", PrSourceState.RateLimited, GitHubClears.Later)]
+    public async Task A_403_that_names_a_limit_clears_later_and_any_other_never(string message, string? header, string state, string clears)
+    {
+        var scene = new PrScene();
+        scene.GitHub.Always = (request, _) =>
+        {
+            var path = request.RequestUri!.PathAndQuery;
+            (string, string)[] headers = header == null ? [] : [(header, "30")];
+            return Task.FromResult(path == $"{R}/pulls/7" ? FakeGitHub.Answer(scene.PullNow().ToJsonString())
+                : path == $"{R}/commits/{MergeSha}" ? FakeGitHub.Answer(new JsonObject { ["sha"] = MergeSha, ["parents"] = new JsonArray(new JsonObject { ["sha"] = BaseSha }, new JsonObject { ["sha"] = HeadA }) }.ToJsonString())
+                : FakeGitHub.Answer(message == "not json" ? message : new JsonObject { ["message"] = message }.ToJsonString(), HttpStatusCode.Forbidden, headers));
+        };
+
+        var reading = await Reads(scene).ReadAsync(Request());
+
+        var snapshot = Read(reading);
+        var checks = Source(snapshot, PrSource.Checks);
+        Assert.Equal(state, checks.State);
+        Assert.Equal(clears, CutOf(reading, PrSource.Checks).Clears);
+        if (header == null)
+        {
+            // The source that was refused, and every source the stop after the second refusal left unread, clear the one way.
+            Assert.Equal((GitHubStatus.Forbidden, "http403"), (reading.StoppedAfter, checks.Reason));
+            Assert.All(reading.Observation!.Cuts.Where(c => c.Reason == "refusedTwice"), c => Assert.Equal(clears, c.Clears));
+            Assert.Contains(reading.Observation.Cuts, c => c.Reason == "refusedTwice");
+        }
+        // Nothing of the refusal's words is kept anywhere.
+        Assert.DoesNotContain("secondary", Everything(reading));
+        Assert.DoesNotContain("abuse", Everything(reading));
+        Assert.Equal((GitHubClears.Later, GitHubClears.Never, GitHubClears.Never, GitHubClears.Later), (GitHubClears.OfRefusals(GitHubStatus.Forbidden, true), GitHubClears.OfRefusals(GitHubStatus.Forbidden, false), GitHubClears.OfRefusals(GitHubStatus.Redirected, true), GitHubClears.OfRefusals(GitHubStatus.ServerError, false)));
     }
 
     // ---- R4 ----
@@ -263,7 +407,7 @@ public partial class EngineeringGitHubSnapshotTests
         Read(third);
         Assert.Equal((asked + 1, unchanged + 1, 1), (scene.Conditional.Count, scene.Unchanged.Count, third.Unchanged));
         Assert.Equal(second.Requests, third.Requests);
-        Assert.Equal(third.Requests - 2, scene.Full.Count - full);   // all but the last look and the question about the threads, which is kept as no page
+        Assert.Equal(third.Requests - 4, scene.Full.Count - full);   // all but the last look and the three questions of the GraphQL API, which are kept as no page
 
         // And new again from then.
         clock.Pass(TimeSpan.FromMinutes(30));
