@@ -41,7 +41,7 @@ public class EngineeringDecisionTests
     };
 
     /// <summary>A run taken to its end: one piece, combined, checked (<paramref name="evidence"/>), and each reviewer's verdict in.</summary>
-    private static EngineeringRun Finished(int reviewers, Func<EngineeringRun, string, EngineeringEvidence>? evidence = null, string verdict = EngineeringScheduler.Clean, bool tests = true)
+    internal static EngineeringRun Finished(int reviewers, Func<EngineeringRun, string, EngineeringEvidence>? evidence = null, string verdict = EngineeringScheduler.Clean, bool tests = true)
     {
         var s = Scheduler();
         var run = new EngineeringRun
@@ -331,7 +331,7 @@ public class EngineeringDecisionTests
     }
 
     /// <summary>The run's result offered unchanged, as a go at landing kept it when the result was called verified.</summary>
-    private static EngineeringLanding KeptAsVerified(EngineeringRun run)
+    internal static EngineeringLanding KeptAsVerified(EngineeringRun run)
     {
         var tree = EngineeringBehaviour.TreeOf(run, "candidate1") ?? "tree-candidate1";
         return new EngineeringLanding
