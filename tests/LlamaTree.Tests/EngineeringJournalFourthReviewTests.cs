@@ -139,7 +139,7 @@ public class EngineeringJournalFourthReviewTests(ITestOutputHelper output)
 
         // Watching, with leave to publish, under the sender's lease: yes, once.
         Ok(journal.Watch(Link, WatchState.Watching, PrPolicy.PublishRepairs));
-        Assert.NotNull(Ok(journal.Dispatching(push.OperationId, send)).Token);
+        Assert.NotNull(Ok(journal.Dispatching(push.OperationId, AtSend(send, push))).Token);
     }
 
     [Fact]
@@ -153,7 +153,7 @@ public class EngineeringJournalFourthReviewTests(ITestOutputHelper output)
 
         // Kept and unsent, sent, and done: the same push under another id is refused each time, naming the one that is kept.
         Assert.Equal(push.OperationId, Refused(JournalCode.Conflict, journal.Prepare(again, Sender(journal))).Subject);
-        Ok(journal.Dispatching(push.OperationId, Send(journal)));
+        Ok(journal.Dispatching(push.OperationId, AtSend(Send(journal), push)));
         Refused(JournalCode.Conflict, journal.Prepare(again, Sender(journal)));
         Ok(journal.Settle(push.OperationId, DispatchStatus.Confirmed, Seen(push)));
         Refused(JournalCode.Conflict, journal.Prepare(again, Sender(journal)));
@@ -197,7 +197,7 @@ public class EngineeringJournalFourthReviewTests(ITestOutputHelper output)
         // when the reply was kept. Said for this watch and not shown under it, it is nobody's yet.
         Refused(JournalCode.Unfenced, journal.Dispatching(said.OperationId, send));
         Ok(journal.SetSubjects(Reader(journal).Under!, Key, WatchSubjectKind.Thread, ["PRRT_thread1"]));
-        Assert.NotNull(Ok(journal.Dispatching(said.OperationId, send)).Token);
+        Assert.NotNull(Ok(journal.Dispatching(said.OperationId, AtSend(send, said))).Token);
 
         // A draft: there is no pull request to watch yet. The sender's lease, and the person's own confirmation of that draft.
         var draft = FactFixtures.Whole(ActionIntent.Read(FactFixtures.Text(FactFixtures.Draft)));
@@ -507,7 +507,7 @@ public class EngineeringJournalFourthReviewTests(ITestOutputHelper output)
         var push = FactFixtures.PushIntent();
         Ok(Set(journal, Link, WatchState.Watching, PrPolicy.PublishRepairs));
         Ok(journal.Prepare(push, Sender(journal)));
-        Ok(journal.Dispatching(push.OperationId, Send(journal)));
+        Ok(journal.Dispatching(push.OperationId, AtSend(Send(journal), push)));
         var acts = journal.Read().State.PersonActs.Count;
 
         // The person pauses the watch. What that click made is good for that, and for nothing else.

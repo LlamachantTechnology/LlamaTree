@@ -56,7 +56,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var push = FactFixtures.PushIntent();
         var (_, how) = Fenced(journal);
         Ok(journal.Prepare(push, Sender(journal)));
-        Assert.NotNull(Ok(journal.Dispatching(push.OperationId, Send(journal))).Token);   // it was sent
+        Assert.NotNull(Ok(journal.Dispatching(push.OperationId, AtSend(Send(journal), push))).Token);   // it was sent
         File.WriteAllText(journal.Path, "{");
         File.WriteAllText(journal.Path + ".bak", "{");
         Assert.Equal(JournalCode.Damaged, journal.Read().Problem);
@@ -98,7 +98,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         // The host does not have the other: it is kept, once, and sent once.
         Ok(journal.Prepare(other, Sender(journal)));
         Assert.Empty(journal.Read().State.Asked);
-        Assert.NotNull(Ok(journal.Dispatching(other.OperationId, send)).Token);
+        Assert.NotNull(Ok(journal.Dispatching(other.OperationId, AtSend(send, other))).Token);
         Refused(JournalCode.WrongState, journal.Dispatching(other.OperationId, send));
         // That lasts: an operation nobody asked the host about is not kept, whenever it comes.
         Refused(JournalCode.AskHost, journal.Prepare(push with { OperationId = "operation-third", Commit = new string('8', 40) }, Sender(journal)));
@@ -113,7 +113,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var push = FactFixtures.PushIntent();
         var (_, how) = Fenced(journal);
         Ok(journal.Prepare(push, Sender(journal)));
-        Ok(journal.Dispatching(push.OperationId, Send(journal)));
+        Ok(journal.Dispatching(push.OperationId, AtSend(Send(journal), push)));
         Ok(journal.Settle(push.OperationId, DispatchStatus.Confirmed, Seen(push)));
         Ok(journal.Forget(ActionIntent.Record, push.OperationId));
         Refused(JournalCode.Forgotten, journal.Prepare(push, Sender(journal)));
@@ -149,7 +149,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
 
         // What only the person does takes the person's own act, and nothing in its place.
         Ok(journal.Prepare(push, Sender(journal)));
-        Ok(journal.Dispatching(push.OperationId, Send(journal)));
+        Ok(journal.Dispatching(push.OperationId, AtSend(Send(journal), push)));
         Refused(JournalCode.PersonOnly, journal.Abandon(push.OperationId, "It will not arrive.", null!));
         Refused(JournalCode.PersonOnly, journal.ClearForgotten(ActionIntent.Record, "Housekeeping.", null!));
         Refused(JournalCode.PersonOnly, journal.Acknowledge(null!));
@@ -197,7 +197,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
 
         // Watched again, under the lease and for the watch: yes, once each.
         Ok(Set(journal, Link, WatchState.Watching, PrPolicy.PublishRepairs));
-        Assert.NotNull(Ok(journal.Dispatching(push.OperationId, how)).Token);
+        Assert.NotNull(Ok(journal.Dispatching(push.OperationId, AtSend(how, push))).Token);
         Ok(journal.BeginRepair(repair.IntentId, repairs));
         Ok(journal.BeginInvocation(go.Reservation, new JournalWrite(Under: runs)));   // a go names no pull request: the lease alone
     }
@@ -360,7 +360,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var (main, copy) = (File.ReadAllBytes(journal.Path), File.ReadAllBytes(journal.Path + ".bak"));
         // Since then an action was kept, sent, confirmed and forgotten: two files from before know nothing of it.
         Ok(journal.Prepare(push, Sender(journal)));
-        Ok(journal.Dispatching(push.OperationId, Send(journal)));
+        Ok(journal.Dispatching(push.OperationId, AtSend(Send(journal), push)));
         Ok(journal.Settle(push.OperationId, DispatchStatus.Confirmed, Seen(push)));
         var last = Ok(journal.Forget(ActionIntent.Record, push.OperationId)).Revision;
         File.WriteAllBytes(journal.Path, main);
@@ -743,7 +743,7 @@ public class EngineeringJournalThirdReviewTests(ITestOutputHelper output)
         var push = FactFixtures.PushIntent();
         var (_, how) = Fenced(journal);
         Ok(journal.Prepare(push, Sender(journal)));
-        Ok(journal.Dispatching(push.OperationId, Send(journal)));
+        Ok(journal.Dispatching(push.OperationId, AtSend(Send(journal), push)));
         Ok(journal.ReserveInvocation(Invocation(Planned())));
 
         foreach (var refused in new[]

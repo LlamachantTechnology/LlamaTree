@@ -1727,7 +1727,8 @@ internal sealed class EngineeringJournal
         var subject = a.Destination.Subject;
         string[] kinds = a.Operation switch
         {
-            ActionOperation.Reply => [WatchSubjectKind.Thread, WatchSubjectKind.ReviewComment, WatchSubjectKind.ConversationComment, WatchSubjectKind.PullRequest],
+            ActionOperation.Reply when a.Expected is [{ What: RemoteWhat.Thread }] => [WatchSubjectKind.Thread],
+            ActionOperation.Reply when a.Expected is [{ What: RemoteWhat.PullRequest }] => [WatchSubjectKind.PullRequest],
             ActionOperation.ResolveThread => [WatchSubjectKind.Thread],
             ActionOperation.RetryWorkflow => [WatchSubjectKind.Run],
             _ => [],
@@ -2097,6 +2098,8 @@ internal sealed class EngineeringJournal
             if (Unfenced(s, how, link, "Sending an action") is { } fence) return fence;
             if (Idle(s.Watch(link)!) is { } idle) return idle;
         }
+        if (kept.Authorization.Kind == AuthorizationKind.Confirmation && how.By == null)
+            return No(JournalCode.PersonOnly, "Confirm this exact operation at the window before sending it.", operationId);
         var token = Guid.NewGuid().ToString("N");
         return To(With(s, kept with { Status = DispatchStatus.Dispatched }) with { Sent = [.. s.Sent.Where(n => n.OperationId != operationId), new DispatchNote(operationId, TokenDigest(token), null)] }, operationId, token: token);
     });

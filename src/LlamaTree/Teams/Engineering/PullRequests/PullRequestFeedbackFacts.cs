@@ -243,6 +243,7 @@ internal sealed record PrFeedbackAsk(PrSnapshot? Snapshot, PrObservation? Observ
 {
     /// <summary>What GitHub says of single comments on lines beside their words (<see cref="PrCommentFact"/>), by the comment's id; null or empty where the reading has none. Until the reader's own records carry the two facts, whoever asks hands them over here.</summary>
     public IReadOnlyList<PrCommentFact>? Marked { get; init; }
+    internal IReadOnlySet<string>? OwnReplies { get; init; }
 }
 
 /// <summary>One review, one thread of comments on a line, or one comment of the conversation, as it stands.</summary>

@@ -461,7 +461,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         var journal = Open(temp);
         var push = FactFixtures.PushIntent();
         Ok(journal.Prepare(push, Sender(journal)));
-        Ok(journal.Dispatching(push.OperationId, Send(journal)));   // and LlamaTree closed: the token is gone with it, and whether the push left isn't known
+        Ok(journal.Dispatching(push.OperationId, AtSend(Send(journal), push)));   // and LlamaTree closed: the token is gone with it, and whether the push left isn't known
         Refused(JournalCode.NotDispatcher, journal.Settle(push.OperationId, DispatchStatus.Failed, hostAnswer: "500 error"));
         Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId, Send(journal)));
 
@@ -602,7 +602,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         Ok(journal.Acknowledge(Acting(JournalActs.Acknowledge)));
         Ok(Watching(journal).BeginRepair(next.IntentId, lease));
         Ok(journal.BeginInvocation(go.Reservation, Start(journal)));
-        Ok(journal.Dispatching(again.OperationId, Send(journal)));
+        Ok(journal.Dispatching(again.OperationId, AtSend(Send(journal), again)));
     }
 
     // ---------------------------------------------------------------- 6: a save that fails loses nothing
@@ -882,7 +882,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         var words = "GitHub said: " + secret;
         Assert.True(JournalSecrets.InWords(words));
         Ok(journal.Prepare(push, Sender(journal)));
-        var sent = Ok(journal.Dispatching(push.OperationId, Send(journal)));
+        var sent = Ok(journal.Dispatching(push.OperationId, AtSend(Send(journal), push)));
         Ok(journal.ReserveInvocation(Invocation(run)));
 
         foreach (var refused in new[]
@@ -909,7 +909,7 @@ public class EngineeringJournalSecondReviewTests(ITestOutputHelper output)
         var (link, push, run) = (FactFixtures.Link(), FactFixtures.PushIntent(), Planned());
         var longer = string.Join(' ', Enumerable.Repeat("word", 101));   // 504 characters
         Ok(journal.Prepare(push, Sender(journal)));
-        var sent = Ok(journal.Dispatching(push.OperationId, Send(journal)));
+        var sent = Ok(journal.Dispatching(push.OperationId, AtSend(Send(journal), push)));
         Ok(journal.ReserveInvocation(Invocation(run)));
 
         Refused(JournalCode.Invalid, journal.Watch(link, WatchState.Paused, PrPolicy.Observe, "First line.\nSecond line."));

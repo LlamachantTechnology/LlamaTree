@@ -215,7 +215,7 @@ public class EngineeringJournalSixthReviewTests
         Ok(journal.Prepare(retry, send));
         Ok(journal.Prepare(loose, send));
         Refused(JournalCode.Unfenced, journal.Dispatching(loose.OperationId, send));
-        Assert.NotNull(Ok(journal.Dispatching(retry.OperationId, send)).Token);
+        Assert.NotNull(Ok(journal.Dispatching(retry.OperationId, AtSend(send, retry))).Token);
         Assert.Equal((DispatchStatus.Prepared, DispatchStatus.Prepared, DispatchStatus.Prepared), (journal.Read().State.StatusOf(declared.OperationId), journal.Read().State.StatusOf(plain.OperationId), journal.Read().State.StatusOf(stray.OperationId)));
 
         // Each whole reading replaces what was shown: a thread that is no longer the pull request's gets no leave any more.
@@ -224,7 +224,7 @@ public class EngineeringJournalSixthReviewTests
         var resolve = About(ActionOperation.ResolveThread, "operation-resolve-1", "PRRT_thread1");
         Ok(journal.Prepare(resolve, send));
         Refused(JournalCode.Unfenced, journal.Dispatching(resolve.OperationId, send));
-        Assert.NotNull(Ok(journal.Dispatching(plain.OperationId, send)).Token);
+        Assert.NotNull(Ok(journal.Dispatching(plain.OperationId, AtSend(send, plain))).Token);
         // Forgotten by the person, a watch's subjects go with it.
         Ok(journal.EndWatch(Key, "Not needed any more.", Acting(JournalActs.EndWatch, JournalActs.Ending(Key, forget: true)), forget: true));
         Assert.Null(journal.Read().State.SubjectsOf(Key, WatchSubjectKind.Thread));
@@ -255,7 +255,7 @@ public class EngineeringJournalSixthReviewTests
 
         // Where every one of them allows it, it is sent, also with none of the two named (before: never, with two that fit).
         Ok(Set(journal, Other, WatchState.Watching, PrPolicy.PublishRepairs));
-        Assert.NotNull(Ok(journal.Dispatching(push.OperationId, send)).Token);
+        Assert.NotNull(Ok(journal.Dispatching(push.OperationId, AtSend(send, push))).Token);
     }
 
     // ---------------------------------------------------------------- 5: which journal a checkout has
@@ -414,7 +414,7 @@ public class EngineeringJournalSixthReviewTests
         // person: EngineeringJournalEighthReviewTests).
         var resolve = About(ActionOperation.ResolveThread, "operation-resolve-1", "PRRT_thread1", "version-1");
         Ok(journal.Prepare(resolve, send));
-        var token = Ok(journal.Dispatching(resolve.OperationId, send)).Token!;
+        var token = Ok(journal.Dispatching(resolve.OperationId, AtSend(send, resolve))).Token!;
         Ok(journal.Settle(resolve.OperationId, DispatchStatus.Confirmed, new RemoteReceipt(RemoteWhat.Thread, "PRRT_thread1", "version-2", T0), token: token));
         Refused(JournalCode.Conflict, journal.Prepare(resolve with { OperationId = "operation-resolve-2" }, send));
         Refused(JournalCode.Conflict, journal.Prepare(About(ActionOperation.ResolveThread, "operation-resolve-3", "PRRT_thread1", "version-3"), send));

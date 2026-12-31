@@ -194,7 +194,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
 
         // An action: kept, sent, confirmed, forgotten. The same operation is not kept a second time, so nobody is told to send it again.
         Ok(journal.Prepare(push, Sender(journal)));
-        Ok(journal.Dispatching(push.OperationId, Send(journal)));
+        Ok(journal.Dispatching(push.OperationId, AtSend(Send(journal), push)));
         Ok(journal.Settle(push.OperationId, DispatchStatus.Confirmed, Seen(push)));
         Ok(journal.Forget(ActionIntent.Record, push.OperationId));
         // (Since the second review an action and a repair are remembered by a mark, which no longer says what each ended as, or under which id a request was kept.)
@@ -349,7 +349,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         var (dispatcher, reader) = (Open(temp, new JournalClock(T0)), Open(temp, new JournalClock(T0)));
         var push = FactFixtures.PushIntent();
         Ok(dispatcher.Prepare(push, Sender(dispatcher)));
-        var leave = Ok(dispatcher.Dispatching(push.OperationId, Send(dispatcher)));
+        var leave = Ok(dispatcher.Dispatching(push.OperationId, AtSend(Send(dispatcher), push)));
         Assert.Matches("^[a-f0-9]{32}$", leave.Token);
         Assert.DoesNotContain(leave.Token!, File.ReadAllText(dispatcher.Path));   // what proves who was told is not left lying in the file
 
@@ -367,7 +367,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         // The dispatcher alone says the host refused, and only with what the host answered.
         var second = push with { OperationId = "operation-2", Commit = new string('9', 40) };   // another commit: the same push under a second id is the same operation, and is not kept (since the fourth review)
         Ok(dispatcher.Prepare(second, Sender(dispatcher)));
-        var token = Ok(dispatcher.Dispatching(second.OperationId, Send(dispatcher))).Token;
+        var token = Ok(dispatcher.Dispatching(second.OperationId, AtSend(Send(dispatcher), second))).Token;
         Refused(JournalCode.Invalid, dispatcher.Settle(second.OperationId, DispatchStatus.Failed, token: token));
         Ok(dispatcher.Settle(second.OperationId, DispatchStatus.Failed, token: token, hostAnswer: "422: the branch is protected"));
         var failed = dispatcher.Read().State;
@@ -474,7 +474,7 @@ public class EngineeringJournalReviewTests(ITestOutputHelper output)
         var push = FactFixtures.PushIntent();
         Ok(journal.Prepare(push, Sender(journal)));
         var older = File.ReadAllBytes(journal.Path);   // revision 1: kept, and not sent
-        Ok(journal.Dispatching(push.OperationId, Send(journal)));      // revision 2
+        Ok(journal.Dispatching(push.OperationId, AtSend(Send(journal), push)));      // revision 2
         Ok(journal.Cursor("page", 1, "first", Any(journal)));         // revision 3, with revision 2 as the copy before it
         // The file is put back as it was at revision 1 (a restore, a sync, a second machine): whole, with a digest that holds.
         File.WriteAllBytes(journal.Path, older);

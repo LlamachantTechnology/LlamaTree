@@ -344,7 +344,7 @@ public class EngineeringJournalEighthReviewTests(ITestOutputHelper output)
         static string Digest(string words) => EngineeringJournal.ContentDigest(words);
         var first = About(ActionOperation.Reply, "operation-reply-1", "PRRT_thread1", "v1") with { BodyDigest = Digest("Done.") };
         Ok(journal.Prepare(first, send));
-        var token = Ok(journal.Dispatching(first.OperationId, send)).Token!;
+        var token = Ok(journal.Dispatching(first.OperationId, AtSend(send, first))).Token!;
         Ok(journal.Settle(first.OperationId, DispatchStatus.Confirmed, new RemoteReceipt(RemoteWhat.Comment, "PRRT_thread1", "IC_reply1", T0), token: token));
 
         var second = first with { OperationId = "operation-reply-2" };
@@ -399,7 +399,7 @@ public class EngineeringJournalEighthReviewTests(ITestOutputHelper output)
         void Sent(ActionIntent intent, RemoteReceipt receipt)
         {
             Ok(journal.Prepare(intent, send));
-            var token = Ok(journal.Dispatching(intent.OperationId, send)).Token!;
+            var token = Ok(journal.Dispatching(intent.OperationId, AtSend(send, intent))).Token!;
             Ok(journal.Settle(intent.OperationId, DispatchStatus.Confirmed, receipt, token: token));
         }
         var reply = About(ActionOperation.Reply, "operation-reply-1", "PRRT_thread1");
@@ -665,8 +665,8 @@ public class EngineeringJournalEighthReviewTests(ITestOutputHelper output)
         Ok(Set(journal, Link, WatchState.Watching, PrPolicy.PublishRepairs));
         Assert.Contains("#13", Refused(JournalCode.PolicyForbids, journal.Dispatching(retry.OperationId, send)).Message);
         Ok(Set(journal, Other, WatchState.Watching, PrPolicy.PublishRepairs));
-        Assert.NotNull(Ok(journal.Dispatching(retry.OperationId, send)).Token);
-        Assert.NotNull(Ok(journal.Dispatching(reply.OperationId, send with { Watch = OtherKey })).Token);
+        Assert.NotNull(Ok(journal.Dispatching(retry.OperationId, AtSend(send, retry))).Token);
+        Assert.NotNull(Ok(journal.Dispatching(reply.OperationId, AtSend(send with { Watch = OtherKey }, reply))).Token);
         // It is still nobody's who names a watch it was not shown under.
         var third = Link with { BaseRef = "refs/heads/next", Number = 14, NodeId = "PR_kwDOExample14" };
         Ok(Set(journal, third, WatchState.Watching, PrPolicy.PublishRepairs));
@@ -706,14 +706,17 @@ public class EngineeringJournalEighthReviewTests(ITestOutputHelper output)
 
         // The pull request's own conversation: only where a whole reading handed the pull request's own id. The id the link was first
         // written with is the word of whoever wrote it. (Before: leave, on that word.)
-        var own = About(ActionOperation.Reply, "operation-reply-own", Link.NodeId!);
+        var own = About(ActionOperation.Reply, "operation-reply-own", Link.NodeId!) with
+        {
+            Expected = [new(RemoteWhat.PullRequest, Link.NodeId!, "version-1")]
+        };
         Ok(journal.Prepare(own, send));
         Refused(JournalCode.Unfenced, journal.Dispatching(own.OperationId, send));
         Refused(JournalCode.Unfenced, journal.Dispatching(own.OperationId, send with { Watch = Key }));
         Refused(JournalCode.Invalid, journal.SetSubjects(reader, Key, WatchSubjectKind.PullRequest, [Link.NodeId!, "PR_kwDOExample13"]));   // it is one
         Refused(JournalCode.Unfenced, journal.SetSubjects(Sender(journal).Under!, Key, WatchSubjectKind.PullRequest, [Link.NodeId!]));
         Ok(journal.SetSubjects(reader, Key, WatchSubjectKind.PullRequest, [Link.NodeId!]));
-        Assert.NotNull(Ok(journal.Dispatching(own.OperationId, send)).Token);
+        Assert.NotNull(Ok(journal.Dispatching(own.OperationId, AtSend(send, own))).Token);
     }
 
     [Fact]
@@ -739,7 +742,7 @@ public class EngineeringJournalEighthReviewTests(ITestOutputHelper output)
         Ok(journal.Prepare(retry, send));
         Refused(JournalCode.Unfenced, journal.Dispatching(retry.OperationId, send));
         Ok(journal.SetSubjects(reader, Key, WatchSubjectKind.Run, ["9001"]));
-        Assert.NotNull(Ok(journal.Dispatching(retry.OperationId, send)).Token);
+        Assert.NotNull(Ok(journal.Dispatching(retry.OperationId, AtSend(send, retry))).Token);
     }
 
     // ---------------------------------------------------------------- K: which watches a push asks
@@ -765,7 +768,7 @@ public class EngineeringJournalEighthReviewTests(ITestOutputHelper output)
             Ok(Set(journal, Other, WatchState.Watching, PrPolicy.Observe));
             Assert.Contains("#13", Refused(JournalCode.PolicyForbids, journal.Dispatching(push.OperationId, send)).Message);
             Ok(journal.Watch(Other, WatchState.Stopped, PrPolicy.Observe, "The pull request was closed.", closed));
-            Assert.NotNull(Ok(journal.Dispatching(push.OperationId, send)).Token);
+            Assert.NotNull(Ok(journal.Dispatching(push.OperationId, AtSend(send, push))).Token);
         }
 
         // One the person stopped is asked, and one the person paused; one the person forgot is not: they removed it.
@@ -777,7 +780,7 @@ public class EngineeringJournalEighthReviewTests(ITestOutputHelper output)
             Assert.Contains("#13", no.Message);
             Assert.Contains("forgets it", no.Message);
             Ok(journal.EndWatch(OtherKey, "Gone.", Acting(JournalActs.EndWatch, JournalActs.Ending(OtherKey, forget: true)), forget: true));
-            Assert.NotNull(Ok(journal.Dispatching(push.OperationId, send)).Token);
+            Assert.NotNull(Ok(journal.Dispatching(push.OperationId, AtSend(send, push))).Token);
         }
 
         // One that a machine first kept, to observe: it still refuses, and the words say what the person does about it.
@@ -806,7 +809,7 @@ public class EngineeringJournalEighthReviewTests(ITestOutputHelper output)
             Assert.Contains("withdraw it (Settle as superseded)", again.Message);
             Ok(journal.Settle(push.OperationId, DispatchStatus.Superseded));
             Ok(journal.Prepare(push with { OperationId = "operation-push-again" }, send));
-            Assert.NotNull(Ok(journal.Dispatching("operation-push-again", send)).Token);
+            Assert.NotNull(Ok(journal.Dispatching("operation-push-again", AtSend(send, push with { OperationId = "operation-push-again" }))).Token);
         }
     }
 
@@ -1110,7 +1113,7 @@ public class EngineeringJournalEighthReviewTests(ITestOutputHelper output)
         // Shown as its own kind, each is sent.
         Ok(journal.SetSubjects(reader, Key, WatchSubjectKind.Run, ["9001"]));
         Ok(journal.SetSubjects(reader, Key, WatchSubjectKind.Thread, ["PRRT_1", "PRRT_2"]));
-        foreach (var intent in new[] { retry, resolve, reply }) Assert.NotNull(Ok(journal.Dispatching(intent.OperationId, send)).Token);
+        foreach (var intent in new[] { retry, resolve, reply }) Assert.NotNull(Ok(journal.Dispatching(intent.OperationId, AtSend(send, intent))).Token);
     }
 
     // ---------------------------------------------------------------- whether a watch may still be read for

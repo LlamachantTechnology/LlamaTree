@@ -196,7 +196,8 @@ internal sealed record ActionIntent(string OperationId, string Operation, Action
                     break;
                 case ActionOperation.Reply:
                     if (Destination.Subject == null || BodyDigest == null) return "A reply is to one thread or conversation, with the very words approved for it.";
-                    if (!Expects(RemoteWhat.Thread, Destination.Subject, there: true)) return "A reply says which version of what it answers it was written for.";
+                    if (!Expects(RemoteWhat.Thread, Destination.Subject, there: true) && !Expects(RemoteWhat.PullRequest, Destination.Subject, there: true))
+                        return "A reply names the review thread or pull request conversation and the version it answers.";
                     if (Expected.Count != 1) return "A reply expects the version of what it answers, and nothing else: what else is expected would make the same reply another action.";
                     if (!Seen(RemoteWhat.Comment, Destination.Subject)) return "A reply is confirmed by a comment being read back under the very thread it answers, and by nothing else.";
                     break;

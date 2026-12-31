@@ -270,7 +270,17 @@ internal static partial class PullRequestFeedback
         var (bots, trusted, scope, exclusions) = (Ids(settings?.BotIds), Ids(settings?.TrustedReviewers), Paths(settings?.Scope), Paths(settings?.Exclusions ?? PrFeedbackSettings.DefaultExclusions));
 
         // What GitHub says of single comments beside their words: one last changed by another account than its author's, or hidden there, is not a named reviewer's word.
-        var marked = (ask.Marked ?? []).Where(m => m is { CommentId: not null } && (m.EditedByAnother || m.Minimized)).GroupBy(m => (m.Kind ?? FeedbackKind.ReviewComment) + "\n" + m.CommentId, StringComparer.Ordinal)
+        IEnumerable<PrCommentFact> Marks()
+        {
+            foreach (var mark in ask.Marked ?? []) yield return mark;
+            foreach (var c in o.ReviewComments ?? [])
+                if (c != null) yield return new(c.Id, GitHubMark.Holds(c.EditedByAnother), GitHubMark.Holds(c.Minimized));
+            foreach (var c in o.Conversation ?? [])
+                if (c != null) yield return new(c.Id, GitHubMark.Holds(c.EditedByAnother), GitHubMark.Holds(c.Minimized), FeedbackKind.Comment);
+            foreach (var r in o.Reviews ?? [])
+                if (r != null) yield return new(r.Id, GitHubMark.Holds(r.EditedByAnother), GitHubMark.Holds(r.Minimized), FeedbackKind.Review);
+        }
+        var marked = Marks().Where(m => m is { CommentId: not null } && (m.EditedByAnother || m.Minimized)).GroupBy(m => (m.Kind ?? FeedbackKind.ReviewComment) + "\n" + m.CommentId, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => (Edited: g.Any(m => m.EditedByAnother), Hidden: g.Any(m => m.Minimized)), StringComparer.Ordinal);
         // An id is known only within its kind: a review and a comment on a line can have the same one.
         string? NotTheirsOf(string kind, string id) => !marked.TryGetValue(kind + "\n" + id, out var fact) ? null
@@ -340,6 +350,7 @@ internal static partial class PullRequestFeedback
         // And on every listed thread's first comment being among what was read: of a thread without it, neither where it is nor who began it is known.
         var requestsRead = reviewsWhole && (commentsWhole || unreadComments != null) && (threadsWhole || commentsWhole && comments.Keys.All(inThreads.Contains))
             && threads.Values.All(t => (t.RootCommentId ?? t.CommentIds.FirstOrDefault(id => id != null)) is { } first && comments.ContainsKey(first));
+        bool Own(GitHubReviewComment c) => bots.Contains(c.Author.Id) || ask.OwnReplies?.Contains(FeedbackKind.ReviewComment + "\n" + c.Id) == true;
         Piece Thread(GitHubThread t)
         {
             var ids = t.CommentIds.Where(id => id != null).ToList();
@@ -352,14 +363,14 @@ internal static partial class PullRequestFeedback
             var (path, side, line) = (AFile(root?.Path) ? root!.Path : null, root?.Side is "LEFT" or "RIGHT" ? root.Side : null, root?.Line is > 0 ? root.Line : null);
             // The request is what the named reviewers wrote. Beside them only LlamaTree's own answer counts for anything: what anyone else wrote is shown, and changes nothing.
             // A comment of theirs that GitHub says was last changed by another account, or is hidden, is not their word: it is shown beside like anyone else's, with why.
-            var asked = found.Where(c => c != null && trusted.Contains(c.Author.Id) && NotTheirs(c) == null).Select(c => c!).ToList();
+            var asked = found.Where(c => c != null && !Own(c) && trusted.Contains(c.Author.Id) && NotTheirs(c) == null).Select(c => c!).ToList();
             var also = found.Where(c => c != null && !asked.Contains(c)).Select(c => c!).ToList();
             var notTheirs = root != null && trusted.Contains(author.Id) ? NotTheirs(root) : null;
-            var self = bots.Contains(author.Id);
+            var self = root != null && Own(root);
             // A thread read cut short is whole for this only where everything it did not list is at hand and none of it is by a named reviewer or by LlamaTree itself:
             // then the request is what was listed. Otherwise their later word, or LlamaTree's own answer, may be in what was not weighed.
-            var accounted = !t.Cut || beyond.GetValueOrDefault(t.Id) is { } unlisted && !unlisted.Any(c => trusted.Contains(c.Author.Id) || bots.Contains(c.Author.Id));
-            var answered = accounted && !self && found.LastOrDefault(c => c != null && (trusted.Contains(c.Author.Id) || bots.Contains(c.Author.Id))) is { } last && bots.Contains(last.Author.Id);
+            var accounted = !t.Cut || beyond.GetValueOrDefault(t.Id) is { } unlisted && !unlisted.Any(c => trusted.Contains(c.Author.Id) || Own(c));
+            var answered = accounted && !self && found.LastOrDefault(c => c != null && (trusted.Contains(c.Author.Id) || Own(c))) is { } last && Own(last);
             var @class = root == null || review != null && review.Author.Id != author.Id ? PrFeedbackClass.Unknown : reviewState switch
             {
                 PrReviewState.ChangesRequested => Asks(root.Body) ? PrFeedbackClass.Question : PrFeedbackClass.RequestedChange,
@@ -543,7 +554,7 @@ internal static partial class PullRequestFeedback
             Add(FeedbackKind.Comment, c.Id, c.Author, () =>
             {
                 var version = Canonical.Digest("prFeedback.comment", new JsonObject { ["body"] = c.Body.Digest, ["updatedAt"] = c.UpdatedAt is { } at ? FactRules.Time(at) : null });
-                var self = bots.Contains(c.Author.Id);
+                var self = bots.Contains(c.Author.Id) || ask.OwnReplies?.Contains(FeedbackKind.Comment + "\n" + c.Id) == true;
                 var notTheirs = trusted.Contains(c.Author.Id) ? NotTheirsOf(FeedbackKind.Comment, c.Id) : null;
                 return new(new(FeedbackKind.Comment, c.Id, version), c.Author, null, null, null, null, null, PrLocated.None, null, null, null, null, PrFeedbackClass.General,
                     self ? PrFeedbackDisposition.Suppressed : PrFeedbackDisposition.Informational, self ? PrFeedbackReason.Self : notTheirs != null ? MarkedAs(FeedbackKind.Comment, c.Id) : PrFeedbackReason.General,

@@ -359,6 +359,11 @@ internal static class Journals
     public static JournalPerson Acting(string act, string? subject = null, TimeProvider? clock = null) => JournalPerson.AtControls("a test", act, subject, clock ?? Clock.Value);
 
     /// <summary>A change the person makes: <see cref="Acting"/>, as the change is asked for.</summary>
+    // The confirmation in a record names the action. The control supplies the
+    // person's fresh act under the same lease for the actual handoff.
+    public static JournalWrite AtSend(JournalWrite lease, ActionIntent intent) =>
+        lease with { Actor = ReferenceActor.Person, By = Acting(JournalActs.Dispatching, JournalActs.Sending(intent.OperationId, intent.Payload)) };
+
     public static JournalWrite AsPerson(string act, string? subject = null, TimeProvider? clock = null, string? requestId = null, long? expected = null) =>
         JournalWrite.ByPerson(Acting(act, subject, clock), requestId, expected);
 

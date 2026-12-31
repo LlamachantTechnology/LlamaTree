@@ -175,7 +175,7 @@ public class EngineeringJournalTests
     public async Task Only_one_of_many_is_told_to_send_an_action()
     {
         using var temp = new TempFolder();
-        var push = FactFixtures.PushIntent();
+        var push = FactFixtures.PushIntent() with { Authorization = new(AuthorizationKind.Grant, "grant-for-automatic-send") };
         Ok(Open(temp).Prepare(push, Sender(Open(temp))));
         var windows = new[] { Open(temp), Open(temp, files: new OtherProcessFiles()) };
 
@@ -726,7 +726,7 @@ public class EngineeringJournalTests
         Assert.True(Ok(journal.Prepare(push, Sender(journal))).Replayed);                                    // kept again, it is the one that is kept
         Refused(JournalCode.Conflict, journal.Prepare(push with { Commit = push.Expected[0].Value }, Sender(journal)));       // the same id for another commit is another action
 
-        Ok(journal.Dispatching(push.OperationId, Send(journal)));
+        Ok(journal.Dispatching(push.OperationId, AtSend(Send(journal), push)));
         Refused(JournalCode.WrongState, journal.Dispatching(push.OperationId, Send(journal)));
         Assert.Equal(JournalNext.ReadBack, JournalNext.Of(journal.Read().State.Action(push.OperationId)!));
         Assert.True(Ok(journal.Prepare(push, Sender(journal))).Replayed);                                    // found again after a restart: still sent, not "kept and never sent"
@@ -797,7 +797,7 @@ public class EngineeringJournalTests
         var (repair, push) = (FactFixtures.Intent(), FactFixtures.PushIntent());
         Ok(journal.Reserve(repair));
         Ok(journal.Prepare(push, Sender(journal)));
-        Ok(journal.Dispatching(push.OperationId, Send(journal)));
+        Ok(journal.Dispatching(push.OperationId, AtSend(Send(journal), push)));
 
         Refused(JournalCode.WrongState, journal.Forget(ActionIntent.Record, push.OperationId));   // sent and not read back: forgetting it would let it be sent again
         Refused(JournalCode.WrongState, journal.Forget(RepairIntent.Record, repair.IntentId));

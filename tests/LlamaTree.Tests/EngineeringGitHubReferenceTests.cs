@@ -313,7 +313,7 @@ public class EngineeringGitHubReferenceTests(ITestOutputHelper output)
         var next = JournalNext.Of(kept);
         if (next == JournalNext.Send)
         {
-            if (!journal.Dispatching(kept.OperationId, Send(journal)).Ok) return;   // someone else has it, or the note couldn't be kept: then nothing is sent
+            if (!journal.Dispatching(kept.OperationId, AtSend(Send(journal), kept)).Ok) return;   // someone else has it, or the note couldn't be kept: then nothing is sent
             try { remote.Push(kept); }
             catch (IOException) { /* no answer came: what the host holds is the only thing that says */ }
             next = JournalNext.ReadBack;
