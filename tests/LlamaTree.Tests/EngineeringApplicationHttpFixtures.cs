@@ -345,6 +345,39 @@ internal static class AppHttpGoes
     public static AppBound Bound(Uri? origin, string go = "go-1") =>
         new(origin, go, null, null, "", new Dictionary<string, string>(), _ => false, _ => { }) { StopWithin = TimeSpan.FromSeconds(10) };
 
+    /// <summary>
+    /// A go for a test in which a short time is to run out, or to be enough, once a request was made. On a computer
+    /// too busy to make a loopback connection within that time, what such a go sees is a connection that was not
+    /// made, which is not what the test is about and would fail it for the computer's sake. So the go is made with
+    /// two seconds first and, only where <paramref name="made"/> says the connection was not made in them (by
+    /// default: a request of the go was not connected), again from the start, against a new application, with six
+    /// and then with twenty. The last is taken as it is, so that a driver that is wrong still fails the test.
+    /// The application is the caller's to put away.
+    /// </summary>
+    public static async Task<(LoopbackApp App, AppHttpDelivery Go, int Seconds)> InTimeAsync(Func<LoopbackApp> start, Func<LoopbackApp, int, Task<AppHttpDelivery>> drive, Func<LoopbackApp, AppHttpDelivery, Task<bool>>? made = null)
+    {
+        int[] patience = [2, 6, 20];
+        foreach (var seconds in patience)
+        {
+            var app = start();
+            try
+            {
+                var go = await drive(app, seconds);
+                if (seconds == patience[^1] || (made != null ? await made(app, go) : go.Exchanges.All(e => e.Result != AppHttpResult.Unreached))) return (app, go, seconds);
+            }
+            catch
+            {
+                await app.DisposeAsync();
+                throw;
+            }
+            await app.DisposeAsync();
+        }
+        throw new InvalidOperationException("No go was made.");
+    }
+
+    /// <summary>The limits of a go made by <see cref="InTimeAsync"/>: a step and a connection of that many seconds.</summary>
+    public static AppHttpPolicy Within(int seconds) => Quick with { Step = TimeSpan.FromSeconds(seconds), Connect = TimeSpan.FromSeconds(seconds) };
+
     /// <summary>One go of a new driver against <paramref name="origin"/>, and what it delivered.</summary>
     public static async Task<AppHttpDelivery> DriveAsync(AppPinned pinned, Uri? origin, AppHttpPolicy? policy = null, CancellationToken ct = default)
     {

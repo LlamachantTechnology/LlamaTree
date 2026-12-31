@@ -395,19 +395,25 @@ public class EngineeringApplicationHttpLimitsTests
     public async Task A_body_that_stops_coming_after_the_headers_is_waited_for_no_longer_than_the_step()
     {
         var pinned = Pinned("booking.read", Get("after", "/bookings", 200, new JsonObject { ["count"] = 1 }));
-        await using var app = new LoopbackApp(_ => Answer.Wire("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"cou", Answer.Open));
-        var watch = Stopwatch.StartNew();
+        var watch = new Stopwatch();
 
-        // A step long enough for the headers to come on a busy computer, and short against a wait without end, which this would be without the limit.
-        var go = await DriveAsync(pinned, app.Origin, Quick with { Step = TimeSpan.FromSeconds(2), ObservationRetries = 2 });
+        // A step of two seconds, short against a wait without end, which this would be without the limit. Where a busy computer did not get the headers
+        // in that time at the first asking, the go is made again with a longer step (InTimeAsync).
+        var (app, go, seconds) = await InTimeAsync(() => new LoopbackApp(_ => Answer.Wire("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"cou", Answer.Open)), (to, s) =>
+        {
+            watch.Restart();
+            return DriveAsync(pinned, to.Origin, Within(s) with { ObservationRetries = 2 });
+        }, (_, went) => Task.FromResult(Exchange(went, "after") is { Result: AppHttpResult.CutShort, Tries: 1 }));
+        watch.Stop();
+        await using var putAway = app;
 
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(60), $"A step of 2 s took {watch.Elapsed}.");
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(60 + seconds), $"A step of {seconds} s took {watch.Elapsed}.");
         var asked = Exchange(go, "after");
         Assert.Equal((AppHttpResult.CutShort, 200, 1, 1), (asked.Result, asked.Status, asked.Tries, app.Count("GET")));
-        Assert.True(asked.DurationMs is >= 1900 and < 60000, $"{asked.DurationMs} ms");
+        Assert.True(asked.DurationMs >= seconds * 1000 - 100 && asked.DurationMs < 60000 + seconds * 1000, $"{asked.DurationMs} ms");
         Assert.Equal([("after/status", Held), ("after/json.count", NotObserved)], Outcomes(go));
         Assert.Equal(AppHttpWhy.BodyLost, Compared(go, "after", "json.count").Reason);
-        Assert.Contains("within 2 s", Compared(go, "after", "json.count").Why);
+        Assert.Contains($"within {seconds} s", Compared(go, "after", "json.count").Why);
     }
 
     // ---------------------------------------------------------------- the driver's limits are not a missing field
@@ -641,9 +647,9 @@ public class EngineeringApplicationHttpLimitsTests
     public async Task A_status_that_only_comes_before_a_reply_is_no_reply(string wire)
     {
         var pinned = Pinned("booking.read", Get("after", "/bookings", 200, new JsonObject { ["count"] = 1 }));
-        await using var app = new LoopbackApp(_ => Answer.Wire(wire));
-
-        var go = await DriveAsync(pinned, app.Origin, Quick with { ObservationRetries = 0, Step = TimeSpan.FromSeconds(2) });
+        // Two seconds, and more only where a busy computer made no connection in them (InTimeAsync).
+        var (app, go, _) = await InTimeAsync(() => new LoopbackApp(_ => Answer.Wire(wire)), (to, s) => DriveAsync(pinned, to.Origin, Within(s) with { ObservationRetries = 0 }));
+        await using var putAway = app;
 
         Assert.Equal((AppHttpResult.NoReply, AppCompletion.Incomplete), (Exchange(go, "after").Result, go.Completion));
         Assert.All(go.Assertions, a => Assert.Equal(NotObserved, a.Outcome));

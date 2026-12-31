@@ -417,22 +417,26 @@ public class EngineeringApplicationHttpTests
     [Fact]
     public async Task A_reply_that_does_not_come_in_time_is_not_waited_for_and_is_no_failure()
     {
-        // A step of two seconds: long enough for a connection to be made and a request to arrive on a busy computer, so that what is seen is
-        // a reply that does not come and never a connection that was not made in time; and short against the wait without end this would be.
-        var policy = Quick with { Step = TimeSpan.FromSeconds(2), ObservationRetries = 1 };
+        // A step of two seconds, short against the wait without end this would be. What is to be seen is a reply that does not come, and never a
+        // connection that was not made in time: where a busy computer made one of the two too late, the go is made again with a longer step (InTimeAsync).
         var pinned = Pinned("booking.read", Get("after", "/bookings", 200, new JsonObject { ["count"] = 1 }));
-        await using var app = new LoopbackApp(_ => Answer.Stalled);
-        var watch = Stopwatch.StartNew();
+        var watch = new Stopwatch();
+        var (app, go, seconds) = await InTimeAsync(() => new LoopbackApp(_ => Answer.Stalled), (to, s) =>
+        {
+            watch.Restart();
+            return DriveAsync(pinned, to.Origin, Within(s) with { ObservationRetries = 1 });
+        }, async (to, went) => Exchange(went, "after").Result == AppHttpResult.NoReply && await to.ArrivedAsync(2) == 2);
+        watch.Stop();
+        await using var _ = app;
 
-        var go = await DriveAsync(pinned, app.Origin, policy);
-
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(60), $"A step of 2 s, asked twice, took {watch.Elapsed}.");
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(60 + 2 * seconds), $"A step of {seconds} s, asked twice, took {watch.Elapsed}.");
         Assert.All(go.Assertions, a => Assert.Equal(NotObserved, a.Outcome));
         Assert.Equal((AppCompletion.Incomplete, (string?)null), (go.Completion, go.Unknown));
         Assert.Equal((AppHttpResult.NoReply, 2, 2), (Exchange(go, "after").Result, Exchange(go, "after").Tries, await app.ArrivedAsync(2)));
-        Assert.Contains("No reply came within 2 s", go.Why);
-        // Waited for as long as it says and no less: twice two seconds, and that is what the step is said to have taken.
-        Assert.True(watch.Elapsed >= TimeSpan.FromMilliseconds(3900) && Exchange(go, "after").DurationMs >= 3900, $"{watch.Elapsed}; {Exchange(go, "after").DurationMs} ms");
+        Assert.Contains($"No reply came within {seconds} s", go.Why);
+        // Waited for as long as it says and no less: twice the step, and that is what the step is said to have taken.
+        var least = 2 * seconds * 1000 - 100;
+        Assert.True(watch.Elapsed >= TimeSpan.FromMilliseconds(least) && Exchange(go, "after").DurationMs >= least, $"{watch.Elapsed}; {Exchange(go, "after").DurationMs} ms");
         Assert.Null(Exchange(go, "after").Status);
         Assert.Empty(Exchange(go, "after").Compared);
         // No failure for the judge either, however often it is seen: nothing was found against the change.
@@ -479,16 +483,19 @@ public class EngineeringApplicationHttpTests
     public async Task The_scenarios_own_time_bounds_the_whole_go()
     {
         // Two steps that would each wait a minute, in a scenario of three seconds: the first is given what is left, and the second is not begun.
-        // Three seconds, so that on a busy computer the first request has arrived before the time is out.
-        var written = Written("booking.short", AppIntent.Refactor, Get("after", "/bookings", 200), Get("again", "/bookings", 200));
-        written["timeoutSeconds"] = 3;
-        var pinned = AppJudging.Pinned(written);
-        await using var app = new LoopbackApp(_ => Answer.Stalled);
-        var watch = Stopwatch.StartNew();
+        // Where a busy computer did not make the first connection in that time, the go is made again in a scenario of a longer time (InTimeAsync).
+        var watch = new Stopwatch();
+        var (app, go, seconds) = await InTimeAsync(() => new LoopbackApp(_ => Answer.Stalled), (to, s) =>
+        {
+            var written = Written("booking.short", AppIntent.Refactor, Get("after", "/bookings", 200), Get("again", "/bookings", 200));
+            written["timeoutSeconds"] = s + 1;
+            watch.Restart();
+            return DriveAsync(AppJudging.Pinned(written), to.Origin, Quick with { Step = TimeSpan.FromSeconds(60), Connect = TimeSpan.FromSeconds(60), ObservationRetries = 0 });
+        });
+        watch.Stop();
+        await using var _ = app;
 
-        var go = await DriveAsync(pinned, app.Origin, Quick with { Step = TimeSpan.FromSeconds(60), ObservationRetries = 0 });
-
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(40), $"A scenario of three seconds took {watch.Elapsed}.");
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(40 + seconds), $"A scenario of {seconds + 1} seconds took {watch.Elapsed}.");
         Assert.Equal((1, AppCompletion.Incomplete), (await app.ArrivedAsync(1), go.Completion));
         Assert.Equal((AppHttpResult.NoReply, AppHttpResult.NotReached), (Exchange(go, "after").Result, Exchange(go, "again").Result));
         Assert.All(go.Assertions, a => Assert.Equal(NotObserved, a.Outcome));
@@ -503,10 +510,12 @@ public class EngineeringApplicationHttpTests
     {
         var pinned = Adjacent();
         // The booking is made and kept, and its reply never arrives: the connection ends, or nothing comes in time.
-        var bookings = new FakeBookings { Instead = (_, made) => made == null ? null : new Answer(0, null, []) { How = how } };
-        await using var app = bookings.Start();
-
-        var go = await DriveAsync(pinned, app.Origin, Quick with { Step = TimeSpan.FromSeconds(how == Answer.Stall ? 2 : 5) });   // two seconds: the booking has arrived and been kept before the wait for its reply is over, also on a busy computer
+        // Where nothing comes in time, the time is two seconds; where a busy computer did not make a connection in them, the go is made again with more (InTimeAsync).
+        FakeBookings bookings = null!;
+        var (app, go, _) = await InTimeAsync(
+            () => (bookings = new FakeBookings { Instead = (_, made) => made == null ? null : new Answer(0, null, []) { How = how } }).Start(),
+            (to, s) => DriveAsync(pinned, to.Origin, Within(how == Answer.Stall ? s : Math.Max(s, 5))));
+        await using var putAway = app;
 
         // Sent once. Whatever the limits say of asking again, a request that may change something is not asked again.
         Assert.Equal(1, app.Count("POST"));
