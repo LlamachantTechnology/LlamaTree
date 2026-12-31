@@ -147,22 +147,31 @@ public class EngineeringApplicationHttpTraceTests
         Pinned("booking.many", [.. Enumerable.Range(0, steps).Select(i => Get($"s{i:000}", "/thing", 200, Fields(fields, name, expected)))]);
 
     [Fact]
-    public async Task A_scenario_that_expects_more_than_a_record_lists_is_not_driven_and_one_that_expects_as_many_is()
+    public async Task A_scenario_that_expects_more_than_a_record_lists_is_not_approved_and_not_driven_and_one_that_expects_as_many_is()
     {
         var body = Fields(199, f => $"f{f:000}", _ => 1).ToJsonString();
         await using var app = new LoopbackApp(_ => Answer.Json(200, body));
 
         // Ten steps of 199 fields and a status each: 2000 things, which is what a record lists.
         var most = await DriveAsync(Many(10, 199, f => $"f{f:000}", _ => 1), app.Origin);
-        Assert.Equal((AppCompletion.Complete, FactObject.MaxItems, FactObject.MaxItems, 10), (most.Completion, most.Assertions.Count, most.Assertions.Count(a => a.Outcome == Held), app.Connections));
+        Assert.Equal((AppCompletion.Complete, AppEvidence.MaxAssertions, AppEvidence.MaxAssertions, 10), (most.Completion, most.Assertions.Count, most.Assertions.Count(a => a.Outcome == Held), app.Connections));
 
-        // One step more: 2200 things. No record of such a go could be read, so nothing is sent, and what is delivered says so and reads back.
-        var more = await DriveAsync(Many(11, 199, f => $"f{f:000}", _ => 1), app.Origin);
+        // One step more: 2200 things. No record of such a go could be read. The first line of defence: it is not approved, so no go of it is asked for.
+        var refused = Assert.ThrowsAny<Exception>(() => Many(11, 199, f => $"f{f:000}", _ => 1));
+        Assert.Contains(AppRefused.InvalidExpectation, refused.Message);
+        Assert.Contains("2200", refused.Message);
+
+        // The driver without the store: an approved scenario given one step more afterwards, and handed to the driver as it is. The driver asks the
+        // scenario's rules itself, which refuse it, and nothing is sent; nothing is listed as not looked at either, and what is delivered reads back
+        // (DriveAsync). The driver's own count against the record's limit is behind that, and nothing reaches it: see AppHttpDriver.
+        var approved = Many(10, 199, f => $"f{f:000}", _ => 1);
+        var grown = approved with { Spec = approved.Spec with { Steps = [.. approved.Spec.Steps, approved.Spec.Steps[0] with { Id = "s010" }] } };
+        Assert.Equal(11, grown.Spec.Steps.Count);
+        var more = await DriveAsync(grown, app.Origin);
         Assert.Equal((AppCompletion.Unavailable, 10), (more.Completion, app.Connections));
         Assert.Empty(more.Exchanges);
         Assert.Empty(more.Assertions);
-        Assert.Contains("2200", more.Why);
-        Assert.Contains(FactObject.MaxItems.ToString(System.Globalization.CultureInfo.InvariantCulture), more.Why);
+        Assert.Contains("The scenario is not one its driver can be given", more.Why);
     }
 
     // ---------------------------------------------------------------- what is read against what a record keeps

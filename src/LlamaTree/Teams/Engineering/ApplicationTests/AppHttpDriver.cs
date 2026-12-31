@@ -439,7 +439,7 @@ internal sealed record AppHttpDelivery(AppPinned Pinned, string Completion, IRea
 /// (<see cref="AppHttpTransport.Problem"/>), whatever it is, a relative one included; and a scenario with a step or
 /// something expected that the evidence record can't name (<see cref="FactRules.Name"/>: at most 200 letters,
 /// digits, ".", "_" and "-"; a field's path may be 400 long in a scenario), since no go of it could be written
-/// down; a scenario that expects more things than a record of a go lists (<see cref="FactObject.MaxItems"/>),
+/// down; a scenario that expects more things than a record of a go lists (<see cref="AppEvidence.MaxAssertions"/>),
 /// for the same reason, and then nothing is listed as not looked at either; and a scenario with a step that keeps
 /// something of its reply and expects no status of it, since whether such a step was answered is read from its
 /// status.</para>
@@ -592,9 +592,10 @@ internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = nu
             : !Spec.Pinned ? "The scenario is not pinned and approved: nothing says what it runs with, so it is not driven."
             : Spec.DriverVersion != Version || pinned.Driver.Version != Version ? $"The scenario was approved for another version of the HTTP driver than this one ({Version.ToString(CultureInfo.InvariantCulture)})."
             : AppActions.Problem(Spec) is { } refused ? "The scenario is not one its driver can be given: " + AppText.Shown(refused.Why, MaxGiven)
-            // A record of a go lists so many things and no more: one of more is refused whole when it is read, so such a go would be evidence of nothing.
-            : Declared().Count > FactObject.MaxItems
-                ? $"The scenario expects {Declared().Count.ToString(CultureInfo.InvariantCulture)} things, and a record of a go lists {FactObject.MaxItems.ToString(CultureInfo.InvariantCulture)} at most: no go of it could be written down and read again, so nothing was sent."
+            // A record of a go lists so many things and no more (the record's own limit): one of more is refused whole when it is read, so such a go would be
+            // evidence of nothing. The scenario's rules refuse it too by now (above, and at approval), so this is defence in depth like the two below it.
+            : Declared().Count > AppEvidence.MaxAssertions
+                ? $"The scenario expects {Declared().Count.ToString(CultureInfo.InvariantCulture)} things, and a record of a go lists {AppEvidence.MaxAssertions.ToString(CultureInfo.InvariantCulture)} at most: no go of it could be written down and read again, so nothing was sent."
             // The two below are defence in depth, and with the rules as they are nothing reaches them: the scenario's own rules (AppActions.Problem,
             // above, which approval goes by too) refuse a name a record can't write and a step that keeps a value with no status, and a scenario
             // changed after it was approved is refused there as that. They stay so that what the driver promises (every delivery can be written
@@ -619,7 +620,7 @@ internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = nu
                 // Nothing is tried. What it expects, as far as that can be said and written down, was not looked at.
                 End(AppCompletion.Unavailable, unfit);
                 // (Not where they are more than a record lists: a list of them would make what is delivered unreadable, which is what was refused.)
-                if (Declared().Count <= FactObject.MaxItems)
+                if (Declared().Count <= AppEvidence.MaxAssertions)
                     foreach (var x in Declared().Where(x => FactRules.Name(x.Step) && FactRules.Name(x.Id))) Report(x, AppHttpSeen.NotObserved());
                 return;
             }
