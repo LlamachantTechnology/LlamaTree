@@ -111,9 +111,77 @@ internal static partial class JournalSecrets
     public static bool IsIssued(string? text)
     {
         if (string.IsNullOrEmpty(text)) return false;
-        try { return IssuedPlain().IsMatch(text) || Begin().IsMatch(text) || Signed(text); }
+        try { return Issued(text) || Plainer(text) is { } plainer && Issued(plainer); }
         catch (RegexMatchTimeoutException) { return true; }   // not looked through in time: not known to be clean
+        static bool Issued(string text) => IssuedPlain().IsMatch(text) || Begin().IsMatch(text) || Signed(text);
     }
+
+    /// <summary>
+    /// <paramref name="text"/> as it reads where it was written so as not to be found: letters of other alphabets
+    /// that look like Latin ones as those ("ghр_…" with a Cyrillic "р"), a few named entities as their characters
+    /// (<c>&amp;lowbar;</c>, <c>&amp;hyphen;</c>, <c>&amp;colon;</c>, <c>&amp;equals;</c>, <c>&amp;period;</c>, <c>&amp;sol;</c>,
+    /// <c>&amp;plus;</c>, <c>&amp;commat;</c>), and what is percent-encoded decoded once ("%3A", so a text that was encoded
+    /// twice and decoded once by whoever asks is read). Null where there is nothing of that in it. In one pass.
+    /// </summary>
+    /// <remarks>
+    /// Stated limits: a token cut in two by a line break is two halves and is not put together (joining lines
+    /// would make a token of any two words); a text encoded three times, an entity that is not in the list, and a
+    /// look-alike that is not in the table pass. Whoever asks has normalised the text once before (NFKC, marks,
+    /// "%XX", numeric entities): this is one step more, not all there could be.
+    /// </remarks>
+    internal static string? Plainer(string text)
+    {
+        var first = text.AsSpan().IndexOfAnyExcept(Unchanged);
+        if (first < 0) return null;
+        var plain = new System.Text.StringBuilder(text.Length).Append(text, 0, first);
+        var changed = false;
+        for (var i = first; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (c == '%' && i + 2 < text.Length && char.IsAsciiHexDigit(text[i + 1]) && char.IsAsciiHexDigit(text[i + 2]) && Convert.ToInt32(text.Substring(i + 1, 2), 16) is >= 0x20 and < 0x7f and var code)
+            {
+                plain.Append((char)code);
+                (i, changed) = (i + 2, true);
+            }
+            else if (c == '&' && Entity(text.AsSpan(i)) is var (length, of) && length > 0)
+            {
+                plain.Append(of);
+                (i, changed) = (i + length - 1, true);
+            }
+            else if (c > 0x7f && LookAlikes.TryGetValue(c, out var latin))
+            {
+                plain.Append(latin);
+                changed = true;
+            }
+            else plain.Append(c);
+        }
+        return changed ? plain.ToString() : null;
+
+        static (int Length, char Of) Entity(ReadOnlySpan<char> at)
+        {
+            foreach (var (name, of) in Entities)
+                if (at.StartsWith(name, StringComparison.Ordinal)) return (name.Length, of);
+            return (0, ' ');
+        }
+    }
+
+    private static readonly (string Name, char Of)[] Entities =
+    [
+        ("&lowbar;", '_'), ("&UnderBar;", '_'), ("&hyphen;", '-'), ("&dash;", '-'), ("&colon;", ':'), ("&equals;", '='), ("&period;", '.'), ("&sol;", '/'), ("&plus;", '+'), ("&commat;", '@'),
+    ];
+
+    // Letters of the Cyrillic and Greek alphabets that are drawn as a Latin letter is.
+    private static readonly Dictionary<char, char> LookAlikes = new()
+    {
+        ['а'] = 'a', ['е'] = 'e', ['о'] = 'o', ['р'] = 'p', ['с'] = 'c', ['х'] = 'x', ['у'] = 'y', ['і'] = 'i', ['ѕ'] = 's', ['ј'] = 'j', ['һ'] = 'h', ['ԁ'] = 'd', ['ԛ'] = 'q', ['ԝ'] = 'w', ['к'] = 'k', ['ӏ'] = 'l',
+        ['А'] = 'A', ['В'] = 'B', ['Е'] = 'E', ['К'] = 'K', ['М'] = 'M', ['Н'] = 'H', ['О'] = 'O', ['Р'] = 'P', ['С'] = 'C', ['Т'] = 'T', ['Х'] = 'X', ['І'] = 'I', ['Ѕ'] = 'S', ['Ј'] = 'J', ['У'] = 'Y',
+        ['ο'] = 'o', ['ν'] = 'v', ['ι'] = 'i', ['κ'] = 'k', ['ρ'] = 'p', ['α'] = 'a',
+        ['Α'] = 'A', ['Β'] = 'B', ['Ε'] = 'E', ['Ζ'] = 'Z', ['Η'] = 'H', ['Ι'] = 'I', ['Κ'] = 'K', ['Μ'] = 'M', ['Ν'] = 'N', ['Ο'] = 'O', ['Ρ'] = 'P', ['Τ'] = 'T', ['Υ'] = 'Y', ['Χ'] = 'X',
+    };
+
+    // What a text is made of when there is nothing to read otherwise: ASCII but "%" and "&".
+    private static readonly System.Buffers.SearchValues<char> Unchanged =
+        System.Buffers.SearchValues.Create(string.Concat(Enumerable.Range(0, 0x80).Select(i => (char)i).Where(c => c is not ('%' or '&'))));
 
     // A name that says what follows is a secret, and what follows. A part of a path is not such a name: nothing
     // before it may be a letter, a digit, "/" or (but for the name's own first words) "_" or "-".
@@ -128,8 +196,52 @@ internal static partial class JournalSecrets
     private static partial Regex Carried();
 
     // In free words besides: a Basic header's value, a cookie, and what follows a password's name with no sign between.
-    [GeneratedRegex("""(?i:\bbasic)\s+(?=[A-Za-z0-9+/]*(?:[0-9+/]|[a-z][A-Z]))[A-Za-z0-9+/]{12,}={0,2}(?![A-Za-z0-9])|(?i:\b(?:set-)?cookie)\s*[:=]""", RegexOptions.CultureInvariant, MatchTimeout)]
+    [GeneratedRegex("""(?i:\bbasic)\s+(?=[A-Za-z0-9+/]*(?:[0-9+/]|[a-z][A-Z]))[A-Za-z0-9+/]{12,}={0,2}(?![A-Za-z0-9])""", RegexOptions.CultureInvariant, MatchTimeout)]
     private static partial Regex Worded();
+
+    // A cookie that is given: after "cookie" or "set-cookie" and ":" or "=", on the same line, something of the form name=value whose
+    // value is 8 characters or more with a digit and a letter among them, or 24 or more of anything. ("See the cookie: it is set
+    // twice" and "Set-Cookie: theme=dark; Path=/" give none.) Each line is read once from its first such word.
+    private static bool CookieIn(string text)
+    {
+        for (var at = 0; (at = text.IndexOf("cookie", at, StringComparison.OrdinalIgnoreCase)) >= 0;)
+        {
+            var after = at + 6;
+            var line = text.AsSpan(after).IndexOfAny('\r', '\n');
+            var end = line < 0 ? text.Length : after + line;
+            if (at == 0 || !char.IsAsciiLetterOrDigit(text[at - 1]) && text[at - 1] != '_')
+            {
+                var from = after;
+                while (from < end && char.IsWhiteSpace(text[from])) from++;
+                if (from < end && text[from] is ':' or '=')
+                {
+                    var rest = text.AsSpan(from + 1, end - from - 1);
+                    while (rest.Length > 0)
+                    {
+                        var cut = rest.IndexOfAny(';', ' ', '\t');
+                        var part = cut < 0 ? rest : rest[..cut];
+                        if (part.IndexOf('=') is >= 1 and var sign)
+                        {
+                            var value = part[(sign + 1)..].Trim("\"',");
+                            if (value.Length >= 24 || value.Length >= 8 && value.ContainsAnyInRange('0', '9') && value.ContainsAny(Letters)) return true;
+                        }
+                        if (cut < 0) break;
+                        rest = rest[(cut + 1)..];
+                    }
+                    at = end;   // the rest of the line was read
+                    continue;
+                }
+            }
+            at = after;
+        }
+        return false;
+    }
+
+    // A member of a JSON object (or of something written like one) whose name says it is a secret, with a text for its value:
+    // "password":"…", "apiKey": "…", 'client_secret': '…'. The name may have words before the secret's own ("userPassword", "db_token").
+    [GeneratedRegex("""["'][A-Za-z0-9_\-]{0,40}?(?<name>password|passwd|passphrase|pwd|pw|pass|secret|token|api[_\-]?key|access[_\-]?key|private[_\-]?key|account[_\-]?key|shared[_\-]?access[_\-]?key|client[_\-]?secret|credentials?|signature|sig|auth)["'][^\S\r\n]{0,8}:[^\S\r\n]{0,8}["'](?<value>[^"'\\\r\n]{4,200})["']""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, MatchTimeout)]
+    private static partial Regex Member();
 
     // A run of the letters a key is written in, from 40: judged by what it is made of (see Wordy).
     [GeneratedRegex("""(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/_\-]{32,}(?![A-Za-z0-9+/_\-])""", RegexOptions.CultureInvariant, MatchTimeout)]
@@ -232,6 +344,7 @@ internal static partial class JournalSecrets
 
     private static readonly System.Buffers.SearchValues<char> HexDigits = System.Buffers.SearchValues.Create("0123456789abcdefABCDEF");
     private static readonly System.Buffers.SearchValues<char> Base32Capitals = System.Buffers.SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567");
+    private static readonly System.Buffers.SearchValues<char> SmallHex = System.Buffers.SearchValues.Create("0123456789abcdef");
     private static readonly System.Buffers.SearchValues<char> Letters = System.Buffers.SearchValues.Create("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
 
     // The body of a key block with its first line gone: three lines or more of base64, the first of them full (64).
@@ -289,7 +402,11 @@ internal static partial class JournalSecrets
     [GeneratedRegex("""^[0-9]{1,4}:[A-Za-z]+[0-9]*$""", RegexOptions.CultureInvariant, MatchTimeout)]
     private static partial Regex HostsId();
 
-    private static readonly HashSet<string> Keywords = new(StringComparer.OrdinalIgnoreCase) { "none", "null", "nil", "true", "false", "undefined", "empty", "default", "optional", "required", "missing", "unset" };
+    private static readonly HashSet<string> Keywords = new(StringComparer.OrdinalIgnoreCase) { "none", "null", "nil", "true", "false", "undefined", "empty", "default", "optional", "required", "missing", "unset",
+        // What is said of a password, and what stands in a place where one will be: after a password's name and a colon these are no password.
+        "changeme", "example", "placeholder", "password", "secret", "redacted", "hidden", "masked", "removed", "rotated", "revoked", "unknown", "expired", "invalid", "incorrect", "mismatch", "rejected", "accepted", "disabled",
+        "enabled", "protected", "encrypted", "forbidden", "changed", "unchanged", "mandatory", "forgotten", "confirmed", "verified", "generated", "randomised", "randomized", "different", "identical", "sensitive",
+    };
 
     private static readonly string[] Passwords = ["password", "passwd", "passphrase", "pwd", "pw", "pass"];
 
@@ -476,6 +593,13 @@ internal static partial class JournalSecrets
     }
 
     /// <summary>Whether a long run is a key and not a name: it has digits and both cases, and some part of it between "-", "_", "/" and "+" does not read as a word or a number.</summary>
+    private static bool FewDigits(ReadOnlySpan<char> part)
+    {
+        var digits = 0;
+        foreach (var c in part) if (char.IsAsciiDigit(c)) digits++;
+        return digits <= 3;
+    }
+
     private static bool KeyLike(string run)
     {
         if (Base32(run)) return true;
@@ -486,10 +610,35 @@ internal static partial class JournalSecrets
         while (true)
         {
             var cut = span.IndexOfAny("-_/+");
-            if (!Wordy(cut < 0 ? span : span[..cut])) return true;
+            var part = cut < 0 ? span : span[..cut];
+            // (Between "/": a commit's id or a digest in small hexadecimal, as an address of a file at a commit has it, is no key. Alone it is no such run.)
+            var id = part.Length is >= 7 and <= 64 && !part.ContainsAnyExcept(SmallHex) && run.Contains('/');
+            // (And a file's or a folder's name written as words run together, "PullRequestFeedbackReader", is a name there as it is alone.)
+            var named = run.Contains('/') && part.Length <= 80 && FewDigits(part) && Camel(part);
+            if (!id && !named && !Wordy(part)) return true;
             if (cut < 0) return false;
             span = span[(cut + 1)..];
         }
+    }
+
+    /// <summary>
+    /// Whether a long run is something that is published and says so: a digest with its make before it ("sha512-…",
+    /// as a page says what a script must be), or a public key of SSH (after "ssh-ed25519", "ssh-rsa", "ssh-dss",
+    /// "ecdsa-sha2-nistp256" and their like, a run that begins "AAAA"). A long run of base64 that stands by itself is
+    /// still taken for a key.
+    /// </summary>
+    private static bool Published(string text, int at, int length)
+    {
+        var run = text.AsSpan(at, length);
+        if (run.StartsWith("sha512-") || run.StartsWith("sha384-") || run.StartsWith("sha256-") || run.StartsWith("sha1-")) return true;
+        if (!run.StartsWith("AAAA")) return false;
+        var end = at;
+        while (end > 0 && text[end - 1] is ' ' or '\t') end--;
+        if (end == at) return false;
+        var start = end;
+        while (start > 0 && end - start < 40 && (char.IsAsciiLetterOrDigit(text[start - 1]) || text[start - 1] is '-' or '@' or '.')) start--;
+        var make = text.AsSpan(start, end - start);
+        return make is "ssh-ed25519" or "ssh-rsa" or "ssh-dss" or "sk-ssh-ed25519@openssh.com" or "sk-ecdsa-sha2-nistp256@openssh.com" || make.StartsWith("ecdsa-sha2-nistp") && make.Length <= 22;
     }
 
     private static bool KeyedIn(string text, bool words)
@@ -504,6 +653,11 @@ internal static partial class JournalSecrets
             else if (sep.Contains(':'))
             {
                 if (value.Length >= 4 && !Ordinary(value) && !Harmless(name, value)) return true;
+                // "password: correcthorsebatterystaple": after a password's own name and a colon, letters alone are one where they are 8 or
+                // more, the line ends with them, and they are not a word that is said of passwords (Keywords). Where the sentence goes
+                // on, after "pass" ("CI pass: everything"), and after any other name ("token: expired"), letters alone are a word.
+                var letters = value.TrimEnd('.', ',', ';', ')', '!', '?', '"', '\'');
+                if (letters.Length >= 8 && !letters.AsSpan().ContainsAnyExcept(Letters) && !m.Groups["more"].Success && !name.Equals("pass", StringComparison.OrdinalIgnoreCase) && Passwords.Contains(name, StringComparer.OrdinalIgnoreCase) && !Keywords.Contains(letters)) return true;
             }
             // "the password is hunter2", "pass hunter2": in free words, after a password's own name, a word of letters and digits.
             // With no "is" between, the word begins with a letter ("pass 12of12 checks" is a count); and after the whole word
@@ -512,6 +666,8 @@ internal static partial class JournalSecrets
             else if (words && name.StartsWith('p') | name.StartsWith('P') && value.Length >= 6 && value.Any(char.IsAsciiDigit) && value.Any(char.IsAsciiLetter)
                 && (sep.Trim().Length > 0 || char.IsAsciiLetter(value[0]) && (name.Length < 8 || !m.Groups["more"].Success || !Numbered().IsMatch(value)))) return true;
         }
+        foreach (Match m in Member().Matches(text))
+            if (!Harmless(m.Groups["name"].Value, m.Groups["value"].Value)) return true;
         foreach (Match m in Carried().Matches(text))
         {
             if (m.Groups["signin"].Success) return true;
@@ -523,11 +679,14 @@ internal static partial class JournalSecrets
 
     private static bool RunIn(string text)
     {
-        if (Worded().IsMatch(text) || Body().IsMatch(text) || Der().IsMatch(text)) return true;
+        if (Worded().IsMatch(text) || CookieIn(text) || Body().IsMatch(text) || Der().IsMatch(text)) return true;
         if (NamedHexIn(text)) return true;
         // (From 32 characters a run is looked at for base32 alone, and from 40 for everything a key is told by.)
         foreach (Match m in Long().Matches(text))
+        {
+            if (Published(text, m.Index, m.Length)) continue;
             if (m.Length >= 40 ? KeyLike(m.Value) : Base32(m.Value)) return true;
+        }
         return false;
     }
 
@@ -540,7 +699,7 @@ internal static partial class JournalSecrets
     public static SecretKind? Kind(string? text, bool words = false)
     {
         if (string.IsNullOrEmpty(text)) return null;
-        try { return KindIn(text, words); }
+        try { return KindIn(text, words) ?? (Plainer(text) is { } plainer ? KindIn(plainer, words) : null); }
         catch (RegexMatchTimeoutException) { return SecretKind.Run; }   // not looked through in time: not known to be clean
     }
 
