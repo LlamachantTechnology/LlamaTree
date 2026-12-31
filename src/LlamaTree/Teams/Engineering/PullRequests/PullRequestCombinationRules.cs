@@ -66,6 +66,57 @@ internal static partial class PullRequestCombinations
     // ---------------------------------------------------------------- what a candidate's history may be
 
     /// <summary>
+    /// Brings into <paramref name="store"/> what a judgment of the difference between the trees
+    /// <paramref name="from"/> and <paramref name="to"/> reads, each object held to its id and written there from
+    /// the bytes that were hashed (<see cref="PullRequestHeads.TrueStore"/>): the two trees and every folder in
+    /// which they differ, on either side, and with <paramref name="files"/> every file in which they differ too.
+    /// Null when that is done and git, started in the store, lists the difference from what is there; else why
+    /// nothing is decided.
+    /// <para>
+    /// What to bring is asked of git in the person's repository, and that answer decides nothing: it only says
+    /// which objects to read. Git in the store is then asked the same, where it can read nothing but what was
+    /// hashed. Where the first answer came from other bytes than were hashed (a folder kept twice, once truly
+    /// and once not), the second needs a folder that is not in the store, git fails, and it is refused. Whoever
+    /// judges then asks git in the store, never in the person's repository. A submodule's commit is another
+    /// repository's and is not read.
+    /// </para>
+    /// </summary>
+    internal static async Task<string?> BringDifferenceAsync(PullRequestHeadsOptions options, string repo, PullRequestHeads.TrueStore store, string from, string to, bool files, CancellationToken ct)
+    {
+        const string Twice = "A folder or a file of the candidate is kept in this repository in more than one copy, and one of them is not what its id says: what git lists from the copies that are true is not what it lists from the repository as it is. "
+            + "What is sent would not be what is looked at here, so nothing is decided by it. (git fsck --full says which.)";
+        if ((await store.TakeAsync(options, repo, [from, to], ct)).Problem is { } top) return top;
+        if (from == to) return null;
+        string[] list = ["diff-tree", "-r", "-t", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none", "-z", from, to, "--"];
+        // The objects a listing names: the folders (and the files) on either side of each line. Null when it can't be read.
+        HashSet<string>? Named(GitResult raw)
+        {
+            if (!raw.Ok || raw.Truncated) return null;
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var entry in raw.Text.Split('\0'))
+            {
+                if (!entry.StartsWith(':') || entry.Split(' ') is not [var was, var now, var before, var after, _]) continue;
+                if (was != ":160000" && (files || was == ":040000") && GitIds.Full(before) && before.Trim('0').Length > 0) ids.Add(before);
+                if (now != "160000" && (files || now == "040000") && GitIds.Full(after) && after.Trim('0').Length > 0) ids.Add(after);
+            }
+            return ids;
+        }
+        if (Named(await Git(options, repo, list, ct, max: 8 << 20)) is not { } wanted) return "Git couldn't list what the candidate changes so that each folder and file of it could be held to its id, so it isn't taken.";
+        if ((await store.TakeAsync(options, repo, wanted, ct)).Problem is { } untrue) return untrue;
+        return Named(await store.GitAsync(options, list, ct, max: 8 << 20)) is { } again && again.SetEquals(wanted) ? null : Twice;
+    }
+
+    /// <summary>Who a commit's own bytes say committed it: the name and the address, as they are written there; null when they aren't a commit's.</summary>
+    private static (string Name, string Address)? Committer((string Type, byte[] Bytes) commit)
+    {
+        if (commit.Type != "commit") return null;
+        foreach (var line in Encoding.UTF8.GetString(commit.Bytes).Split("\n\n", 2)[0].Split('\n'))
+            if (line.StartsWith("committer ", StringComparison.Ordinal) && line.LastIndexOf('<') is var open and > 10 && line.IndexOf('>', open) is var close and > 0)
+                return (line[10..open].TrimEnd(), line[(open + 1)..close]);
+        return null;
+    }
+
+    /// <summary>
     /// The one rule for what a candidate may bring with it, used wherever a candidate is taken: before a result is
     /// accepted, when it is combined, when a change is carried over, and before publication. Null as the problem
     /// when <paramref name="candidate"/> may be taken as a change to <paramref name="head"/>; else why not. With it,
@@ -92,30 +143,6 @@ internal static partial class PullRequestCombinations
     /// it is held only for commits LlamaTree made itself; that a worker's commits are the worker's follows from
     /// their being on no ref that isn't the run's, not from what they say.
     /// </summary>
-    /// <summary>
-    /// Why the difference between the trees <paramref name="from"/> and <paramref name="to"/> can't be gone by,
-    /// or null when it can: the two trees, and every folder and file in which they differ (on either side), are
-    /// read as their bytes and each held to its id (<see cref="PullRequestHeads.TrueObjectsAsync"/>). A folder
-    /// whose bytes were exchanged is either one of the two at the top or one git lists as differing, and so is
-    /// read; what is the same on both sides by its id is not read (see there). A submodule's commit is another
-    /// repository's and is not read.
-    /// </summary>
-    private static async Task<string?> TrueDifferenceAsync(PullRequestHeadsOptions options, string repo, string from, string to, CancellationToken ct)
-    {
-        if ((await PullRequestHeads.TrueObjectsAsync(options, repo, [from, to], ct)).Problem is { } top) return top;
-        if (from == to) return null;
-        var raw = await Git(options, repo, ["diff-tree", "-r", "-t", "--raw", "--no-abbrev", "--no-renames", "-z", from, to, "--"], ct, max: 8 << 20);
-        if (!raw.Ok || raw.Truncated) return "Git couldn't list what the candidate changes so that each folder and file of it could be held to its id, so it isn't taken.";
-        var ids = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var entry in raw.Text.Split('\0'))
-        {
-            if (!entry.StartsWith(':') || entry.Split(' ') is not [var was, var now, var before, var after, _]) continue;
-            if (was != ":160000" && GitIds.Full(before) && before.Trim('0').Length > 0) ids.Add(before);
-            if (now != "160000" && GitIds.Full(after) && after.Trim('0').Length > 0) ids.Add(after);
-        }
-        return (await PullRequestHeads.TrueObjectsAsync(options, repo, ids, ct)).Problem;
-    }
-
     internal static async Task<(string? Problem, IReadOnlyList<ChainCommit> Chain)> HistoryAsync(PullRequestHeadsOptions options, string repo, string runId, string head, string candidate, CandidateTerms? terms, CancellationToken ct = default)
     {
         static (string?, IReadOnlyList<ChainCommit>) No(string why) => (why, []);
@@ -142,7 +169,10 @@ internal static partial class PullRequestCombinations
             if (PullRequestHeads.Header(commits[link.Commit]) is not { } own || !own.Parents.SequenceEqual(link.Parents))
                 return No($"What git says {GitIds.Short(link.Commit)} is built on is not what the commit itself says, so the candidate isn't taken. (A file beside the repository's objects says otherwise; git fsck --full and git commit-graph verify say more.)");
         if (PullRequestHeads.Header(commits[head]) is not { } headIs || PullRequestHeads.Header(commits[candidate]) is not { } candidateIs) return No("The head or the candidate is not a commit, so the candidate isn't taken.");
-        if (await TrueDifferenceAsync(options, repo, headIs.Tree, candidateIs.Tree, ct) is { } differs) return No(differs);
+        var (store, unmade) = await PullRequestHeads.StoreAsync(options, repo, ct);
+        if (store == null) return No(unmade!);
+        using (store)
+            if (await BringDifferenceAsync(options, repo, store, headIs.Tree, candidateIs.Tree, files: true, ct) is { } differs) return No(differs);
 
         var kept = await Git(options, repo, ["for-each-ref", "--format=%(objectname) %(refname)", "refs/llamatree/"], ct, max: 4 << 20);
         if (!kept.Ok || kept.Truncated) return No("Git couldn't list what is kept here, so the candidate's history can't be checked and it isn't taken.");
@@ -161,8 +191,8 @@ internal static partial class PullRequestCombinations
             {
                 var record = (terms.Approved ?? []).FirstOrDefault(a => a.Status == MergeStatus.Made && a.Commit == commit && a.Parents != null && a.Parents.SequenceEqual(parents));
                 var pinned = keptBy[commit].Any(name => PullRequestRefs.Kind(runId, name) == "merge");
-                var who = parents.Count == 2 && record != null && pinned ? await Git(options, repo, ["log", "-1", "--format=%cn%x00%ce", commit, "--"], ct) : null;
-                approved = who is { Ok: true } && who.Text.Trim().Split('\0') is [var name, var address]
+                // Who committed it, from the commit's own bytes as they were held to its id above.
+                approved = parents.Count == 2 && record != null && pinned && Committer(commits[commit]) is var (name, address)
                     && name == CandidateBuilder.Identity["GIT_COMMITTER_NAME"] && address == CandidateBuilder.Identity["GIT_COMMITTER_EMAIL"];
                 if (!approved)
                     return No($"The candidate holds a merge ({GitIds.Short(commit)}) that isn't one the person approved for this pull request. Everything its other parent {GitIds.Short(parents[1])} holds would be sent along with it: a merge comes into the branch only as one that was approved, made here and recorded by the run.");
@@ -177,9 +207,9 @@ internal static partial class PullRequestCombinations
             }
         }
 
-        var marked = await Git(options, repo, ["rev-list", "--first-parent", "--max-count=1", "--fixed-strings", "--grep=" + Marker, candidate, "^" + head, "--"], ct);
-        if (!marked.Ok) return No("Whether the candidate holds a commit made only to be tested couldn't be checked, so it isn't taken.");
-        if (marked.Text.Trim().Length > 0) return No("The candidate is, or holds, a commit that says of itself that it was made to be tested. A commit made to be tested is never published: only a candidate is.");
+        // What each commit says of itself, from its own bytes as they were held to its id above.
+        if (chain.Any(c => Encoding.UTF8.GetString(commits[c.Commit].Bytes).Split("\n\n", 2) is [_, var message] && message.Contains(Marker, StringComparison.Ordinal)))
+            return No("The candidate is, or holds, a commit that says of itself that it was made to be tested. A commit made to be tested is never published: only a candidate is.");
 
         // Whatever holds the oldest of them holds every commit it could share with the candidate.
         var oldest = chain[^1].Commit;
@@ -225,17 +255,31 @@ internal static partial class PullRequestCombinations
     /// (<see cref="PullRequestProtected.Build"/>) and a change of whether a file may be run are taken only where
     /// the scope names that very file, by its exact path; that holds for a file the change creates as well. What
     /// the person named for the project (<see cref="PullRequestHeadsOptions.Project"/>) is asked with both.
+    /// <para>
+    /// Every commit of the chain, the commit each is made on and every folder in which the two differ is read as
+    /// its bytes, held to its id, and judged from those bytes (<see cref="BringDifferenceAsync"/>): also the
+    /// folders of a commit in the middle, which the difference between the head and the candidate doesn't show.
+    /// </para>
     /// </summary>
     internal static async Task<string?> ScopeProblemAsync(PullRequestHeadsOptions options, string repo, IReadOnlyList<ChainCommit> chain, IReadOnlyList<string> scope, CancellationToken ct = default)
     {
         if (scope.Count == 0 || scope.Any(string.IsNullOrWhiteSpace)) return "No files were named that the result may change. A result is taken only within what was named: none named is none allowed, never anywhere.";
         var changed = new SortedSet<string>(StringComparer.Ordinal);
         var (modules, links, modes) = (new List<string>(), new List<string>(), new List<string>());
+        // What each commit changes is listed by git in a store that holds only what was held to its id here: the
+        // commit, the one it is made on, and every folder in which the two differ. Nothing else can be read there.
+        using var store = chain.Any(c => c.Parents.Count == 1) ? (await PullRequestHeads.StoreAsync(options, repo, ct)).Store : null;
         foreach (var commit in chain.Where(c => c.Parents.Count == 1))
         {
+            if (store == null) return "A store of LlamaTree's own to judge what the result changes in couldn't be made, so it isn't taken.";
+            var (ends, untrue) = await store.TakeAsync(options, repo, [commit.Parents[0], commit.Commit], ct);
+            if (ends == null) return untrue;
+            if (PullRequestHeads.Header(ends[commit.Commit]) is not { } own || !own.Parents.SequenceEqual(commit.Parents) || PullRequestHeads.Header(ends[commit.Parents[0]]) is not { } below)
+                return $"What {GitIds.Short(commit.Commit)} is built on is not what the commit itself says, so what it changes isn't judged.";
+            if (await BringDifferenceAsync(options, repo, store, below.Tree, own.Tree, files: false, ct) is { } differs) return differs;
             // Both names of a rename count: it changes the place it left as well. With what each was and is (a
             // file, a link, another repository's commit), which the names alone don't say.
-            var diff = await Git(options, repo, ["diff-tree", "-r", "--no-commit-id", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "-z", commit.Parents[0], commit.Commit, "--"], ct, max: 4 << 20);
+            var diff = await store.GitAsync(options, ["diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "-z", below.Tree, own.Tree, "--"], ct, max: 4 << 20);
             if (!diff.Ok || diff.Truncated) return "Git couldn't list what the result changed" + (diff.Truncated ? ": it's too much to check." : ": " + diff.Error.Trim());
             var parts = diff.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length % 2 != 0) return "Git's list of what the result changed couldn't be read, so it isn't taken.";

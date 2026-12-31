@@ -386,3 +386,31 @@ internal sealed class PrCheckout : IDisposable
         catch (UnauthorizedAccessException) { }
     }
 }
+
+/// <summary>How a test reads what a permit's push is started with: the command gives that to a process about to be started and to nothing else, so a process is made ready and read.</summary>
+internal static class PushCommandReading
+{
+    /// <summary>Variables that have to be absent when git is started, which the machine the tests run on need not have: put there first, so that their being taken away shows.</summary>
+    private static readonly string[] MustGo = ["GIT_SSL_NO_VERIFY", "GIT_CONFIG_PARAMETERS", "GIT_PUSH_OPTION_COUNT"];
+
+    /// <summary>
+    /// The variables git would be started with, as overrides of the process's own: every variable the command
+    /// leaves on a process made ready by it, and null for each that was there before and is gone. That the
+    /// folder and the arguments it puts there are its own is asked in passing.
+    /// </summary>
+    public static IReadOnlyDictionary<string, string?> Started(this PushCommand command)
+    {
+        var start = new ProcessStartInfo("git");
+        start.ArgumentList.Add("zz-not-the-commands");
+        foreach (var name in MustGo) start.Environment[name] = "zz-set-before";
+        var before = start.Environment.Keys.ToList();
+        command.Apply(start);
+        Assert.Equal(command.Folder, start.WorkingDirectory);
+        Assert.Equal(command.Arguments, start.ArgumentList);
+        Assert.False(start.UseShellExecute);
+        var all = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (var (name, value) in start.Environment) all[name] = value;
+        foreach (var name in before.Where(n => !start.Environment.ContainsKey(n))) all[name] = null;
+        return all;
+    }
+}

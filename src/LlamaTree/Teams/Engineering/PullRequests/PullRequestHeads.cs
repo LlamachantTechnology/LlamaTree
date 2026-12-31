@@ -139,6 +139,8 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         {
             if (nothing is { } known && known.Root == root && Good(known.Hooks, known.Empty)) return (known.Hooks, known.Empty);
             var maker = new JournalFiles();
+            // Looked at before anything is done to it: an access list is never set through a link.
+            if (Linked(root)) throw new IOException("The folder git's empty files are kept in is a link, so git isn't started.");
             maker.MakeFolder(root);
             foreach (var name in new[] { "", "-" + Guid.NewGuid().ToString("N") })
             {
@@ -151,6 +153,13 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
             }
             throw new IOException("A folder with no hooks in it couldn't be made for git, so git isn't started.");
         }
+    }
+
+    /// <summary>Whether there is something at <paramref name="path"/> that stands for another place (a link, a junction), asked of the thing itself and not of what it points to. Nothing there is no link.</summary>
+    internal static bool Linked(string path)
+    {
+        try { return File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint); }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return false; }
     }
 
     private static readonly string[] Own = ["GIT_INDEX_FILE", "GIT_WORK_TREE"];
@@ -399,6 +408,15 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     /// A repository that borrows objects from a folder outside itself (objects/info/alternates) is given no
     /// permit (<see cref="ObjectsAsync"/>).
     /// </para>
+    /// <para>
+    /// The person's own settings are trusted, a file a worker can write is not: where they name a file to
+    /// include or a folder of hooks inside the person's repository or a checkout of it, nothing is permitted
+    /// and the key and the place are said (<see cref="PointsBackAsync"/>). And a push goes to a host: an address
+    /// that is a folder or "file:" is no address of the repository a pull request is into and is in neither of
+    /// the two forms that are taken (https, ssh), so it is given no permit. A git that receives on this machine
+    /// would read the person's own hooks. A test sends to a bare repository of its own by exchanging the address
+    /// in what a process was made ready with, never through a permit.
+    /// </para>
     /// </summary>
     internal static async Task<(PushTarget? Target, string? Why)> PushTargetAsync(PullRequestHeadsOptions options, string repo, string remote, PrBinding binding, CancellationToken ct = default)
     {
@@ -455,6 +473,8 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         var (host, unmade) = await SendingAsync(options, format!, objects, ct);
         if (host == null) return (null, unmade + " Nothing is prepared to be sent.");
         using var asking = host;
+        // The person's own settings are trusted; a file or a folder of hooks they name inside the repository is not.
+        if (await PointsBackAsync(options, repo, host, ct) is { } back) return (null, back);
         if (await SettingsAsync(options, host.Folder, ct, before: host.Named) is not { } personal) return (null, "Your own settings couldn't be read where the push is started, so how it would reach the host can't be told. Nothing is prepared to be sent.");
 
         var remarks = new List<string>
@@ -514,7 +534,7 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         ]);
         if (await StandsAsync(options, host.Folder, pins, stand, address, ct, host.Named) is { } not)
             return (null, $"A push to {into} couldn't be pinned to its address: {not} Nothing is prepared to be sent.");
-        return (new PushTarget(address, shown, https.Success ? "https" : "ssh", stand, pins, remarks, format!, objects), null);
+        return (new PushTarget(address, shown, https.Success ? "https" : "ssh", stand, pins, remarks, format!, objects, repo), null);
     }
 
     [GeneratedRegex(@"^(?<how>[A-Za-z][A-Za-z0-9+.-]*://)?(?<before>[^@/]*@)?(?<host>[^/:]+)(?<rest>.*)$", RegexOptions.Singleline)]
@@ -591,17 +611,26 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     /// Repositories left behind by a push that was never finished are removed here when they are a day old.
     /// </para>
     /// </summary>
-    internal static async Task<(SendingRepository? Repository, string? Why)> SendingAsync(PullRequestHeadsOptions options, string format, IReadOnlyList<string> objects, CancellationToken ct = default)
+    internal static Task<(SendingRepository? Repository, string? Why)> SendingAsync(PullRequestHeadsOptions options, string format, IReadOnlyList<string> objects, CancellationToken ct = default) =>
+        OwnAsync(options, format, objects, "A repository of LlamaTree's own to start the push in couldn't be made", ct);
+
+    /// <summary>
+    /// A bare repository of the app's own under the safe root, made as <see cref="SendingAsync"/> says. With
+    /// <paramref name="objects"/> it reaches those object folders; with none (null) it reaches nothing: it holds
+    /// only what is written into it (<see cref="TrueStore"/>). The folder all of them lie in is looked at for a
+    /// link before anything is done to it, and again after: an access list is never set through a link.
+    /// </summary>
+    private static async Task<(SendingRepository? Repository, string? Why)> OwnAsync(PullRequestHeadsOptions options, string format, IReadOnlyList<string>? objects, string No, CancellationToken ct)
     {
-        const string No = "A repository of LlamaTree's own to start the push in couldn't be made";
         string root, folder;
         try
         {
             Nothing(options);
             root = Path.Combine(Path.GetFullPath(options.SafeRoot ?? Path.Combine(SessionStore.AppDataFolder, "engineering", "git-nothing")), "send");
             var maker = new JournalFiles();
+            if (Linked(root)) return (null, No + ": its folder is a link.");
             maker.MakeFolder(root);
-            if (new DirectoryInfo(root).Attributes.HasFlag(FileAttributes.ReparsePoint)) return (null, No + ": its folder is a link.");
+            if (Linked(root)) return (null, No + ": its folder is a link.");
             foreach (var old in new DirectoryInfo(root).EnumerateDirectories().Where(d => d.CreationTimeUtc < DateTime.UtcNow.AddDays(-1)).Take(20)) Remove(old.FullName);
             folder = Path.Combine(root, Guid.NewGuid().ToString("N"));
             maker.MakeFolder(folder);
@@ -613,6 +642,7 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
             if (format is not ("sha1" or "sha256")) return Fail(No + ": this repository names its objects in a way that is not known here.");
             var init = await GitAsync(options, root, ["init", "--quiet", "--bare", "--template=", "--object-format=" + format, "--", folder], ct);
             if (!init.Ok) return Fail(No + ": " + init.Error.Trim());
+            if (objects == null) return (made, null);
             var info = Path.Combine(folder, "objects", "info");
             Directory.CreateDirectory(info);
             // One object folder to a line, as git reads the file; a path here has no line feed, and none begins with "#" or a quote (each is a whole path from a drive or from "/").
@@ -624,6 +654,161 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         catch (OperationCanceledException) { made.Dispose(); throw; }
 
         (SendingRepository?, string?) Fail(string why) { made.Dispose(); return (null, why); }
+    }
+
+    /// <summary>
+    /// A store of the app's own that holds only objects whose bytes were held to their ids here: a bare repository
+    /// under the safe root (<see cref="OwnAsync"/>) that borrows from nowhere (no objects/info/alternates), into
+    /// which each object is written by this code, from the very bytes that were hashed
+    /// (<see cref="TakeAsync"/>). A git command that judges is run in it (<see cref="GitAsync"/>) and not in the
+    /// person's repository: an object that was not hashed is not there, so git fails and nothing is decided.
+    /// <para>
+    /// Why: git reads an object from where a file says it is, and which copy it reads when there are several (a
+    /// loose file, an older or a newer pack, a folder the repository borrows from) depends on what it read before.
+    /// So bytes hashed in one git and a judgment made by another are not of the same bytes by anything but luck.
+    /// Here they are: the judging git can read no other copy than the one that was hashed.
+    /// </para>
+    /// Removed when disposed. Bounded: no more than four times <see cref="MaxTrueObjects"/> objects and
+    /// <see cref="MaxTrueBytes"/> bytes in all.
+    /// </summary>
+    internal sealed class TrueStore : IDisposable
+    {
+        private readonly SendingRepository repository;
+        private readonly Dictionary<string, (string Type, byte[] Bytes)> held = new(StringComparer.Ordinal);
+        private long bytes;
+
+        internal TrueStore(SendingRepository repository) => this.repository = repository;
+
+        public void Dispose() => repository.Dispose();
+
+        /// <summary>Git in the store and nowhere else.</summary>
+        public Task<GitResult> GitAsync(PullRequestHeadsOptions options, IEnumerable<string> args, CancellationToken ct, int? max = null, string? stdin = null) =>
+            PullRequestHeads.GitAsync(options, repository.Folder, [.. repository.Named, .. args], ct, max: max, stdin: stdin);
+
+        /// <summary>
+        /// The objects <paramref name="ids"/> name, read from <paramref name="repo"/>, each held to its id
+        /// (<see cref="TrueObjectsAsync"/>) and then written into the store from those bytes; null with why when
+        /// one can't be. One that is in the store already is not read again: it is given as it was kept.
+        /// </summary>
+        public async Task<(IReadOnlyDictionary<string, (string Type, byte[] Bytes)>? Objects, string? Problem)> TakeAsync(PullRequestHeadsOptions options, string repo, IEnumerable<string> ids, CancellationToken ct)
+        {
+            var wanted = ids.Distinct(StringComparer.Ordinal).ToList();
+            var (read, problem) = await TrueObjectsAsync(options, repo, wanted.Where(id => !held.ContainsKey(id)), ct);
+            if (read == null) return (null, problem);
+            try
+            {
+                foreach (var (id, (type, content)) in read)
+                {
+                    if (held.Count >= 4 * MaxTrueObjects || (bytes += content.Length) > MaxTrueBytes)
+                        return (null, $"More than {4 * MaxTrueObjects} commits, folders and files, or more than {MaxTrueBytes >> 20} MB of them, would have to be read to hold each to its id, which is more than is looked through, so nothing is decided by them.");
+                    var file = Path.Combine(repository.Folder, "objects", id[..2], id[2..]);
+                    Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                    await using (var to = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.None))
+                    await using (var packed = new System.IO.Compression.ZLibStream(to, System.IO.Compression.CompressionLevel.Fastest))
+                    {
+                        packed.Write(Encoding.ASCII.GetBytes($"{type} {content.Length}\0"));
+                        packed.Write(content);
+                    }
+                    held[id] = (type, content);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or NotSupportedException)
+            {
+                return (null, "What was read couldn't be kept where it is judged, so nothing is decided by it: " + ex.Message);
+            }
+            return (wanted.ToDictionary(id => id, id => held[id], StringComparer.Ordinal), null);
+        }
+    }
+
+    /// <summary>A new <see cref="TrueStore"/> that names its objects as <paramref name="repo"/> does; null with why when it can't be made.</summary>
+    internal static async Task<(TrueStore? Store, string? Why)> StoreAsync(PullRequestHeadsOptions options, string repo, CancellationToken ct = default)
+    {
+        var format = await GitAsync(options, repo, ["rev-parse", "--show-object-format"], ct);
+        if (!format.Ok) return (null, "Git couldn't say how this repository names its objects, so nothing is decided by it.");
+        var (made, why) = await OwnAsync(options, format.Text.Trim(), null, "A store of LlamaTree's own to judge in couldn't be made", ct);
+        return made == null ? (null, why + ", so nothing is decided.") : (new TrueStore(made), null);
+    }
+
+    /// <summary>
+    /// Why no push is prepared from <paramref name="repo"/> while the person's own settings (git's global file) or
+    /// the system's point back into it; null when they don't. Those files are the person's and are trusted; a
+    /// file or a folder inside the person's repository or a checkout of it is one a worker can write at any
+    /// moment, and what the settings read from there is then the worker's word in the person's name. Refused:
+    /// a file to include ("include.path", and the path of every "includeIf", whether or not its condition holds
+    /// here) that lies there; any setting that was read from a file lying there; and a folder of hooks
+    /// ("core.hooksPath") that lies there or is not a whole path (it is then the hooks folder of whichever
+    /// repository git runs in). Asked as git lists its settings with where each is from, in the person's
+    /// repository and, when given, in the repository the push is started in (<paramref name="host"/>). The key
+    /// and the place are said; a setting's value is said only where it is that place.
+    /// </summary>
+    internal static async Task<string?> PointsBackAsync(PullRequestHeadsOptions options, string repo, SendingRepository? host, CancellationToken ct = default)
+    {
+        const string Unread = "Whether your own settings name a file or a folder of hooks inside this repository couldn't be asked, so nothing is prepared to be sent.";
+        var common = await GitAsync(options, repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"], ct);
+        var trees = await GitAsync(options, repo, ["worktree", "list", "--porcelain"], ct, max: 1 << 20);
+        if (!common.Ok || common.Text.Trim().Length == 0 || !trees.Ok || trees.Truncated) return Unread;
+        var places = new List<string>();
+        var comparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+        void Place(string path)
+        {
+            try
+            {
+                places.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)));
+                places.Add(Path.TrimEndingDirectorySeparator(JournalPaths.Final(path)));
+            }
+            catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException or UnauthorizedAccessException) { }
+        }
+        Place(common.Text.Trim());
+        foreach (var line in trees.Text.Replace("\r", "").Split('\n'))
+            if (line.StartsWith("worktree ", StringComparison.Ordinal)) Place(line["worktree ".Length..]);
+        bool Under(string path) => places.Any(p => path.Equals(p, comparison) || path.StartsWith(p + Path.DirectorySeparatorChar, comparison));
+        bool Inside(string path)
+        {
+            try
+            {
+                if (Under(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)))) return true;
+                try { return Under(Path.TrimEndingDirectorySeparator(JournalPaths.Final(path))); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return false; }
+        }
+        static string Cut(string text) => text.Length > 200 ? text[..200] + "…" : text;
+        const string Then = " A file or a folder there can be written by whoever works in the repository, and what your settings read from it would be theirs in your name. Nothing is prepared to be sent. Take that setting away or point it outside the repository and its checkouts, then ask again.";
+
+        foreach (var (folder, before) in new (string? Folder, IReadOnlyList<string> Before)[] { (repo, []), (host?.Folder, host?.Named ?? []) })
+        {
+            if (folder == null) continue;
+            var listed = await GitAsync(options, folder, [.. before, "config", "--show-scope", "--show-origin", "--null", "--list"], ct, max: 4 << 20);
+            if (!listed.Ok || listed.Truncated) return Unread;
+            // A scope, a NUL, where it is from, a NUL; then a key, a line feed, the value, a NUL.
+            var parts = listed.Text.Split('\0');
+            for (var i = 0; i + 2 < parts.Length; i += 3)
+            {
+                var (scope, origin) = (parts[i], parts[i + 1]);
+                if (scope is not ("global" or "system")) continue;
+                var (key, value) = parts[i + 2].Split('\n', 2) is [var k, var v] ? (k, v) : (parts[i + 2], "");
+                var from = origin.StartsWith("file:", StringComparison.Ordinal) ? origin[5..] : null;
+                if (from != null && Inside(from))
+                    return $"A file that {ScopeWords(scope)} include (include.path, or the path of an includeIf) lies inside this repository or a checkout of it: {Cut(from)}." + Then;
+                var include = key == "include.path" || key.StartsWith("includeif.", StringComparison.Ordinal) && key.EndsWith(".path", StringComparison.Ordinal);
+                if (!include && key != "core.hookspath") continue;
+                var shown = key == "core.hookspath" ? "core.hooksPath" : key == "include.path" ? key : "includeIf." + Cut(key["includeif.".Length..]);
+                string? target;
+                try
+                {
+                    var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    target = value.StartsWith("~/", StringComparison.Ordinal) ? Path.Combine(home, value[2..])
+                        : value.StartsWith("%(prefix)/", StringComparison.Ordinal) || Path.IsPathFullyQualified(value) ? value
+                        : include && from != null && Path.GetDirectoryName(Path.GetFullPath(from)) is { } beside ? Path.GetFullPath(value, beside) : null;
+                }
+                catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { target = null; }
+                if (!include && target == null)
+                    return $"Among {ScopeWords(scope)}, {shown} names a folder of hooks that is not a whole path ({Cut(value)}): it is then the folder of that name in whichever repository git runs in, this one included." + Then;
+                if (target != null && Inside(target))
+                    return $"Among {ScopeWords(scope)}, {shown} names {(include ? "a file to include" : "a folder of hooks")} inside this repository or a checkout of it: {Cut(value)}." + Then;
+            }
+        }
+        return null;
     }
 
     /// <summary>
@@ -935,7 +1120,11 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
     /// turns that off. What a judgment rests on is therefore read through here: a commit's tree and parents
     /// (<see cref="CommitAsync"/>, and so <see cref="TreeAsync"/> and <see cref="ParentsAsync"/>), every commit
     /// between a head and its candidate, and every tree and file in which the two differ
-    /// (<see cref="PullRequestCombinations.HistoryAsync"/>). What is not: the trees and files a candidate has
+    /// (<see cref="PullRequestCombinations.HistoryAsync"/>), and for each commit between them the folders in
+    /// which it differs from the one it is made on (<see cref="PullRequestCombinations.ScopeProblemAsync"/>).
+    /// Git's own judgments of these (what differs, the diff that is shown) are made in a store that holds only
+    /// the bytes that were hashed (<see cref="TrueStore"/>), so that hashing and judging are of the same bytes.
+    /// What is not: the trees and files a candidate has
     /// unchanged from its head (the repository sent to has those already, under their true ids), and what a
     /// merge reads beside them. Sending needs none of this: whoever receives names every object by its bytes,
     /// so bytes under a false id arrive under their true one and the branch can't be set to an id that isn't there.

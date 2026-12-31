@@ -263,8 +263,7 @@ public sealed class EngineeringGitHubHeadEighthReviewTests : IDisposable
         return await GitService.RunAsync(command.Folder, command.Arguments, environment: environment);
     }
 
-    /// <summary>The variables the command's git is started with.</summary>
-    private static IReadOnlyDictionary<string, string?> Started(PushCommand command) => command.Environment;
+    private static IReadOnlyDictionary<string, string?> Started(PushCommand command) => command.Started();
 
     // ---- 3: the person's own settings name nothing a worker can write ----
 

@@ -380,8 +380,8 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
     {
         var given = command.Arguments[^2];
         Assert.Equal("--end-of-options", command.Arguments[^3]);
-        var reads = await GitService.RunAsync(f.Owner, ["ls-remote", "--get-url", "--end-of-options", given], environment: command.Environment);
-        var listed = await GitService.RunAsync(f.Owner, ["-c", "remote.zzprobe.url=" + given, "remote", "-v"], environment: command.Environment);
+        var reads = await GitService.RunAsync(f.Owner, ["ls-remote", "--get-url", "--end-of-options", given], environment: command.Started());
+        var listed = await GitService.RunAsync(f.Owner, ["-c", "remote.zzprobe.url=" + given, "remote", "-v"], environment: command.Started());
         Assert.True(reads.Ok && listed.Ok, reads.Error + listed.Error);
         var pushes = listed.Text.Split('\n').Where(l => l.StartsWith("zzprobe\t", StringComparison.Ordinal) && l.TrimEnd().EndsWith(" (push)", StringComparison.Ordinal)).Select(l => l.TrimEnd()["zzprobe\t".Length..^" (push)".Length]).ToList();
         return (reads.Text.Trim(), Assert.Single(pushes));
@@ -439,12 +439,12 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
         foreach (var needed in new[] { "--no-verify", "--no-follow-tags", "--recurse-submodules=no", "--no-signed", "--porcelain" }) Assert.Contains(needed, command.Arguments);
         Assert.DoesNotContain(command.Arguments, a => a is "--force" or "-f" or "--all" or "--mirror" or "--tags" || a.StartsWith("--push-option", StringComparison.Ordinal) || a.StartsWith("-o", StringComparison.Ordinal));
         // What it is started with: no hook, no settings from whatever started the app, no prompt.
-        var settings = Enumerable.Range(0, int.Parse(command.Environment["GIT_CONFIG_COUNT"]!)).ToDictionary(i => command.Environment[$"GIT_CONFIG_KEY_{i}"]!, i => command.Environment[$"GIT_CONFIG_VALUE_{i}"]!, StringComparer.OrdinalIgnoreCase);
+        var settings = Enumerable.Range(0, int.Parse(command.Started()["GIT_CONFIG_COUNT"]!)).ToDictionary(i => command.Started()[$"GIT_CONFIG_KEY_{i}"]!, i => command.Started()[$"GIT_CONFIG_VALUE_{i}"]!, StringComparer.OrdinalIgnoreCase);
         Assert.Equal(("false", "no", "", "true"), (settings["push.followTags"], settings["push.recurseSubmodules"], settings["push.pushOption"], settings["http.sslVerify"]));
         Assert.False(Directory.EnumerateFileSystemEntries(settings["core.hooksPath"]).Any());
-        Assert.True(command.Environment.ContainsKey("GIT_SSL_NO_VERIFY") && command.Environment["GIT_SSL_NO_VERIFY"] == null);
-        Assert.True(command.Environment.ContainsKey("GIT_CONFIG_PARAMETERS") && command.Environment["GIT_CONFIG_PARAMETERS"] == null);
-        Assert.Equal("0", command.Environment["GIT_TERMINAL_PROMPT"]);
+        Assert.True(command.Started().ContainsKey("GIT_SSL_NO_VERIFY") && command.Started()["GIT_SSL_NO_VERIFY"] == null);
+        Assert.True(command.Started().ContainsKey("GIT_CONFIG_PARAMETERS") && command.Started()["GIT_CONFIG_PARAMETERS"] == null);
+        Assert.Equal("0", command.Started()["GIT_TERMINAL_PROMPT"]);
         // The address is said for a person to read, and nothing that is printed of the permit or the command holds a setting.
         Assert.DoesNotContain("url.", command.ToString());
 
@@ -472,7 +472,7 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
         // repository, which is what that address stands for here; everything else is the command as it was given,
         // and this git may speak to nothing but a folder.
         var bare = f.Remote.Replace('\\', '/');
-        var environment = new Dictionary<string, string?>(command.Environment, StringComparer.Ordinal) { ["GIT_ALLOW_PROTOCOL"] = "file" };
+        var environment = new Dictionary<string, string?>(command.Started(), StringComparer.Ordinal) { ["GIT_ALLOW_PROTOCOL"] = "file" };
         var exchanged = 0;
         foreach (var name in environment.Keys.Where(k => k.StartsWith("GIT_CONFIG_KEY_", StringComparison.Ordinal)).ToList())
             if (environment[name] is { } key && key.StartsWith("url." + PrCheckout.Address + ".", StringComparison.Ordinal))
@@ -526,10 +526,10 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
         Assert.Equal(elsewhere, f.Git(f.Owner, "ls-remote", "--get-url", PrCheckout.Address));
 
         Assert.Equal((PrCheckout.Address, PrCheckout.Address), await WouldAsync(command));
-        var read = await GitService.RunAsync(f.Owner, ["config", "--get-all", "push.pushOption"], environment: command.Environment);
+        var read = await GitService.RunAsync(f.Owner, ["config", "--get-all", "push.pushOption"], environment: command.Started());
         // Whatever the file that now counts says of push options, the last word is that there are none.
         Assert.Equal("", read.Text.Split('\n')[^2]);
-        Assert.Equal("false", (await GitService.RunAsync(f.Owner, ["config", "--get", "push.followTags"], environment: command.Environment)).Text.Trim());
+        Assert.Equal("false", (await GitService.RunAsync(f.Owner, ["config", "--get", "push.followTags"], environment: command.Started())).Text.Trim());
     }
 
     [Fact]
@@ -552,8 +552,8 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
         Assert.NotNull(permit);
         var command = await permit.PushAsync();
         Assert.NotNull(command);
-        Assert.DoesNotContain(command.Environment, v => v.Key.StartsWith("GIT_CONFIG_", StringComparison.Ordinal) && v.Value != null && v.Value.Contains(elsewhere, StringComparison.Ordinal));
-        foreach (var name in new[] { "GIT_CONFIG_PARAMETERS", "GIT_SSL_NO_VERIFY", "GIT_PUSH_OPTION_COUNT" }) Assert.True(command.Environment.ContainsKey(name) && command.Environment[name] == null, name);
+        Assert.DoesNotContain(command.Started(), v => v.Key.StartsWith("GIT_CONFIG_", StringComparison.Ordinal) && v.Value != null && v.Value.Contains(elsewhere, StringComparison.Ordinal));
+        foreach (var name in new[] { "GIT_CONFIG_PARAMETERS", "GIT_SSL_NO_VERIFY", "GIT_PUSH_OPTION_COUNT" }) Assert.True(command.Started().ContainsKey(name) && command.Started()[name] == null, name);
         Assert.Equal((PrCheckout.Address, PrCheckout.Address), await WouldAsync(command));
     }
 
@@ -644,7 +644,7 @@ public sealed class EngineeringGitHubHeadSixthReviewTests : IDisposable
             Assert.True(refused.Permit != null, refused.Check.Why);
             Assert.Contains(refused.Remarks, r => r.Contains("sslverify", StringComparison.OrdinalIgnoreCase) && r.Contains("not used for sending", StringComparison.Ordinal));
             using var command = (await refused.Permit.PushAsync())!;
-            Assert.Equal("true", (await GitService.RunAsync(command.Folder, ["config", "--get-urlmatch", "http.sslVerify", PrCheckout.Address], environment: command.Environment)).Text.Trim());
+            Assert.Equal("true", (await GitService.RunAsync(command.Folder, ["config", "--get-urlmatch", "http.sslVerify", PrCheckout.Address], environment: command.Started())).Text.Trim());
         }
 
         // Over ssh no certificate is asked for: the setting is nothing to it.
