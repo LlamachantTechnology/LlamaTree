@@ -36,10 +36,11 @@ internal sealed class RemoteActionQueue(EngineeringJournal journal, PrLink link)
     }
 
     internal async Task DispatchAsync(ActionIntent intent, JournalPerson? by,
-        Func<Task<Func<Task<HostDelivery>>>> prepare, CancellationToken ct)
+        Func<Task<Func<Task<HostDelivery>>>> prepare, CancellationToken ct, GrantUse? permit = null)
     {
-        if (intent.Authorization.Kind != AuthorizationKind.Confirmation || by?.Act != JournalActs.Dispatching ||
-            by.Subject != JournalActs.Sending(intent.OperationId, intent.Payload))
+        if (permit == null ? intent.Authorization.Kind != AuthorizationKind.Confirmation || by?.Act != JournalActs.Dispatching ||
+            by.Subject != JournalActs.Sending(intent.OperationId, intent.Payload)
+            : by != null || intent.Authorization != permit.Authorization || intent.Operation != ActionOperation.Push)
             throw new ArgumentException("Confirm the exact action shown in the window.");
         var acquired = journal.Acquire(JournalLeases.Sender, Guid.NewGuid().ToString("N"), TimeSpan.FromMinutes(2));
         Require(acquired);
@@ -62,7 +63,8 @@ internal sealed class RemoteActionQueue(EngineeringJournal journal, PrLink link)
                 Require(journal.Settle(id, DispatchStatus.Superseded, how: write));
                 throw;
             }
-            var dispatched = journal.Dispatching(id, write with { Watch = link.Fingerprint, By = by });
+            JournalAnswer Handoff() => journal.Dispatching(id, write with { Watch = link.Fingerprint, By = by });
+            var dispatched = permit == null ? Handoff() : permit.Dispatch(intent, Handoff);
             Require(dispatched);
             if (dispatched.Replayed || dispatched.Token == null) return;
             HostDelivery outcome;

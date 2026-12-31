@@ -108,9 +108,12 @@ public sealed class EngineeringGitHubRepairTests : IDisposable
 
     private sealed class PublishReading(PrCheckout f) : IPublicationHost
     {
-        public Task<PublicationReading> ReadAsync(PrLink link, CancellationToken ct) =>
-            Task.FromResult(new PublicationReading(link, "up/repo", "me", "first", f.H1, f.B0, true, false, true,
-                [new(link, f.H1, f.B0, false, "writer", null)], [], null, f.Clock.GetUtcNow(), null));
+        public Task<PublicationReading> ReadAsync(PrLink link, CancellationToken ct)
+        {
+            var head = f.Git(f.Remote, "rev-parse", link.HeadRef);
+            return Task.FromResult(new PublicationReading(link, "up/repo", "me", "first", head, f.B0, true, false, true,
+                [new(link, head, f.B0, false, "writer", null)], [], null, f.Clock.GetUtcNow(), null));
+        }
         public Task<HostDelivery> CreateDraftAsync(PrLink link, DraftText text, CancellationToken ct) =>
             throw new InvalidOperationException();
     }
@@ -346,12 +349,60 @@ public sealed class EngineeringGitHubRepairTests : IDisposable
     }
 
     [Fact]
-    public async Task Clean_reviews_and_a_real_target_check_are_needed_before_the_repair_can_advance()
+    public async Task A_grant_uses_the_linked_child_review_and_exact_push_and_advances_only_on_its_receipt()
     {
         var runs = await Arrange();
         var before = f.Snapshot();
+        var parent = runs.Of("run1")!.Run;
         var repairs = RepairsFor(runs);
-        var child = await repairs.StartAsync(order, Latest);
+        var link = reading.Link;
+        reading = reading with { Policy = PrPolicy.PublishRepairs };
+        Ok(journal.WatchesKnown(Acting(JournalActs.WatchesKnown, clock: TimeProvider.System)));
+        Ok(Set(journal, link, WatchState.Watching, reading.Policy, clock: TimeProvider.System));
+        var seen = new AutomationObservation("me", "writer", "ci", order.Configuration, "first", f.H1, f.B0,
+            "failing", "booking", ["b.txt"], true, true, false);
+        var grant = new RepairGrant(link.Fingerprint, reading.Policy, seen.Account, f.H1, f.B0, seen.Generation,
+            [seen.Author], [seen.Producer], ["b.txt"], [seen.Profile], order.Allowance, 2, DateTime.UtcNow.AddHours(1));
+        var pushes = 0;
+        string? fixedAt = null;
+        async Task<PublicationService> Publish(EngineeringRun child, CancellationToken ct)
+        {
+            var pins = LinkedRepairs.ChildPins(child.Repair!);
+            var combination = await PullRequestCombinations.PrepareAsync(heads, f.Owner, child.RunId, "publication", pins, fixedAt!);
+            var target = new PublicationTarget(f.Binding() with { Link = link }, "origin", ["b.txt"], pins, combination);
+            return new(runs.Store, f.Options, () => runs.Of(child.RunId)!.Run, target, new PublishReading(f), (info, stop) =>
+            {
+                Assert.Equal(fixedAt + ":" + link.HeadRef, info.ArgumentList.Last());
+                pushes++;
+                info.Environment["GIT_ALLOW_PROTOCOL"] = "file";
+                info.ArgumentList[^2] = f.Remote;
+                return PublicationGit.RunAsync(info, stop);
+            }, _ => parent);
+        }
+        var host = new LinkedAutomationHost(runs, repairs, _ => Task.FromResult(seen),
+            (reservation, _) => Task.FromResult(RepairOrder.Propose(parent, f.Owner, order.Lead, order.Pins, reading,
+                Failure, reservation.Scope, order.Expected, reservation.Allowance, reservation.Attempt)),
+            _ => Latest(), Publish, async (id, ct) =>
+            {
+                fixedAt = await WriteAndReview(runs, repairs, runs.Of(id)!.Run);
+            });
+        var automation = new ProjectAutomation(f.State, journal, link, new byte[32], host);
+        automation.Approve(grant, seen, Acting(ProjectAutomation.GrantAct, automation.Subject(grant), TimeProvider.System));
+        var done = await automation.TickAsync();
+        Assert.True(done.State == "waiting", done.Reason);
+        Assert.Equal((1, 1, 1), (created, pushes, done.Spent));
+        Assert.NotNull(fixedAt);
+        Assert.Equal(fixedAt, done.Head);
+        Assert.Equal(fixedAt, f.Git(f.Remote, "rev-parse", link.HeadRef));
+        var action = Assert.Single(journal.Read().State.Actions, a => a.Operation == ActionOperation.Push);
+        Assert.Equal(AuthorizationKind.Grant, action.Authorization.Kind);
+        Assert.Equal(DispatchStatus.Confirmed, action.Status);
+        Assert.Equal(fixedAt, action.Receipt!.Value);
+        f.Untouched(before);
+    }
+
+    private async Task<string> WriteAndReview(EngineeringRuns runs, LinkedRepairs repairs, EngineeringRun child)
+    {
         var coordinator = runs.Of(child.RunId)!;
         EngineeringAttempt At(string kind) => coordinator.Run.Attempt(coordinator.Run.Tasks.Single(t => t.Kind == kind).CurrentAttemptId)!;
         async Task Send(EngineeringCommand command) => Ok(await coordinator.SendAsync(command));
@@ -383,6 +434,18 @@ public sealed class EngineeringGitHubRepairTests : IDisposable
         await Send(new Capture(reviewer.AttemptId, null, Unchanged: true));
         Assert.Equal(ResultLabel.Verified, ResultDecision.Of(coordinator.Run).Label);
         Assert.False((await repairs.AssessAsync(child.RunId, Latest)).Ready);
+        return candidate;
+    }
+
+    [Fact]
+    public async Task Clean_reviews_and_a_real_target_check_are_needed_before_the_repair_can_advance()
+    {
+        var runs = await Arrange();
+        var before = f.Snapshot();
+        var repairs = RepairsFor(runs);
+        var child = await repairs.StartAsync(order, Latest);
+        var coordinator = runs.Of(child.RunId)!;
+        var candidate = await WriteAndReview(runs, repairs, child);
         await repairs.CheckCombinationAsync(child.RunId, Latest);
         var landing = Assert.Single(coordinator.Run.Landings);
         Assert.True(landing.Takeable, landing.Note);

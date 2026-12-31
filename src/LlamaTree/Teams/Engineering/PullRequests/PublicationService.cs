@@ -247,9 +247,18 @@ internal sealed class PublicationService(EngineeringStore store, PullRequestHead
         return (Show(run, seen, operation, id, decision, diff, header.Parents), permit);
     }
 
-    public async Task<PublicationResult> SendAsync(PublicationPreview shown, JournalPerson? by, CancellationToken ct = default)
+    public Task<PublicationResult> SendAsync(PublicationPreview shown, JournalPerson? by, CancellationToken ct = default) =>
+        Deliver(shown, by, null, ct);
+
+    internal async Task<PublicationResult> PublishApprovedAsync(GrantUse grant, CancellationToken ct)
     {
-        var action = shown.Intent;
+        if (current().Repair == null) throw new ArgumentException("Only a reviewed repair child may use a stored grant.");
+        return await Deliver(await PreviewAsync(ActionOperation.Push, grant.Id, ct), null, grant, ct);
+    }
+
+    private async Task<PublicationResult> Deliver(PublicationPreview shown, JournalPerson? by, GrantUse? grant, CancellationToken ct)
+    {
+        var action = grant?.Bind(shown.Intent, target.Scope) ?? shown.Intent;
         var id = action.OperationId;
         PushCommand? command = null;
         try
@@ -265,7 +274,7 @@ internal sealed class PublicationService(EngineeringStore store, PullRequestHead
             await queue.DispatchAsync(action, by, async () =>
             {
                 var (fresh, permit) = await Prepare(action.Operation, id, ct);
-                Need(fresh.Intent.Payload == action.Payload && Hash("shown", fresh) == Hash("shown", shown),
+                Need(fresh.Intent.Payload == shown.Intent.Payload && Hash("shown", fresh) == Hash("shown", shown),
                     "The preview changed. Review it again.");
                 var run = current();
                 var decision = Local(run, queue.State());
@@ -283,12 +292,12 @@ internal sealed class PublicationService(EngineeringStore store, PullRequestHead
                 var live = current();
                 Validate(live, last, fresh.Draft != null, action.Commit!);
                 Need(EngineeringFeature.Enabled(store.DataFolder) && Local(live, queue.State()) == decision &&
-                    Show(live, last, action.Operation, id, decision, fresh.Diff, fresh.Parents).Intent.Payload == action.Payload,
+                    Show(live, last, action.Operation, id, decision, fresh.Diff, fresh.Parents).Intent.Payload == shown.Intent.Payload,
                     "The decision, branch or permission changed before dispatch.");
                 if (fresh.Draft is { } draft) return () => host.CreateDraftAsync(Link, draft, ct);
                 return () => permit.StillGood() ? (launch ?? PublicationGit.RunAsync)(info!, ct)
                     : Task.FromResult(HostDelivery.Unknown);
-            }, ct);
+            }, ct, grant);
         }
         catch (ArgumentException ex) { return new(DispatchStatus.Denied, ex.Message); }
         catch (Exception ex) when (ex is IOException or OperationCanceledException or TimeoutException or HttpRequestException)

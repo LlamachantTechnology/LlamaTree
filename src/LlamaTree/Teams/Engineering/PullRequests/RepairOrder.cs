@@ -101,7 +101,7 @@ internal sealed record RepairOrder(RepairIntent Intent, PullRequestPins Pins, st
             throw new ArgumentException("The scope, requirements, finding or permission changed. Keep the work and make a fresh proposal.");
     }
 
-    private static bool Protected(string path, ProjectProtected? project = null)
+    internal static bool Protected(string path, ProjectProtected? project = null)
     {
         if (PlanValidator.Scope(path, out _) != path || path.EndsWith('/') || PullRequestProtected.DisguisedFor(path, project) != null ||
             PullRequestProtected.GitFolder(path) || PullRequestProtected.Instructions(path) || PullRequestProtected.Ci(path, project) ||
