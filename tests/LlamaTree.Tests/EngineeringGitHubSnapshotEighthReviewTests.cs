@@ -133,6 +133,8 @@ public partial class EngineeringGitHubSnapshotTests
         Assert.Equal("unknown unknown ", Of("305"));
         // Asked for, and not among what came: the interface could have said.
         Assert.Equal("unknown unknown ", Of("306"));
+        // As a yes or a no: held against the comment when it is so or could have been said and was not; never for what no interface that was read says.
+        Assert.Equal((true, true, false, false, false), (GitHubMark.Holds(GitHubMark.Yes), GitHubMark.Holds(GitHubMark.Unknown), GitHubMark.Holds(GitHubMark.No), GitHubMark.Holds(GitHubMark.NotGiven), GitHubMark.Holds(null)));
         // The REST API says neither of what is read from it alone.
         Assert.All(reading.Observation!.Conversation, c => Assert.Equal((GitHubMark.NotGiven, GitHubMark.NotGiven), (c.EditedByAnother, c.Minimized)));
         Assert.All(reading.Observation.Reviews, r => Assert.Equal((GitHubMark.NotGiven, GitHubMark.NotGiven), (r.EditedByAnother, r.Minimized)));

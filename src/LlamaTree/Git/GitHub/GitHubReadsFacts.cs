@@ -264,6 +264,12 @@ internal static class GitHubMark
     public const string Unknown = "unknown";
     /// <summary>The interface this was read from does not say it at all.</summary>
     public const string NotGiven = "notGiven";
+
+    /// <summary>
+    /// Whether a mark is held against the comment, for whoever takes it as a yes or a no: <see cref="Yes"/>, and <see cref="Unknown"/>
+    /// (the interface could have said). <see cref="NotGiven"/> is not: the interface could not have said, and nothing is known.
+    /// </summary>
+    public static bool Holds(string? mark) => mark is Yes or Unknown;
 }
 
 /// <summary>One comment on a line of the change.</summary>
