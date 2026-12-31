@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json.Nodes;
+using LlamaTree.Teams.Engineering.ApplicationTests;
 
 namespace LlamaTree.Teams.Engineering;
 
@@ -186,6 +187,14 @@ internal static class RecordParts
                 : $"The branch {(last.Branch is { } b ? $"\"{b}\" " : "")}was at {Short(last.MovedTo ?? last.Tip)} when it was last looked at ({last.At:o}).",
         };
     }
+
+    /// <summary>
+    /// What each scenario of the running application came to, for a record (kept under <see cref="AppEvidenceRecord.Member"/>):
+    /// the judge's state and reasons, each go with what it saw as it is shown, where it came from, and what is kept of
+    /// it by id and digest with whether it is still there. Never a path, and never a value as it was sent: see
+    /// <see cref="AppEvidenceRecord"/>, which makes each summary and writes this part.
+    /// </summary>
+    public static JsonArray Evidence(IEnumerable<AppEvidenceSummary> summaries) => AppEvidenceRecord.Json(summaries);
 
     private static string Short(string? commit) => commit is { Length: > 0 } ? commit[..Math.Min(10, commit.Length)] : "no commit LlamaTree could read";
 
