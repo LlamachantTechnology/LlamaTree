@@ -616,6 +616,9 @@ internal sealed record AppBuildManifest(string Entry, IReadOnlyList<AppBuiltFile
     }
 }
 
+/// <summary>A call the session did not do, with its answer: the word for why (an <see cref="AppSessionReason"/>), which call it was, when, and the same in words.</summary>
+internal sealed record AppRefusedCall(string Code, string Call, DateTime At, string Why);
+
 /// <summary>How the build was made: from what, by which command, and what came of it.</summary>
 /// <param name="Command">The profile's build as it was run; null when the profile builds nothing.</param>
 /// <param name="Executable">The program it was, by its whole path: the one the trusted profile names, and no other found by name.</param>
@@ -681,6 +684,11 @@ internal sealed record AppSessionReport(string SessionId, string InvocationId, s
     public IReadOnlyList<string> Unverified { get; init; } = [];
     /// <summary>What a builder, a runtime or a package tool reads by itself that stood in the folders above the sessions' folder as the session began, each by its path and what it held.</summary>
     public IReadOnlyList<AppBuiltFile> ReadAbove { get; init; } = [];
+    /// <summary>
+    /// What was asked of the session and not done, each with a word of its own, beside what the session came to: a call that was refused changes nothing of the
+    /// outcome or of a go that is vouched for, so whoever made the call reads its answer here. Empty when everything asked was done or is said by the outcome.
+    /// </summary>
+    public IReadOnlyList<AppRefusedCall> Refusals { get; init; } = [];
     /// <summary>Which build answered this go and as which process, in a form the host vouches for; null unless the driver ran to its end, within its time, against the one application and it was that application before and after. Read after the session was stopped, it says how the session was put away (<see cref="AppGoObserved.Cleanup"/>). Whoever judges goes is given it through <see cref="AppSessions.Vouched"/> and by no other way.</summary>
     public AppGoObserved? Go { get; init; }
     /// <summary>For a go whose application was started and that did not end whole: what the host says of it, in the same vouched form, with no build and no process. Null for a whole go, for one that started nothing, and before the session was stopped.</summary>
@@ -709,6 +717,7 @@ internal sealed record AppSessionReport(string SessionId, string InvocationId, s
         },
         ["leased"] = FactRules.Array(Leased), ["quarantined"] = FactRules.Array(Quarantined), ["unverified"] = FactRules.Array(Unverified), ["exitCode"] = ExitCode,
         ["outputDropped"] = OutputDropped, ["buildOutputDropped"] = BuildOutputDropped,
+        ["refusals"] = new JsonArray([.. Refusals.Select(r => (JsonNode)new JsonObject { ["code"] = r.Code, ["call"] = r.Call, ["at"] = r.At.ToString("O", CultureInfo.InvariantCulture), ["why"] = r.Why })]),
         ["timings"] = new JsonObject(Timings.OrderBy(t => t.Key, StringComparer.Ordinal).Select(t => KeyValuePair.Create(t.Key, (JsonNode?)t.Value))),
     };
 }
@@ -748,6 +757,8 @@ internal sealed partial class AppSession : IAsyncDisposable
     private readonly object gate = new();
     private readonly Dictionary<string, long> timings = new(StringComparer.Ordinal);
     private readonly HashSet<string> done = new(StringComparer.Ordinal);
+    private readonly List<AppRefusedCall> refusals = [];
+    private int driveCalls;
     private readonly List<string> quarantined = [];
 
     private string stage = AppSessionStage.Created, cleanup = AppCleanup.NotRun;
@@ -2177,7 +2188,7 @@ internal sealed partial class AppSession : IAsyncDisposable
                 built, launched, readiness, leased, [.. quarantined], app?.Output.ToString() ?? "", app?.Error.ToString() ?? "", (app?.Output.Dropped ?? 0) + (app?.Error.Dropped ?? 0),
                 builder == null ? "" : builder.Output + builder.Error.ToString(), (builder?.Output.Dropped ?? 0) + (builder?.Error.Dropped ?? 0), app?.ExitCode, new Dictionary<string, long>(timings), folders?.Root ?? "")
             {
-                Purpose = request.Purpose, Reservation = request.Reservation, Attended = attended ? request.Attended?.Surface : null, ReadAbove = above, Journal = journalSaid, Unverified = Unverified(), Go = outcome == null && exercised ? go : null, NotWhole = outcome != null ? notWhole : null,
+                Purpose = request.Purpose, Reservation = request.Reservation, Attended = attended ? request.Attended?.Surface : null, ReadAbove = above, Refusals = [.. refusals], Journal = journalSaid, Unverified = Unverified(), Go = outcome == null && exercised ? go : null, NotWhole = outcome != null ? notWhole : null,
             };
         }
     }

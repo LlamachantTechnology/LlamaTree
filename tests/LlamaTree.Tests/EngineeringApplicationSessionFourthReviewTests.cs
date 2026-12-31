@@ -548,49 +548,74 @@ public partial class EngineeringApplicationSessionTests
         }
     }
 
+    // A second driver is never run, and its asker is answered by a word of its own in the report (Refusals). Nothing a later call does takes anything from a go
+    // that was vouched for, or makes one that failed better: what a go came to is what it came to.
     [BookingSampleFact]
     public async Task A_session_is_driven_once_and_a_second_driver_is_not_run()
     {
         var host = Host();
-        var session = await PrepareAsync(host, await RequestAsync());
-        await session.BuildAsync();
-        await session.StartAsync();
-        await session.WaitReadyAsync();
-        Assert.True(session.Stage == AppSessionStage.Ready, session.Collect().Why + session.Collect().BuildOutput);
+        async Task<AppSession> ReadyAsync()
+        {
+            var made = await PrepareAsync(host, await RequestAsync());
+            await made.BuildAsync();
+            await made.StartAsync();
+            await made.WaitReadyAsync();
+            Assert.True(made.Stage == AppSessionStage.Ready, made.Collect().Why + made.Collect().BuildOutput);
+            return made;
+        }
+        var second = false;
+        Task Second(AppBound bound, CancellationToken ct) { second = true; return Task.CompletedTask; }
+        void Refused(AppSessionReport report, int calls)
+        {
+            Assert.Equal(calls, report.Refusals.Count);
+            Assert.All(report.Refusals, r => Assert.Equal(AppSessionReason.AlreadyDriven, r.Code));
+            Assert.Equal(calls, report.Refusals.Select(r => r.Call).Distinct().Count());
+            Assert.Equal(calls, report.ToJson()["refusals"]!.AsArray().Count);
+        }
+
+        // While the first driver is at it: the second is not run and is refused; the go that is running goes on, and is vouched for what it does.
+        var session = await ReadyAsync();
         var (began, done) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
         var first = session.DriveAsync(async (_, ct) => { began.TrySetResult(); await done.Task.WaitAsync(ct); });
         await began.Task.WaitAsync(Within(Limits.Interaction));
-        // A second driver while the first is at it: it is not run, and what the session then says is that it was asked twice. Whose doing a go by two drivers at
-        // once would be, nobody could say, so it is not a whole go and is not vouched for.
-        var second = false;
-        await session.DriveAsync((_, _) => { second = true; return Task.CompletedTask; }).WaitAsync(Within(Limits.Interaction));
-        Assert.False(second, "A second driver was run on a session that was being driven.");
+        await session.DriveAsync(Second).WaitAsync(Within(Limits.Interaction));
+        Refused(session.Collect(), 1);
         done.TrySetResult();
         await first.WaitAsync(Within(Limits.Interaction));
+        // After the go ended: refused again, and the go is as it was.
+        var before = session.Collect();
+        Assert.True(before.Outcome == AppSessionOutcome.Ok && host.Vouched(before.Go) != null, before.Why + before.BuildOutput);
+        await session.DriveAsync(Second);
+        var after = session.Collect();
+        Refused(after, 2);
+        Assert.Equal((before.Outcome, before.Reason, before.Go), (after.Outcome, after.Reason, after.Go));
+        Assert.NotNull(host.Vouched(after.Go));
+        // After the session was put away: refused once more, by the report it gives then; what it came to and the go it vouches for are what they were.
         await session.StopAsync();
-        var report = session.Collect();
-        Say(report);
-        Assert.Equal((AppSessionOutcome.Refused, AppSessionReason.AlreadyDriven), (report.Outcome, report.Reason));
-        Assert.True(report.Go == null && host.Vouched(report.Go) == null);
-        NothingLeft(host, report);
+        var put = session.Collect();
+        Assert.True(put.Outcome == AppSessionOutcome.Ok && host.Vouched(put.Go) != null, put.Why);
+        await session.DriveAsync(Second);
+        var last = session.Collect();
+        Say(last);
+        Refused(last, 3);
+        Assert.Equal((put.Outcome, put.Reason, put.Go, put.Cleanup), (last.Outcome, last.Reason, last.Go, last.Cleanup));
+        Assert.NotNull(host.Vouched(last.Go));
+        NothingLeft(host, last);
 
-        // Asked again after a go that went whole: the second driver is not run either, and whoever asked is not answered "ok" for a driver that never ran. The
-        // session says it was asked twice, by the same word, and the go is no longer vouched for: who drove it is not something its asker knows.
-        var whole = await PrepareAsync(host, await RequestAsync());
-        await whole.BuildAsync();
-        await whole.StartAsync();
-        await whole.WaitReadyAsync();
-        await whole.DriveAsync((_, _) => Task.CompletedTask);
-        await whole.DriveAsync((_, _) => { second = true; return Task.CompletedTask; });
-        await whole.StopAsync();
-        var kept = whole.Collect();
-        Assert.False(second);
-        Assert.Equal((AppSessionOutcome.Refused, AppSessionReason.AlreadyDriven), (kept.Outcome, kept.Reason));
-        Assert.True(kept.Go == null && host.Vouched(kept.Go) == null);
-
-        // Asked once more of a session that was put away: nothing is run and nothing it reported changes.
-        var put = await RunAsync(host, await RequestAsync(), (_, _) => Task.CompletedTask);
-        Assert.True(put.Outcome == AppSessionOutcome.Ok && host.Vouched(put.Go) != null, put.Why + put.BuildOutput);
-        NothingLeft(host, kept);
+        // A go that failed stays failed: a second call, during nothing and after it, makes it no better and is refused the same way.
+        var failing = await ReadyAsync();
+        await failing.DriveAsync((_, _) => throw new InvalidOperationException("the driver's own failure"));
+        var failed = failing.Collect();
+        Assert.Equal((AppSessionOutcome.Incomplete, AppSessionReason.DriverFailed), (failed.Outcome, failed.Reason));
+        await failing.DriveAsync(Second);
+        await failing.StopAsync();
+        await failing.DriveAsync(Second);
+        var still = failing.Collect();
+        Say(still);
+        Refused(still, 2);
+        Assert.Equal((AppSessionOutcome.Incomplete, AppSessionReason.DriverFailed), (still.Outcome, still.Reason));
+        Assert.True(still.Go == null && host.Vouched(still.Go) == null);
+        Assert.False(second, "A second driver was run.");
+        NothingLeft(host, still);
     }
 }
