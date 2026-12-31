@@ -77,13 +77,31 @@ internal sealed record ProjectProtected
         foreach (var entry in made.Plain)
         {
             const string Where = "in the list of files said to be ordinary";
-            if (PullRequestProtected.Undisguised(entry) is not { } onto)
+            var shortName = false;
+            foreach (var part in entry.Split('/'))
+                for (var i = 0; i + 1 < part.Length; i++) shortName |= part[i] == '~' && char.IsAsciiDigit(part[i + 1]);
+            if (shortName)
                 problems.Add($"{Shown(entry)} {Where}: it has a part with a \"~\" and a digit, a short name of the kind Windows gives, which can stand for any file whose name begins so. Such a name is never said to be ordinary.");
-            else if (PullRequestProtected.Ci(onto, others))
+            else if (PullRequestProtected.GitFolder(entry))
+                problems.Add($"{Shown(entry)} {Where}: it has a part that is git's own folder (.git), as it is written or as a checkout on Windows or macOS would write it. What lies in such a folder is never changed, and no entry says otherwise.");
+            else if (PullRequestProtected.Undisguised(entry) is not { } onto)
+                problems.Add($"{Shown(entry)} {Where}: nothing is left of one of its parts once what a checkout drops from a name is dropped (a \".\" or a blank at its end and what follows a \":\" on Windows, a character that isn't seen on macOS). It can be no file's name there, so it is not taken.");
+            else if (PullRequestProtected.CiListed(onto, others))
                 problems.Add($"{Shown(entry)} {Where}: a checkout would write it onto {Shown(onto)}, which is never changed. Saying it is ordinary would change nothing of that, so it is not taken.");
-            else if (PullRequestProtected.Build(onto, others))
+            else if (PullRequestProtected.BuildListed(onto, others))
                 problems.Add($"{Shown(entry)} {Where}: a checkout would write it onto {Shown(onto)}, which is changed only where it is named. Saying it is ordinary would change nothing of that, so it is not taken.");
+            // And as each system alone would write it: the rules of two together can make an ordinary name of one that either alone writes onto a protected file.
+            else if (PullRequestProtected.Forms(entry).FirstOrDefault(f => PullRequestProtected.CiListed(f.Form, others) || PullRequestProtected.BuildListed(f.Form, others)) is { Form: not null } one)
+                problems.Add($"{Shown(entry)} {Where}: {one.System} alone would write it as {Shown(one.Form)}, which is {(PullRequestProtected.CiListed(one.Form, others) ? "never changed" : "changed only where it is named")}. A name is said to be ordinary only when it is one on every system, so it is not taken.");
         }
+        if (problems.Count > 0) return (null, problems);
+
+        // An entry that can have no effect is said, not taken silently: a file or a folder named as changed only where named that is never changed anyway.
+        var anyway = new ProjectProtected(made.Never, [], []);
+        foreach (var entry in made.NamedOnly)
+            if (PullRequestProtected.Ci(entry[^1] == '/' ? entry + "x" : entry, anyway))
+                problems.Add($"{Shown(entry)} in the list of files that are changed only where they are named: {(entry[^1] == '/' ? "what lies under it" : "it")} is never changed anyway (by its name, by a folder it lies in, or because the list of files that are never changed has it), so the entry would have no effect. "
+                    + "It is not taken: a file that is never changed is a person's to change, whatever is named.");
         return problems.Count == 0 ? (made, []) : (null, problems);
     }
 
@@ -164,6 +182,7 @@ internal static class PullRequestProtected
     [
         ".github", ".gitlab", ".circleci", ".buildkite", ".teamcity", ".woodpecker", ".azure-pipelines", ".gitea", ".forgejo", ".husky",
         ".jenkins", ".drone", ".githooks", ".lefthook", ".devcontainer", ".claude", ".cursor", ".codex", ".clinerules",
+        ".gemini", ".windsurf", ".roo", ".kiro", ".continue", ".junie", ".zed",
     ];
 
     /// <summary>A folder, or two folders one in the other, at the top of the repository only: everything under it is a pipeline's. Deeper, a folder of that name is a folder like any other ("src/azure-pipelines/readme.txt").</summary>
@@ -182,11 +201,39 @@ internal static class PullRequestProtected
         // What a tool on a person's machine reads and runs by itself when the folder is entered or opened.
         ".envrc", ".mise.toml", ".mcp.json",
         // What an agent that writes in the repository reads as its instructions, from whatever folder it works in.
-        "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".cursorrules", ".aider.conf.yml", ".windsurfrules", ".clinerules",
+        "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", ".cursorrules", ".aider.conf.yml", ".aider.conf.yaml", ".windsurfrules", ".clinerules", ".roorules",
+        "opencode.json", "opencode.jsonc",
     ];
 
     /// <summary>A file of one of these names at the top of the repository only: deeper it is a file like any other ("tools/mise.toml").</summary>
-    public static readonly IReadOnlyList<string> CiTopNames = ["mise.toml"];
+    public static readonly IReadOnlyList<string> CiTopNames = ["mise.toml", "mise.local.toml"];
+
+    /// <summary>A path that is one of these, from the top of the repository only: where mise reads its settings beside the top. Deeper it is a file like any other ("src/.config/mise.toml").</summary>
+    public static readonly IReadOnlyList<string> CiTopPaths = [".mise/config.toml", ".config/mise.toml"];
+
+    /// <summary>A file whose name is one of these, a "-" and anything, in whatever folder: an AI tool's instructions for one of its modes (".clinerules-code").</summary>
+    public static readonly IReadOnlyList<string> CiDashed = [".clinerules"];
+
+    /// <summary>
+    /// The names among the above that an AI tool that writes in a repository reads as its instructions: files, by
+    /// the whole name, in whatever folder. Never changed at any depth and in any case, knowingly: so "docs/agents.md",
+    /// a page about agents, goes to a person too. On a volume that ignores capitals it is the file such a tool
+    /// reads when it works in that folder, and no list lifts that. Which tool reads which name is from memory,
+    /// not looked up: Claude Code (CLAUDE.md, CLAUDE.local.md, .claude, .mcp.json), Codex (AGENTS.md,
+    /// AGENTS.override.md, .codex), Gemini (GEMINI.md, .gemini), Cursor (.cursorrules, .cursor), aider
+    /// (.aider.conf.yml and .yaml), Windsurf (.windsurfrules, .windsurf), Cline (.clinerules as a file or a folder,
+    /// .clinerules- and a mode), Roo (.roorules, .roo), opencode (opencode.json, opencode.jsonc), Kiro (.kiro),
+    /// Continue (.continue), Junie (.junie), Zed (.zed), and an editor's list of MCP servers (.vscode/mcp.json;
+    /// of ".vscode" only the files named in <see cref="CiPaths"/> are never changed, not the folder whole).
+    /// </summary>
+    public static readonly IReadOnlyList<string> InstructionNames =
+    [
+        "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", ".cursorrules", ".aider.conf.yml", ".aider.conf.yaml", ".windsurfrules", ".clinerules", ".roorules",
+        "opencode.json", "opencode.jsonc", ".mcp.json",
+    ];
+
+    /// <summary>The folders among <see cref="CiFolders"/> that are such a tool's own: everything under one is its instructions or its settings.</summary>
+    public static readonly IReadOnlyList<string> InstructionFolders = [".claude", ".cursor", ".codex", ".clinerules", ".gemini", ".windsurf", ".roo", ".kiro", ".continue", ".junie", ".zed"];
 
     /// <summary>A file whose name is one of these, or one of these, a "." and anything, in whatever folder: what a program is started with on a person's machine, and may hold what nobody else is to read (".env", ".env.local", ".env.production").</summary>
     public static readonly IReadOnlyList<string> CiDotted = [".env"];
@@ -198,7 +245,7 @@ internal static class PullRequestProtected
     public static readonly IReadOnlyList<string> SourceEndings = [".cs", ".md", ".txt", ".rst", ".py", ".js", ".ts", ".java", ".kt", ".go", ".rs", ".rb", ".html"];
 
     /// <summary>A path that is one of these or ends with "/" and one of these: the tasks an editor runs when a folder is opened.</summary>
-    public static readonly IReadOnlyList<string> CiPaths = [".vscode/tasks.json", ".vscode/settings.json", ".vscode/launch.json"];
+    public static readonly IReadOnlyList<string> CiPaths = [".vscode/tasks.json", ".vscode/settings.json", ".vscode/launch.json", ".vscode/mcp.json"];
 
     /// <summary>A file whose name is one of these, or one of these, a "." and anything, in whatever folder: a Jenkinsfile by any ending. (With a "-" and anything it is named-only: <see cref="Build"/>.)</summary>
     public static readonly IReadOnlyList<string> CiBeginnings = ["Jenkinsfile"];
@@ -428,8 +475,72 @@ internal static class PullRequestProtected
     /// <param name="project">What the person named for the project; null for nothing beside the one list.</param>
     public static bool Ci(string path, ProjectProtected? project = null)
     {
+        // Git's own folder first, and whatever the person named: nothing lifts it.
+        if (GitFolder(path)) return true;
         if (DisguisedFor(path, project) != null) return true;
-        path = Fold(path);
+        // A short name of the kind Windows gives can stand for any file whose name begins so: no entry is taken that says one is ordinary, and were one there it would lift nothing.
+        if (path.Split('/').Any(Short)) return true;
+        // A name of a refused form that the person said is ordinary is asked as each system alone would write it: it is never changed when any of them says so.
+        return Disguised(path) != null ? Forms(path).Any(form => CiListed(form.Form, project)) : CiListed(Fold(path), project);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="path"/> has a part that is git's own folder: ".git" in any case, at any depth, as
+    /// it is written or as Windows alone, macOS alone or both together would write it (<see cref="Forms"/>: a "."
+    /// or a blank at its end, a second stream, a character that isn't seen), or a short name Windows may have
+    /// given it ("GIT~1"). Never changed, and no entry of a person's says otherwise: what lies in such a folder
+    /// is a repository's settings and hooks, which git reads and runs wherever the folder is found to be one.
+    /// Nothing here leans on git or a host refusing such a path.
+    /// </summary>
+    public static bool GitFolder(string path)
+    {
+        foreach (var part in path.Replace('\\', '/').Split('/'))
+            if (part.StartsWith("git~", Any) && part.Length > 4 && char.IsAsciiDigit(part[4])) return true;
+        return Forms(path).Any(form => form.Form.Split('/').Any(part => part.Equals(".git", Any)));
+    }
+
+    /// <summary>
+    /// What <paramref name="path"/> would be written as under each system's rules alone, each folded
+    /// (<see cref="Fold"/>): as git writes it (a system that keeps a name as it is); on Windows (a part is cut
+    /// where a ":" begins a second stream and loses the "." and blanks at its end, and "\" parts it; characters
+    /// that aren't seen stay); on macOS (characters that aren't seen or that it leaves out when it compares names
+    /// are dropped; a ":" and a "." at the end stay); and under both together (<see cref="Undisguised"/>). A form
+    /// that can't be told (a short name, a part of which nothing is left) is left out. A name is in a class when
+    /// it is under any one of them: the rules together can make an ordinary name of one that either system alone
+    /// writes onto a protected file ("azure-pipelines-a:b.yml" and a joiner: Windows cuts it to an ordinary name,
+    /// macOS drops the joiner and has a pipeline).
+    /// </summary>
+    internal static IReadOnlyList<(string System, string Form)> Forms(string path)
+    {
+        var forms = new List<(string, string)> { ("a system that keeps names as they are written", Fold(path)) };
+        static bool Unseen(Rune rune) => Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.Surrogate or UnicodeCategory.PrivateUse or UnicodeCategory.OtherNotAssigned
+            or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator || rune.Value == 0xFFFD;
+        var windows = path.Replace('\\', '/').Split('/').Select(part => (part.IndexOf(':') is var stream and >= 0 ? part[..stream] : part).TrimEnd('.', ' ')).ToList();
+        if (windows.All(part => part.Length > 0) && !path.Split('/').Any(Short)) forms.Add(("Windows", Fold(string.Join('/', windows))));
+        var mac = path.Split('/').Select(part => string.Concat(part.EnumerateRunes().Where(rune => !Unseen(rune)).Select(rune => rune.ToString()))).ToList();
+        if (mac.All(part => part.Length > 0)) forms.Add(("macOS", Fold(string.Join('/', mac))));
+        if (Undisguised(path) is { } both) forms.Add(("Windows and macOS together", both));
+        return forms;
+    }
+
+    /// <summary>Whether <paramref name="part"/> has a "~" and a digit: a short name of the kind Windows gives.</summary>
+    private static bool Short(string part)
+    {
+        for (var i = 0; i + 1 < part.Length; i++)
+            if (part[i] == '~' && char.IsAsciiDigit(part[i + 1])) return true;
+        return false;
+    }
+
+    /// <summary>Whether <paramref name="path"/> is, or lies in, what an AI tool that writes in a repository reads as its instructions (<see cref="InstructionNames"/>, <see cref="InstructionFolders"/>, ".clinerules-" and a mode, ".vscode/mcp.json"), in any case and at any depth.</summary>
+    public static bool Instructions(string path)
+    {
+        var parts = Fold(path).Split('/');
+        return Has(InstructionNames, parts[^1]) || CiDashed.Any(b => parts[^1].StartsWith(b + "-", Any)) || parts[..^1].Any(folder => Has(InstructionFolders, folder)) || At([".vscode/mcp.json"], string.Join('/', parts));
+    }
+
+    /// <summary>Whether <paramref name="path"/>, folded, is in the list of what is never changed or is one the person named so.</summary>
+    internal static bool CiListed(string path, ProjectProtected? project)
+    {
         if (Named(project?.Never, path)) return true;
         var parts = path.Split('/');
         var name = parts[^1];
@@ -439,6 +550,8 @@ internal static class PullRequestProtected
             || CiTopFolders.Any(folder => path.StartsWith(folder + "/", Any))
             || Has(CiNames, name)
             || top && Has(CiTopNames, name)
+            || Has(CiTopPaths, path)
+            || CiDashed.Any(b => name.StartsWith(b + "-", Any))
             || CiDotted.Any(b => IsOrDotted(name, b))
             || name.Equals(CiOwners.Name, Any) && (top || parts.Length == 2 && Has(CiOwners.Folders, parts[0]))
             || At(CiPaths, path)
@@ -464,7 +577,12 @@ internal static class PullRequestProtected
     public static bool Build(string path, ProjectProtected? project = null)
     {
         if (Ci(path, project)) return false;
-        path = Fold(path);
+        return Disguised(path) != null ? Forms(path).Any(form => BuildListed(form.Form, project)) : BuildListed(Fold(path), project);
+    }
+
+    /// <summary>Whether <paramref name="path"/>, folded, is in the list of what is changed only where it is named or is one the person named so.</summary>
+    internal static bool BuildListed(string path, ProjectProtected? project)
+    {
         if (Named(project?.NamedOnly, path)) return true;
         var parts = path.Split('/');
         var name = parts[^1];

@@ -681,6 +681,9 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
 
         public void Dispose() => repository.Dispose();
 
+        /// <summary>An object as the store holds it: the bytes that were held to its id. Null when it is not there.</summary>
+        public (string Type, byte[] Bytes)? Held(string id) => held.TryGetValue(id, out var one) ? one : null;
+
         /// <summary>Git in the store and nowhere else.</summary>
         public Task<GitResult> GitAsync(PullRequestHeadsOptions options, IEnumerable<string> args, CancellationToken ct, int? max = null, string? stdin = null) =>
             PullRequestHeads.GitAsync(options, repository.Folder, [.. repository.Named, .. args], ct, max: max, stdin: stdin);

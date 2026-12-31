@@ -1019,6 +1019,9 @@ public sealed class EngineeringGitHubHeadSeventhReviewListTests
     [InlineData(".clinerules", "ci")]
     [InlineData("sub/.clinerules", "ci")]
     [InlineData(".clinerules/01-style.md", "ci")]
+    [InlineData("src/app/CLAUDE.local.md", "ci")]
+    [InlineData("sub/deep/.clinerules/01-style.md", "ci")]
+    [InlineData("server/api/.env.example", "ci")]
     // What a program is started with on a person's machine, at any depth: never changed.
     [InlineData(".env", "ci")]
     [InlineData("server/.env", "ci")]
@@ -1074,15 +1077,31 @@ public sealed class EngineeringGitHubHeadSeventhReviewListTests
     [InlineData("CLAUDE~1.MD")]
     [InlineData("src/AGENTS~1.MD")]
     [InlineData("srv/ENV~1.LOC")]
+    // Git's own folder, at any depth and under every such spelling.
+    [InlineData("sub/.git/config")]
+    [InlineData("sub/.GIT/hooks/pre-push")]
+    [InlineData("sub/.git./config")]
+    [InlineData("sub/.git /config")]
+    [InlineData("sub/.git::$INDEX_ALLOCATION/config")]
+    [InlineData("sub/.g\u200Cit/config")]
+    [InlineData("sub/GIT~1/config")]
+    [InlineData("a/b/.git")]
     public void Such_a_file_under_a_spelling_a_checkout_would_write_onto_it_is_never_changed_either_and_no_entry_makes_it_ordinary(string path)
     {
         Assert.True(PullRequestProtected.Ci(path), path);
         Assert.False(PullRequestProtected.Build(path), path);
-        if (path == path.Trim())
-        {
-            var (project, problems) = ProjectProtected.Of([], [], [path]);
-            Assert.NotEmpty(problems);
-            Assert.True(PullRequestProtected.Ci(path, project), path);
-        }
+        // No entry is taken that says it is ordinary, also for a name that ends in a blank.
+        var (project, problems) = ProjectProtected.Of([], [], [path]);
+        Assert.Null(project);
+        Assert.NotEmpty(problems);
+        // And were one taken, by a way around the check, the file would be never changed all the same: the lists are made here as the check would never make them.
+        var around = (ProjectProtected)typeof(ProjectProtected).GetConstructors(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+            .Single(c => c.GetParameters().Length == 3).Invoke([Array.Empty<string>(), Array.Empty<string>(), new[] { path }]);
+        Assert.True(PullRequestProtected.Ci(path, around), path);
+        Assert.False(PullRequestProtected.Build(path, around), path);
+        // With lists that say nothing of it as well.
+        var (other, none) = ProjectProtected.Of([], [], ["docs/notes.txt"]);
+        Assert.Empty(none);
+        Assert.True(PullRequestProtected.Ci(path, other), path);
     }
 }

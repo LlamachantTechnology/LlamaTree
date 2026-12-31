@@ -266,6 +266,7 @@ internal static partial class PullRequestCombinations
         if (scope.Count == 0 || scope.Any(string.IsNullOrWhiteSpace)) return "No files were named that the result may change. A result is taken only within what was named: none named is none allowed, never anywhere.";
         var changed = new SortedSet<string>(StringComparer.Ordinal);
         var (modules, links, modes) = (new List<string>(), new List<string>(), new List<string>());
+        (string Added, string Other)? twin = null;
         // What each commit changes is listed by git in a store that holds only what was held to its id here: the
         // commit, the one it is made on, and every folder in which the two differ. Nothing else can be read there.
         using var store = chain.Any(c => c.Parents.Count == 1) ? (await PullRequestHeads.StoreAsync(options, repo, ct)).Store : null;
@@ -287,8 +288,11 @@ internal static partial class PullRequestCombinations
             {
                 if (parts[i].Split(' ') is not [[':', .. var was], var @is, _, _, _]) return "Git's list of what the result changed couldn't be read, so it isn't taken.";
                 changed.Add(parts[i + 1]);
+                // A name that is new here, beside one that differs from it only by case.
+                if (was == "000000" && twin == null) twin = Twin(store, own.Tree, parts[i + 1]);
                 if (was == "160000" || @is == "160000") modules.Add(parts[i + 1]);
-                else if (@is == "120000") links.Add(parts[i + 1]);
+                // A link that is made, pointed elsewhere, or replaced by a file: what was there is looked at too.
+                else if (@is == "120000" || was == "120000" && @is != "000000") links.Add(parts[i + 1]);
                 // May be run where it might not before, or the other way about: also a new file that may be run.
                 else if (was != @is && (was == "100755" || @is == "100755") && @is != "000000") modes.Add(parts[i + 1]);
             }
@@ -297,13 +301,20 @@ internal static partial class PullRequestCombinations
         if (modules.Count > 0)
             return $"The result changes which commit of another repository is used ({Some(modules)}). No task changes that, whatever it may change: what is brought in that way is nothing anyone here looked at.";
         if (links.Count > 0)
-            return $"The result makes or changes a link ({Some(links)}). A link is a file that stands for another place, which what the task may change says nothing of, so no task makes one.";
+            return $"The result makes or changes a link, or puts a file where a link was ({Some(links)}). A link is a file that stands for another place, which what the task may change says nothing of, so no task makes one or takes one's place.";
         var disguised = changed.Where(p => PullRequestProtected.DisguisedFor(p, options.Project) != null).ToList();
         if (disguised.Count > 0)
             return $"The result changes {disguised.Count} file{(disguised.Count == 1 ? "" : "s")} under a name that a checkout on Windows or macOS would write onto another file ({Some(disguised)}): {PullRequestProtected.Disguised(disguised[0])}. Where such a name is an ordinary file of the project's, the person names its very path as one in the project's list of ordinary files. No task changes a file by such a name, whatever it may change: what it really changes can't be told from the name.";
         var kept = changed.Where(p => Protected(p, null, options)).ToList();
         if (kept.Count > 0)
-            return $"The result changes {kept.Count} file{(kept.Count == 1 ? "" : "s")} that no task changes ({Some(kept)}): what runs in CI, who owns what and what tells git how to treat files are a person's to change, whatever a task was allowed.";
+            return $"The result changes {kept.Count} file{(kept.Count == 1 ? "" : "s")} that no task changes ({Some(kept)}): what runs in CI, who owns what and what tells git how to treat files are a person's to change, whatever a task was allowed."
+                + (kept.FirstOrDefault(PullRequestProtected.Instructions) is { } read
+                    ? $" {read} has a name that an AI tool reads as its instructions when it works in that folder, on a volume that ignores capitals too, whatever the file was meant to be: a person makes that change themselves, and no list of the project's lifts it."
+                    : "");
+        // After what is never changed, which is said first where both hold.
+        if (twin is var (added, other))
+            return $"The result adds {Quoted(added)} where there is {Quoted(other)} as well. The two names differ only in capitals, or in letters and marks that a checkout on Windows or macOS takes for the same, so there one is written onto the other, "
+                + "and which of the two a person or a build then reads can't be told. No task adds such a name, whatever it may change: a person renames one of them.";
         var outside = changed.Where(p => !CandidateBuilder.Within(p, scope)).ToList();
         if (outside.Count == 0)
         {
@@ -319,6 +330,46 @@ internal static partial class PullRequestCombinations
         var cased = outside.FirstOrDefault(p => CandidateBuilder.Within(p, scope, StringComparison.OrdinalIgnoreCase));
         return $"The result changes {outside.Count} file{(outside.Count == 1 ? "" : "s")} outside what the task may change ({string.Join(", ", scope)}): {Some(outside)}"
             + (cased == null ? "" : $" Paths are compared exactly as Git names them, capitals included: {cased} is not under a scope that is written in another case.");
+    }
+
+    /// <summary>A path for a sentence: as it is, but that a character that isn't seen is written as its number.</summary>
+    private static string Quoted(string path) =>
+        "\"" + string.Concat(path.EnumerateRunes().Select(rune => Rune.GetUnicodeCategory(rune) is System.Globalization.UnicodeCategory.Control or System.Globalization.UnicodeCategory.Format
+            or System.Globalization.UnicodeCategory.LineSeparator or System.Globalization.UnicodeCategory.ParagraphSeparator or System.Globalization.UnicodeCategory.Surrogate ? $"\\u{rune.Value:X4}" : rune.ToString())) + "\"";
+
+    /// <summary>
+    /// The name beside <paramref name="path"/> that differs from it only by case, in the tree
+    /// <paramref name="root"/> as the store holds it: at each folder on the way to the path, another entry of the
+    /// same folder whose name is the same once a letter and its mark are one character, letters are folded as a
+    /// checkout folds them (<see cref="PullRequestProtected.Fold"/>) and capitals are disregarded. On Windows and
+    /// macOS one of the two is written onto the other. Every folder on the way to a path that was added differs
+    /// from what was there, so it is in the store, read from the bytes that were held to its id; where one is
+    /// not, nothing is said here (git's own listing in the store has failed before). Null when there is none.
+    /// </summary>
+    private static (string Added, string Other)? Twin(PullRequestHeads.TrueStore store, string root, string path)
+    {
+        static string Key(string name) => PullRequestProtected.Fold(name).ToUpperInvariant();
+        var (tree, prefix) = (root, "");
+        foreach (var part in path.Split('/'))
+        {
+            if (store.Held(tree) is not { Type: "tree" } folder) return null;
+            string? next = null;
+            (string, string)? found = null;
+            var (bytes, at, id) = (folder.Bytes, 0, root.Length / 2);
+            while (at < bytes.Length)
+            {
+                var (blank, end) = (Array.IndexOf(bytes, (byte)' ', at), -1);
+                if (blank < 0 || (end = Array.IndexOf(bytes, (byte)0, blank)) < 0 || end + id >= bytes.Length) return null;
+                var name = Encoding.UTF8.GetString(bytes, blank + 1, end - blank - 1);
+                if (name == part) next = Convert.ToHexStringLower(bytes, end + 1, id);
+                else if (found == null && Key(name) == Key(part)) found = (prefix + part, prefix + name);
+                at = end + 1 + id;
+            }
+            if (found != null) return found;
+            if (next == null) return null;
+            (tree, prefix) = (next, prefix + part + "/");
+        }
+        return null;
     }
 
     // ---------------------------------------------------------------- what the repository's attributes may not decide

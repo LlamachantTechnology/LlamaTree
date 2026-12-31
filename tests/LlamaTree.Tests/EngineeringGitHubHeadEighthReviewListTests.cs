@@ -73,8 +73,10 @@ public sealed class EngineeringGitHubHeadEighthReviewListTests
         var (lists, problems) = ProjectProtected.Of([], [], [entry]);
 
         Assert.Null(lists);
-        Assert.Single(problems);
-        Assert.Contains("alone", problems[0]);
+        var problem = Assert.Single(problems);
+        // Where the rules of both systems together give a protected name as well, or git's own folder, that is what is said: the entry is refused either way.
+        Assert.True(problem.Contains("alone", StringComparison.Ordinal) || problem.Contains("a checkout would write it onto", StringComparison.Ordinal) || problem.Contains("git's own folder", StringComparison.Ordinal), problem);
+        if (entry is "azure-pipelines-a:b.yml\u200C" or "src/a:b.csproj\u200C") Assert.Contains("alone", problem);
     }
 
     [Theory]
@@ -216,6 +218,8 @@ public sealed class EngineeringGitHubHeadEighthReviewListTests
         foreach (var n in PullRequestProtected.CiDotted) { rows.Add("sub/" + n, "ci"); rows.Add("sub/" + n + ".local", "ci"); }
         foreach (var n in PullRequestProtected.CiTopNames) rows.Add(n, "ci");
         foreach (var n in PullRequestProtected.CiTopFolders) rows.Add(n + "/x.yml", "ci");
+        foreach (var n in PullRequestProtected.CiTopPaths) rows.Add(n, "ci");
+        foreach (var n in PullRequestProtected.CiDashed) { rows.Add("sub/" + n, "ci"); rows.Add("sub/" + n + "-code", "ci"); }
         foreach (var n in PullRequestProtected.CiFolderPairs) rows.Add("sub/" + n + "/x", "ci");
         foreach (var n in PullRequestProtected.CiPaths) rows.Add("sub/" + n, "ci");
         rows.Add(PullRequestProtected.CiOwners.Name, "ci");
