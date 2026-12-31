@@ -436,7 +436,8 @@ public class EngineeringApplicationArtifactsStandingTests
         Keep(store, Evidence());
         // Quotes and letters of other alphabets: written with as little escaping as JSON needs, it is no longer than it came.
         var trace = TraceOf(string.Concat(Enumerable.Repeat("é\"ü\" ", 2000)));
-        var offered = Utf8(trace.ToJsonString());
+        // (Handed over in the shortest way JSON is written, so that any escaping that is not needed would show as bytes more.)
+        var offered = Utf8(trace.ToJsonString(new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
         var kept = Keep(store, new AppArtifactOffer(AppArtifactKind.Trace, Go, Scenario, offered));
         Assert.InRange(kept.Bytes, 1, offered.Length);
         Assert.Equal((string)trace["why"]!, (string)JsonNode.Parse(Kept(store.Read(Ref(kept))).Bytes)!["why"]!);

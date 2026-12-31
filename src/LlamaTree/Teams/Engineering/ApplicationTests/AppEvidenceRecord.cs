@@ -78,7 +78,7 @@ internal static class AppEvidenceRecord
     public const string NotGoneBy = "notGoneBy";
 
     /// <summary>The most scenarios, goes of one, things seen in one go, things kept of one go, and reasons that are written; and the longest a name, a shown value and a sentence may be.</summary>
-    public const int MaxScenarios = 500, MaxGoes = 100, MaxThings = 500, MaxAttachments = 50, MaxReasons = 50, MaxName = 400, MaxShown = 600, MaxWords = 1400;
+    public const int MaxScenarios = 500, MaxGoes = 100, MaxThings = AppEvidence.MaxAssertions, MaxAttachments = 50, MaxReasons = 50, MaxName = 400, MaxShown = 600, MaxWords = 1400;
 
     private static readonly IReadOnlyList<string> States = [AppFact.NotConfigured, AppFact.Pending, AppFact.Passed, AppFact.Failed, AppFact.Inconclusive, AppFact.Cancelled, AppFact.Stale, AppFact.NoneRequired];
     private static readonly IReadOnlyList<string> Compared =

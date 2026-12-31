@@ -135,13 +135,18 @@ internal static class AppArtifactRefused
 /// </remarks>
 internal sealed record AppArtifactLimits
 {
-    /// <summary>The most one thing of each kind may be, in bytes. Evidence: what a record's file may be (<see cref="FactObject.MaxBytes"/>).</summary>
-    public const int MaxEvidenceBytes = FactObject.MaxBytes, MaxTraceBytes = 1024 * 1024, MaxConsoleBytes = 256 * 1024, MaxScreenshotBytes = 2 * 1024 * 1024, MaxCrashBytes = 64 * 1024;
+    /// <summary>The most one thing of each kind may be, in bytes. Evidence: what a record's file may be (<see cref="AppEvidence.MaxFileBytes"/>). A trace: what is handed over; see <see cref="TraceKeptTimes"/> for what is kept of it.</summary>
+    public const int MaxEvidenceBytes = AppEvidence.MaxFileBytes, MaxTraceBytes = 1024 * 1024, MaxConsoleBytes = 256 * 1024, MaxScreenshotBytes = 2 * 1024 * 1024, MaxCrashBytes = 64 * 1024;
     /// <summary>The most that is looked at of anything handed over: a text longer than its kind keeps is kept cut, from at most this.</summary>
     public const int MaxOffered = 16 * 1024 * 1024;
     /// <summary>How many times what a text's kind keeps is looked through of a text that is longer: what is beyond is not looked at, and the text is kept as cut.</summary>
     public const int LookedTimes = 4;
-    /// <summary>How many times what a trace may be when it is handed over, it may be as it is kept. (A shape: a trace is held to one size, after the pass.)</summary>
+    /// <summary>
+    /// How many times what a trace may be when it is handed over, it may be as it is kept: the pass can make a text
+    /// longer (a short value gives way to a mark, a line to the line that says it was left out), and a trace is a
+    /// record, never cut. So a trace that was no larger than may be handed over is not refused for what the pass
+    /// added to it, short of this.
+    /// </summary>
     public const int TraceKeptTimes = 8;
     /// <summary>How many of each kind one go may have.</summary>
     public const int EvidenceEach = 1, TraceEach = 1, ConsoleEach = 2, ScreenshotEach = 4, CrashEach = 1;
@@ -262,8 +267,22 @@ internal sealed record AppArtifact(string Id, string Kind, string MediaType, lon
     /// <summary><see cref="Said"/> as a list; null where nothing is said.</summary>
     public IReadOnlyList<string>? SaidNames => string.IsNullOrEmpty(Said) ? null : Said.Split('\n');
 
-    /// <summary>The list as the call that answered this left it. (A shape: nothing sets it yet.)</summary>
+    /// <summary>
+    /// Only on what a call that may write the list answers (<see cref="AppArtifacts.Finalize"/>,
+    /// <see cref="AppArtifacts.Keep"/>, <see cref="AppArtifacts.Delete"/>): the list as that very call left it, or
+    /// found it where it had nothing to write, read under the store's lock. It is what the caller journals for that
+    /// call, whatever another thread did with the same store meanwhile. Null on an entry that was read. It is no
+    /// part of the entry: two entries that differ in nothing else are the same entry.
+    /// </summary>
     public AppAnchor? Anchor { get; init; }
+
+    public bool Equals(AppArtifact? other) => other is not null && (this with { Anchor = null }).Same(other with { Anchor = null });
+
+    public override int GetHashCode() => HashCode.Combine(Id, Digest, Gone);
+
+    /// <summary>Whether every member is the same, the anchor with them.</summary>
+    private bool Same(AppArtifact o) => (Id, Kind, MediaType, Bytes, Digest, Redaction, Created, Expires, Invocation, Scenario, Required, Complete, WholeBytes, WholeDigest, Labels, Gone, OfferedBytes, Said, Anchor)
+        == (o.Id, o.Kind, o.MediaType, o.Bytes, o.Digest, o.Redaction, o.Created, o.Expires, o.Invocation, o.Scenario, o.Required, o.Complete, o.WholeBytes, o.WholeDigest, o.Labels, o.Gone, o.OfferedBytes, o.Said, o.Anchor);
 }
 
 /// <summary>
@@ -388,7 +407,7 @@ internal sealed record AppCaptureConsent(string Surface, DateTime At);
 /// <param name="Skipped">What was found and left as it is: not the store's by its name, a folder, or more than is looked at in one go.</param>
 internal sealed record AppCleaned(int Staged, int Unreferenced, int Temporary, int Expired, int Skipped)
 {
-    /// <summary>The list as this clearing away left it. (A shape: nothing sets it yet.)</summary>
+    /// <summary>The list as this clearing away left it, or found it where it wrote none, read under the store's lock: what the caller journals for this call. Null where there is no folder, so no list.</summary>
     public AppAnchor? Anchor { get; init; }
 }
 
@@ -422,9 +441,11 @@ internal sealed record AppCleaned(int Staged, int Unreferenced, int Temporary, i
 /// <para>What is taken out. Evidence is kept raw: a judgment compares from the values themselves. It is read only
 /// for the judge (<see cref="Observation"/>) and for the person looking at this computer (<see cref="Read"/>), and
 /// is never given out (<see cref="Export"/> refuses it). A text and a trace go through the pass before they are
-/// written (<see cref="AppArtifactText"/>), so what was taken out is not on the disk at all; a printed text and
-/// what was said of a crash are then written with every character that would act in a terminal or hide in a
-/// viewer spelled out (<see cref="AppArtifactText.Neutral"/>; their state is still "redacted"). A picture can't be
+/// written (<see cref="AppArtifactText"/>), so what was taken out is not on the disk at all; all three are then
+/// written with every character that would act in a terminal or hide in a viewer spelled out
+/// (<see cref="AppArtifactText.Neutral"/>; their state is still "redacted"; in a trace, which is JSON, that is the
+/// same character written by its number). A trace may be <see cref="AppArtifactLimits.MaxTraceBytes"/> bytes when
+/// it is handed over, and is not refused for what the pass added (<see cref="AppArtifactLimits.TraceKeptTimes"/>). A picture can't be
 /// looked through: it is kept only where whoever took it says masking was on, and the person allowed pictures for
 /// the run (<see cref="AllowCapture"/>); otherwise none is kept. Titles, addresses and names that come with
 /// anything are kept as display text only (<see cref="AppArtifactLabels"/>).</para>
@@ -529,10 +550,13 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
     public string Run => run ?? "";
 
     /// <summary>
-    /// The list this store last read or wrote: what the caller writes into its own journal after every write
-    /// (<see cref="Stage"/> writes none; <see cref="Finalize"/>, <see cref="Keep"/>, <see cref="AllowCapture"/>,
-    /// <see cref="Delete"/> and <see cref="Recover"/> may), and gives to <see cref="Expect"/> when it opens the
-    /// store again. Null until a list was read or written.
+    /// The latest list this store has read or written, by any thread: for reading where things stand. It is NOT
+    /// what a caller journals after a write, since another thread of the same store may have written since: each
+    /// call that may write the list (<see cref="Finalize"/>, <see cref="Keep"/>, <see cref="AllowCapture"/>,
+    /// <see cref="Delete"/>, <see cref="Recover"/>) gives the list as that call left it in its own answer
+    /// (<see cref="AppArtifact.Anchor"/>, <see cref="AppCleaned.Anchor"/>, the value of <see cref="AllowCapture"/>),
+    /// and that is what is journalled and given to <see cref="Expect"/> when the store is opened again.
+    /// <see cref="Stage"/> writes no list. Null until a list was read or written.
     /// </summary>
     public AppAnchor? Anchor
     {
@@ -584,7 +608,8 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
     // ---------------------------------------------------------------- the folder
 
     /// <summary>Nothing makes a call throw but being cancelled: see the class.</summary>
-    private static AppOutcome<T> Safely<T>(Func<AppOutcome<T>> call) where T : class
+    /// <param name="unforeseen">For a call that answers "this can't be gone by" as a value: what it answers where something was thrown that is neither a held file nor being cancelled.</param>
+    private static AppOutcome<T> Safely<T>(Func<AppOutcome<T>> call, Func<AppRefusal, AppOutcome<T>>? unforeseen = null) where T : class
     {
         try { return call(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
@@ -593,7 +618,8 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return No<T>(AppRefused.Unreadable, $"Something kept of this run's application tests is not of the kind that was kept there, or could not be worked with ({AppText.Shown(ex.GetType().Name + ": " + ex.Message, 300)}). Nothing that was kept was changed, and nothing of it is gone by.");
+            var why = new AppRefusal(AppRefused.Unreadable, $"Something kept of this run's application tests is not of the kind that was kept there, or could not be worked with ({AppText.Shown(ex.GetType().Name + ": " + ex.Message, 300)}). Nothing that was kept was changed, and nothing of it is gone by.");
+            return unforeseen != null ? unforeseen(why) : AppOutcome<T>.No(why);
         }
     }
 
@@ -693,6 +719,8 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
 
     private sealed class Index
     {
+        /// <summary>The list as it was read, or as it was last written from this: null where there is no folder, so no list.</summary>
+        public AppAnchor? Anchor;
         public long Generation;
         public AppCaptureConsent? Capture;
         public List<AppArtifact> Artifacts = [];
@@ -816,13 +844,12 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
         }
         catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException or FormatException or OverflowException) { return (null, Unread("it is not one JSON object, or a member stands in it twice.")); }
         if (FactRules.Twice(index.Artifacts, a => a.Id) != null) return (null, Unread("an id stands in it twice."));
-        var found = new AppAnchor(index.Generation, Sha(bytes));
+        var found = index.Anchor = new AppAnchor(index.Generation, Sha(bytes));
+        // Held to what was expected before the file was read: another thread of this store may have written a later list since, and this one is then no earlier list, only one that was read a moment ago.
+        if (expected is { } known && (found.Generation < known.Generation || found.Generation == known.Generation && found.Digest != known.Digest))
+            return (null, new AppRefusal(AppArtifactRefused.RolledBack, $"The list of what is kept of this run's application tests is not the one that was last written: it is an earlier one (written {N(found.Generation)} times, where {N(known.Generation)} is known), or another of the same count. It was put back, or the folder was. Nothing it says is gone by: no go's proof stands on it, and nothing is kept or cleared away until a person has looked."));
         lock (_gate)
-        {
-            if (_anchor is { } known && (found.Generation < known.Generation || found.Generation == known.Generation && found.Digest != known.Digest))
-                return (null, new AppRefusal(AppArtifactRefused.RolledBack, $"The list of what is kept of this run's application tests is not the one that was last written: it is an earlier one (written {N(found.Generation)} times, where {N(known.Generation)} is known), or another of the same count. It was put back, or the folder was. Nothing it says is gone by: no go's proof stands on it, and nothing is kept or cleared away until a person has looked."));
-            _anchor = found;
-        }
+            if (_anchor == null || found.Generation > _anchor.Generation) _anchor = found;
         return (index, null);
     }
 
@@ -836,7 +863,9 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
             var bytes = Written(index);
             _files.Write(temp, bytes);
             _files.Replace(temp, IndexPath, null);
-            lock (_gate) _anchor = new AppAnchor(index.Generation, Sha(bytes));
+            index.Anchor = new AppAnchor(index.Generation, Sha(bytes));
+            lock (_gate)
+                if (_anchor == null || index.Generation > _anchor.Generation) _anchor = index.Anchor;
         }
         catch
         {
@@ -952,9 +981,13 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
             {
                 if (AppArtifactSniff.NotText(bytes, out var written) is { } why) return No<AppStaged>(AppArtifactRefused.NotAsDeclared, $"It is said to be a trace. {why} Nothing was kept.");
                 if (AppArtifactSniff.Object(written) is not { } trace) return No<AppStaged>(AppArtifactRefused.NotAsDeclared, "It is said to be a trace, and is not one JSON object. Nothing was kept.");
-                var places = 0;
-                bytes = new UTF8Encoding(false).GetBytes(AppArtifactText.Redact(trace, secrets, machine, ref places)!.ToJsonString());
                 if (bytes.Length > most) return No<AppStaged>(AppArtifactRefused.TooLarge, $"A trace is {N(most)} bytes at most, and this is {N(bytes.Length)}. A record is never kept cut: nothing was kept.");
+                var places = 0;
+                // Written with as little escaping as JSON needs, so that it is not longer for how it is written; and then what would act in a terminal is spelled out, which inside a JSON text is the same character written by its number.
+                bytes = new UTF8Encoding(false).GetBytes(AppArtifactText.Neutral(AppArtifactText.Redact(trace, secrets, machine, ref places)!.ToJsonString(Plainly)));
+                // What the pass added is not held against it, short of several times what may be handed over.
+                if (bytes.Length > (long)most * AppArtifactLimits.TraceKeptTimes)
+                    return No<AppStaged>(AppArtifactRefused.TooLarge, $"A trace is {N((long)most * AppArtifactLimits.TraceKeptTimes)} bytes at most as it is kept, after the pass, and this is {N(bytes.Length)}. A record is never kept cut: nothing was kept.");
                 if (Beside(index, offer.Invocation, offer.Scenario) is { } alone) return AppOutcome<AppStaged>.No(alone);
                 redaction = AppRedaction.Redacted;
                 break;
@@ -1050,7 +1083,7 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
             if (Same(index, draft) is { } same)
             {
                 Quietly(() => File.Delete(path));
-                return new AppOutcome<AppArtifact>(same);
+                return new AppOutcome<AppArtifact>(same with { Anchor = index.Anchor });
             }
             if (draft.Kind == AppArtifactKind.Trace && Beside(index, draft.Invocation, draft.Scenario) is { } alone) return Dropped(alone.Code, alone.Why);
             if (Quota(index, draft.Kind, draft.Invocation, draft.Bytes) is { } full) return Dropped(full.Code, full.Why);
@@ -1076,7 +1109,7 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
                 Quietly(() => File.Delete(to));
                 throw;
             }
-            return new AppOutcome<AppArtifact>(kept);
+            return new AppOutcome<AppArtifact>(kept with { Anchor = index.Anchor });
         });
     });
 
@@ -1169,6 +1202,9 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
 
     private static readonly IReadOnlyList<string> Something = [AppObservation.SomethingFailed];
 
+    /// <summary>How a trace is written: as JSON with no more escaping than JSON needs.</summary>
+    private static readonly JsonSerializerOptions Plainly = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
     /// <summary>
     /// Whether the proof of the go <paramref name="invocation"/> stands: its evidence record, and its trace where
     /// it has one, are there and are what was kept. Four answers:
@@ -1180,13 +1216,20 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
     /// is not known, and <see cref="AppProof.Said"/> is <see cref="AppObservation.SomethingFailed"/>). What is
     /// optional never makes it so, and is said beside it as it is found (missing, expired, removed);</item>
     /// <item>no answer, without a value: busy, where something else holds a file (ask again), and
-    /// <see cref="AppArtifactRefused.NotThisRuns"/> where the caller named another run than the store's.</item>
+    /// <see cref="AppArtifactRefused.NotThisRuns"/> where the caller named another run than the store's. Nothing
+    /// else is answered without a value: whatever else goes wrong, also what nobody foresaw, is the proof being
+    /// invalid, said as a value, so that no caller takes it for anything else.</item>
     /// </list>
     /// </summary>
-    public AppOutcome<AppProof> Proof(string ofRun, string invocation) => Safely(() =>
+    public AppOutcome<AppProof> Proof(string ofRun, string invocation)
+    {
+        AppOutcome<AppProof> Unknown(AppRefusal why) => new(new AppProof(invocation, AppProofState.Invalid, why.Code, why.Why, [], []) { Said = Something });
+        return Safely(() => Proved(ofRun, invocation, Unknown), ofRun == run ? Unknown : null);
+    }
+
+    private AppOutcome<AppProof> Proved(string ofRun, string invocation, Func<AppRefusal, AppOutcome<AppProof>> Unknown)
     {
         if (ofRun != run) return No<AppProof>(AppArtifactRefused.NotThisRuns, "A go's proof is asked of the run the go is of. Nothing was read.");
-        AppOutcome<AppProof> Unknown(AppRefusal why) => new(new AppProof(invocation, AppProofState.Invalid, why.Code, why.Why, [], []) { Said = Something });
         if (Unusable() is { } unusable) return Unknown(unusable);
         var (index, refusal) = Load();
         if (index == null) return Unknown(refusal!);
@@ -1198,7 +1241,7 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
             ? new AppOutcome<AppProof>(new AppProof(invocation, AppProofState.Invalid, lost.Presence == AppPresence.Missing ? AppArtifactRefused.Missing : AppArtifactRefused.Altered,
                 $"The {lost.Artifact.Kind} record of that go is {(lost.Presence == AppPresence.Missing ? "lost" : "altered")}. {lost.Why} Nothing of that go is evidence any more: its proof is invalid, and the scenario is to be run again.", records, attachments) { Said = evidence.Artifact.SaidNames })
             : new AppOutcome<AppProof>(new AppProof(invocation, AppProofState.Stands, null, null, records, attachments));
-    });
+    }
 
     /// <summary>
     /// What there is to hand to the judge for the go <paramref name="invocation"/>, which the caller says the host
@@ -1216,14 +1259,21 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
     /// known. The judge then goes by nothing of that go, and a later pass does not stand in for what it said.</item>
     /// </list>
     /// Without a value: busy (ask again; it is never handed to the judge as anything), and
-    /// <see cref="AppArtifactRefused.NotThisRuns"/> where the caller named another run than the store's.
+    /// <see cref="AppArtifactRefused.NotThisRuns"/> where the caller named another run than the store's. Nothing
+    /// else: whatever else goes wrong, also what nobody foresaw, is a delivery that can't be read and that said
+    /// something failed.
     /// </summary>
-    public AppOutcome<AppDelivered> Observation(string ofRun, string invocation, string scenario) => Safely(() =>
+    public AppOutcome<AppDelivered> Observation(string ofRun, string invocation, string scenario)
+    {
+        AppOutcome<AppDelivered> Unread(string why, IReadOnlyList<string>? said) =>
+            new(new AppDelivered(AppDeliveredState.Unreadable, new AppObservation(null, FactProblem.Invalid, why, scenario, invocation) { Said = said }));
+        return Safely(() => Observed(ofRun, invocation, scenario, Unread), ofRun == run ? why => Unread(why.Why, Something) : null);
+    }
+
+    private AppOutcome<AppDelivered> Observed(string ofRun, string invocation, string scenario, Func<string, IReadOnlyList<string>?, AppOutcome<AppDelivered>> Unread)
     {
         var asked = Proof(ofRun, invocation);
         if (asked.Value is not { } proof) return No<AppDelivered>(asked.Code!, asked.Why!);
-        AppOutcome<AppDelivered> Unread(string why, IReadOnlyList<string>? said) =>
-            new(new AppDelivered(AppDeliveredState.Unreadable, new AppObservation(null, FactProblem.Invalid, why, scenario, invocation) { Said = said }));
         if (proof.State == AppProofState.NotKept) return new AppOutcome<AppDelivered>(new AppDelivered(AppDeliveredState.None, null));
         if (!proof.Stands) return Unread(proof.Why ?? "The go's proof does not stand.", proof.Said);
         var record = proof.Records.First(r => r.Artifact.Kind == AppArtifactKind.Evidence).Artifact;
@@ -1233,7 +1283,7 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
         if (bytes == null) return Unread($"The evidence record of that go is {presence}. {why}", record.SaidNames);
         var read = AppObservation.Read(new UTF8Encoding(false).GetString(bytes), invocation, scenario);
         return new AppOutcome<AppDelivered>(new AppDelivered(read.Evidence != null ? AppDeliveredState.Evidence : AppDeliveredState.Unreadable, read));
-    });
+    }
 
     /// <summary>
     /// The contents of something kept, to be given to someone else: only for what went through the pass or was
@@ -1270,20 +1320,17 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
     /// back: what is kept already stays). Recorded in the list, with the control it was done from. That
     /// <paramref name="by"/> is the person is the caller's to see to: see the remarks of the class.
     /// </summary>
-    /// <summary>As it was, answering what the store as a whole last read or wrote. (A shape: the call's own anchor is not given yet.)</summary>
-    public AppOutcome<AppAnchor> AllowCapture(AppActor by, bool allowed = true) =>
-        Allowed(by, allowed) is { Value: null } refused ? AppOutcome<AppAnchor>.No(refused.Code!, refused.Why!) : new AppOutcome<AppAnchor>(Anchor!);
-
-    private AppOutcome<string> Allowed(AppActor by, bool allowed = true) => Safely(() =>
+    /// <returns>The list as this call left it: what the caller journals for it.</returns>
+    public AppOutcome<AppAnchor> AllowCapture(AppActor by, bool allowed = true) => Safely(() =>
     {
-        if (Person(by) is { } not) return AppOutcome<string>.No(not);
+        if (Person(by) is { } not) return AppOutcome<AppAnchor>.No(not);
         return Under(() =>
         {
             var (index, refusal) = Load();
-            if (index == null) return AppOutcome<string>.No(refusal!);
+            if (index == null) return AppOutcome<AppAnchor>.No(refusal!);
             index.Capture = allowed ? new AppCaptureConsent(by.Surface ?? "", Now) : null;
             Save(index);
-            return new AppOutcome<string>(run);
+            return new AppOutcome<AppAnchor>(index.Anchor!);
         });
     });
 
@@ -1304,12 +1351,12 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
             if (at < 0) return No<AppArtifact>(AppArtifactRefused.NotThisRuns, "This run keeps nothing by that id. Nothing was changed.");
             var artifact = index.Artifacts[at];
             if (artifact.Required) return No<AppArtifact>(AppArtifactRefused.RequiredRecord, $"That is a go's {artifact.Kind} record: a proof rests on it, and it is removed only with its run. Nothing was changed.");
-            if (artifact.Gone != null) return new AppOutcome<AppArtifact>(artifact);
+            if (artifact.Gone != null) return new AppOutcome<AppArtifact>(artifact with { Anchor = index.Anchor });
             // The list says it is gone before the file goes: a stop between leaves a file the list no longer names, which clearing away removes.
             index.Artifacts[at] = artifact = artifact with { Gone = new AppArtifactGone(Now, AppPresence.Deleted) };
             Save(index);
             Quietly(() => File.Delete(KeptPath(artifact.Id)));
-            return new AppOutcome<AppArtifact>(artifact);
+            return new AppOutcome<AppArtifact>(artifact with { Anchor = index.Anchor });
         });
     });
 
@@ -1387,7 +1434,7 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
                     if (entry is DirectoryInfo && !entry.Attributes.HasFlag(FileAttributes.ReparsePoint) && entry.LinkTarget == null && entry.Name.StartsWith(FolderName + ".", StringComparison.Ordinal)
                         && entry.Name.EndsWith(".tmp", StringComparison.Ordinal) && IsId(entry.Name[(FolderName.Length + 1)..^".tmp".Length]))
                         Quietly(() => { File.Delete(Path.Combine(entry.FullName, OfFile)); File.Delete(Path.Combine(entry.FullName, IndexFile)); Directory.Delete(entry.FullName); });
-            return new AppOutcome<AppCleaned>(new AppCleaned(staged, unreferenced, temporary, ended.Count, skipped));
+            return new AppOutcome<AppCleaned>(new AppCleaned(staged, unreferenced, temporary, ended.Count, skipped) { Anchor = index.Anchor });
         });
     });
 }
