@@ -247,6 +247,9 @@ internal sealed partial class AppHost
     private async Task<object?> EngineeringRequestAsync(string type, JsonElement msg)
     {
         var runs = engineering ?? throw new ArgumentException("Engineering runs need LlamaTree's panels, which couldn't start.");
+        if (type is "engineering.options" or "engineering.options.save" or "engineering.attend" ||
+            type.StartsWith("engineering.app.", StringComparison.Ordinal) || type.StartsWith("engineering.pr.", StringComparison.Ordinal))
+            return await WorkflowRequestAsync(runs, type, msg);
         if (type == "engineering.start")
         {
             var id = Str(msg, "id");
@@ -254,6 +257,9 @@ internal sealed partial class AppHost
             if (!sessions.TryGetValue(id, out var s)) throw new ArgumentException("That session isn't here any more.");
             if (s.Agent == null) throw new ArgumentException("A run needs an AI agent as the lead, such as claude or codex. This session runs another command.");
             var start = EngineeringBoard.Start(msg, await InstalledAgentsAsync());
+            if (start.Applications != null) throw new ArgumentException("Preview and approve the local launch in the window.");
+            if (msg.TryGetProperty("appApproval", out var approval) && approval.ValueKind != JsonValueKind.Null)
+                start = start with { Applications = await ApprovedApplication(runs, approval, id) };
             var from = await CandidateBuilder.BaseAsync(s.Info.Directory);
             var run = await runs.StartAsync(id, s.Info.Directory, start);
             var brief = EngineeringPrompts.LeadBrief(run);
@@ -344,14 +350,6 @@ internal sealed partial class AppHost
             // A new version of the examples the run's result is held to, given by the person: the earlier ones stay kept.
             var kept = await runs.KeepExamplesAsync(coordinator.Run.RunId, LandingFolder(coordinator.Run), current => EngineeringBehaviour.Read(msg, current));
             return new { version = kept.Version, identity = kept.Identity };
-        }
-
-        if (type == "engineering.attend")
-        {
-            if (!runs.Enabled || coordinator.Run.ApplicationChecks?.Answer(Str(msg, "invocation"),
-                msg.TryGetProperty("allow", out var allow) && allow.ValueKind == JsonValueKind.True) != true)
-                throw new ArgumentException("That application check isn't waiting to start anymore.");
-            return null;
         }
 
         if (type == "engineering.copyTake")

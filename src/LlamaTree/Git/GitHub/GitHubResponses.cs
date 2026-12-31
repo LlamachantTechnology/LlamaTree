@@ -10,6 +10,13 @@ internal sealed partial class GitHubPublication
     public IResponseHost Responses(Func<PrLink, CancellationToken, Task<ResponseReading>> read) =>
         new ResponseHost(this, read);
 
+    internal async Task<string> ResponseActorAsync(CancellationToken ct)
+    {
+        var viewer = await Get("/user", ct);
+        if (!viewer.TryGetProperty("id", out var id) || !id.TryGetInt64(out long number) || number <= 0) throw Incomplete();
+        return number.ToString(CultureInfo.InvariantCulture);
+    }
+
     private sealed class ResponseHost(GitHubPublication api, Func<PrLink, CancellationToken, Task<ResponseReading>> read)
         : IResponseHost
     {

@@ -7,7 +7,7 @@ using LlamaTree.Teams.Engineering.Facts;
 namespace LlamaTree.Teams.Engineering;
 
 // Submitted only by the local start control. The catalog and executable paths never come from the request.
-internal sealed record ApplicationDefinition(string Json, bool New = false, bool Withheld = false);
+internal sealed record ApplicationDefinition(string Json, bool New = false, bool Withheld = false, string? ExpectedIdentity = null);
 internal sealed record ApplicationStart(IReadOnlyList<ApplicationDefinition> Scenarios)
 {
     public static ApplicationStart? Read(JsonElement msg)

@@ -171,6 +171,9 @@ internal static class EngineeringRecord
             // What stood between the result and its being verified and offered when this was written, each with why and what there was to do about it.
             ["blocks"] = RepositoryProfiles.Blocks(run, sight),
         };
+        WorkflowDisplay.Add(record, run);
+        if (record["workflows"] is JsonObject workflows && run.ApplicationChecks != null)
+            workflows["profiles"] = new JsonArray([.. run.ApplicationChecks.HistoricalProfiles(run).Select(p => (JsonNode)p)]);
         if (applications != null || run.Applications != null)
             record[ApplicationTests.AppEvidenceRecord.Member] = RecordParts.Evidence(applications ?? EngineeringApplications.Summaries(run));
         return record;
@@ -313,6 +316,7 @@ internal static class EngineeringRecord
             text.Append("\n## What each session was started with\n\n");
             foreach (var l in launches) text.Append($"- {S(l!["text"])}\n");
         }
+        WorkflowDisplay.Text(text, record["workflows"]);
         RecordParts.Text(text, record);
         text.Append($"\n## In numbers\n\n```json\n{record["numbers"]?.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })}\n```\n\nWritten by LlamaTree from what it saw. It isn't signed.\n");
         return text.ToString();

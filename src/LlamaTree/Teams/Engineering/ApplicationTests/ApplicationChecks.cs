@@ -36,10 +36,29 @@ internal sealed class ApplicationChecks
     internal ApplicationPrompt? Pending => Volatile.Read(ref pending)?.Prompt;
     internal bool Answer(string id, bool allow) => Volatile.Read(ref pending) is { } current && current.Prompt.Id == id && current.Reply.TrySetResult(allow);
 
-    internal void AskPerson(Action changed)
+    internal IEnumerable<string> HistoricalProfiles(EngineeringRun run)
+    {
+        foreach (var reference in EngineeringReferences.Approved(run))
+        {
+            if (AppCollection.Of(reference.Id) == AppCollection.Withheld) continue;
+            var saved = Scenarios(AppCollection.Disclosed).Read(AppActor.ByHost(run, "record"), reference.Id, reference.Version);
+            yield return saved.Value is { Spec: var spec } kept && kept.Identity == reference.Identity
+                ? $"{spec.Id} v{spec.Version} • {spec.Profile} v{spec.ProfileVersion} • {spec.Driver} v{spec.DriverVersion}"
+                : "The approved profile is unavailable.";
+        }
+    }
+
+    internal void AskFromWindow(Action changed)
+    {
+        var options = new WorkflowOptions(store, repo);
+        AskPerson(changed, () => options.Get().Applications);
+    }
+
+    internal void AskPerson(Action changed, Func<bool>? enabled = null)
     {
         Attend = async (request, ct) =>
         {
+            if (enabled?.Invoke() == false) return null;
             var prompt = new ApplicationPrompt(request.InvocationId, request.Commit, request.Pinned.Spec.Id, request.Purpose!);
             var wait = new WaitForPerson(prompt, new(TaskCreationOptions.RunContinuationsAsynchronously));
             if (Interlocked.CompareExchange(ref pending, wait, null) != null)
@@ -47,7 +66,7 @@ internal sealed class ApplicationChecks
             try
             {
                 changed();
-                if (!await wait.Reply.Task.WaitAsync(TimeSpan.FromMinutes(2), ct)) return null;
+                if (!await wait.Reply.Task.WaitAsync(TimeSpan.FromMinutes(2), ct) || enabled?.Invoke() == false) return null;
                 return AppAttendance.ByPerson("Engineering window", request.InvocationId, request.Commit, request.Pinned.Identity);
             }
             catch (TimeoutException) { return null; }
@@ -73,6 +92,8 @@ internal sealed class ApplicationChecks
         run.Applications = new();
         foreach (var definition in start.Scenarios)
         {
+            if (definition.ExpectedIdentity is { } expected && Must(trusted.Pin(Must(AppActions.Read(definition.Json)))).Identity != expected)
+                throw new ArgumentException("The trusted profile changed after approval. Preview the launch again.");
             var scenarios = Scenarios(definition.Withheld ? AppCollection.Withheld : AppCollection.Disclosed);
             Must(scenarios.Begin(owner, AppRunRecord.Of(run)));
             var approved = Must(scenarios.Define(owner, definition.Json, Id(), trusted, AppRunRecord.Of(run)));
@@ -108,7 +129,7 @@ internal sealed class ApplicationChecks
         return pins;
     }
 
-    private AppArtifacts Artifacts(EngineeringRun run)
+    internal AppArtifacts Artifacts(EngineeringRun run)
     {
         var artifacts = AppArtifacts.Of(store, runId, [repo], host.Store.Key());
         return run.Applications?.Anchor is { } anchor ? artifacts.Expect(anchor) : artifacts;

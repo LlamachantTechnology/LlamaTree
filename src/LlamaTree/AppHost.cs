@@ -1979,6 +1979,10 @@ internal sealed partial class AppHost
             case "team.stop":
                 StopWorkflow(Str(msg, "id"));
                 return null;
+            case "engineering.options" or "engineering.options.save" or "engineering.pr.link" or "engineering.pr.refresh"
+                or "engineering.pr.plan" or "engineering.pr.confirm" or "engineering.pr.pause" or "engineering.pr.resume"
+                or "engineering.pr.stop" or "engineering.pr.revoke" or "engineering.pr.inspect" or "engineering.pr.recover"
+                or "engineering.app.preview" or "engineering.app.save" or "engineering.app.inspect" or "engineering.app.artifact":
             case "engineering.start" or "engineering.acceptance" or "engineering.reviewLanding" or "engineering.decide" or "engineering.read" or "engineering.cleanup" or "engineering.land" or "engineering.target" or "engineering.copyTake" or "engineering.attend" or "engineering.recover" or "engineering.record" or "engineering.checks" or "engineering.profile":
                 return await EngineeringRequestAsync(type, msg);
             case "agents.installed":

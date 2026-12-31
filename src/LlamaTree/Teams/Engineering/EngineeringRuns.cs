@@ -638,7 +638,7 @@ internal sealed partial class EngineeringRuns(string dataFolder, TeamStore? team
         if (run.ApplicationChecks is { } apps)
         {
             apps.Coordinator = coordinator;
-            if (Enabled && attach != null) apps.AskPerson(() => Changed?.Invoke(coordinator.Run));
+            if (Enabled && attach != null) apps.AskFromWindow(() => Changed?.Invoke(coordinator.Run));
         }
         lastBusy[id] = EngineeringScheduler.AtWork(run);
         coordinator.Committed += r =>

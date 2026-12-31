@@ -214,6 +214,21 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             case "engineering_question":
             {
                 if (worker == null) throw No("not_worker", "A worker's question goes to the person through here. As the lead, ask the person in your own conversation.");
+                if (args.TryGetProperty("proposeScenario", out var proposal))
+                {
+                    if (!runs.Enabled || run.Repair != null || run.Demo != null || !EngineeringApplications.Configured(run) ||
+                        run.ActiveOf(worker.Id)?.AttemptId != Needed("attemptId", 64) || proposal.GetRawText().Length > 64000 ||
+                        !new WorkflowOptions(runs.Store, run.RepoIdentity).Get().Applications ||
+                        await Git.RepoTrust.RefusalAsync(run.RepoIdentity, "propose an application scenario") != null)
+                        throw No("not_allowed", "Propose a change only in your active task on this trusted run.");
+                    try
+                    {
+                        var id = new Teams.Engineering.ApplicationTests.ApplicationEditor(runs.Store, coordinator)
+                            .Propose("worker:" + worker.Id, proposal.GetRawText(), Needed("text", MaxQuestion));
+                        return new JsonObject { ["proposal"] = id, ["approved"] = false }.ToJsonString();
+                    }
+                    catch (ArgumentException e) { throw No("proposal_refused", e.Message); }
+                }
                 return await Send(new AskQuestion(Needed("requestId", MaxRequestId), worker.Id, Needed("attemptId", 64), Needed("text", MaxQuestion)));
             }
 
@@ -467,6 +482,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
             // What the result is said to be, worked out in one place: report it in these terms and no others.
             var decision = ResultDecision.Of(run);
             view["decision"] = decision.ToJson();
+            WorkflowDisplay.Add(view, run);
             // What would land on the person's branch: the latest go at it, with a command only when it is the one to take
             // now. While nothing is offered, landingWithheld says why, and no command from before is to be passed on.
             if (EngineeringBoard.Offer(run, sight) is { } offer)
@@ -687,6 +703,7 @@ internal sealed class EngineeringTools(EngineeringRuns runs)
               "properties": {
                 "requestId": { "type": "string", "description": "An id of your own for this request." },
                 "attemptId": { "type": "string" },
+                "proposeScenario": { "type": "object", "description": "Optional disclosed application scenario. Supply its next version and give the reason in text. This only proposes it for inspection in the window and does not ask a blocking question." },
                 "text": { "type": "string", "description": "The question, written to make sense on its own." }
               },
               "required": ["requestId", "attemptId", "text"]

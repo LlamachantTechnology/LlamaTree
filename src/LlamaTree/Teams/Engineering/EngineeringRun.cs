@@ -958,6 +958,7 @@ internal sealed class EngineeringRun
     /// </summary>
     public RunReferences? References { get; set; }
     public PullRequests.RepairOrder? Repair { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore] internal WorkflowDisplay Workflows { get; private set; } = new();
     public ApplicationHistory? Applications { get; set; }
     [System.Text.Json.Serialization.JsonIgnore] public ApplicationChecks? ApplicationChecks { get; set; }
 
@@ -989,6 +990,7 @@ internal sealed class EngineeringRun
     {
         var copy = JsonSerializer.Deserialize<EngineeringRun>(JsonSerializer.Serialize(this, Json), Json)!;
         copy.ApplicationChecks = ApplicationChecks;
+        copy.Workflows = Workflows;
         return copy;
     }
 }

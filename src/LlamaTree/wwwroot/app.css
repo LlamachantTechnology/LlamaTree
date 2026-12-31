@@ -2325,3 +2325,11 @@ textarea.key-text:focus { border-color: var(--focus); }
   font-size: 12px; white-space: nowrap; box-shadow: 0 4px 12px rgba(0, 0, 0, .3);
 }
 .mark-hint b { color: var(--text); margin-right: 6px; }
+.engineering-workflows { display: grid; gap: .6rem; min-width: 0; }
+.engineering-workflows details { min-width: 0; padding: .45rem .6rem; border: 1px solid currentColor; border-radius: .4rem; }
+.engineering-workflows summary { cursor: pointer; font-weight: 600; }
+.engineering-workflows label { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin-block: .45rem; }
+.engineering-workflows input[type="text"], .engineering-workflows textarea { min-width: 9rem; flex: 1; }
+.engineering-workflows .btn { margin: .25rem .25rem .25rem 0; }
+.engineering-workflows pre { max-height: 19rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.engineering-workflows :focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }

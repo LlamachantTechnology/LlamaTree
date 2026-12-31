@@ -516,6 +516,7 @@ internal static partial class EngineeringBoard
             // Everything that stands between the result and its being verified and offered, each with why and the one thing to do about it.
             ["blocks"] = RepositoryProfiles.Blocks(run, sight),
         };
+        WorkflowDisplay.Add(page, run);
         if (sight?.Held is not { } held) return page;
         // Held: it is shown as it was kept, which LlamaTree couldn't bring up to date, so nothing about it is offered
         // to be decided or taken. What it holds stays to be read.

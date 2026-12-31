@@ -104,6 +104,11 @@ internal static class EngineeringReplay
         // What the record says the result was: said back as the record has it, and never made more of by anything below.
         report["recordSays"] = new JsonObject { ["label"] = S(record["decision"]?["label"]), ["text"] = S(record["decision"]?["text"]) ?? (B(record["verified"]) == true ? "Verified" : "Not verified"), ["verified"] = B(record["verified"]) == true, ["status"] = S(record["status"]) };
         // A demonstration's record is one: whatever is replayed of it says so too.
+        if (record["workflows"] != null || record[ApplicationTests.AppEvidenceRecord.Member] != null)
+        {
+            report["workflowHistory"] = WorkflowDisplay.History(record);
+            notReplayed.Add("GitHub, approvals and running application checks remain historical. Only local checks can be compared here.");
+        }
         if (S(record["demo"]) is { } demo) report["demo"] = demo;
 
         // ---- What would be replayed: the result, and what would land where that is another commit.
@@ -121,6 +126,7 @@ internal static class EngineeringReplay
                 report["take"] = new JsonObject { ["recordSaid"] = take, ["commit"] = taken, ["then"] = EngineeringBoard.Taken(taken, targets[^1].Tree), ["history"] = TakeIsHistory };
             else if (S(result["takeWithheld"]) is { } withheld) report["take"] = new JsonObject { ["withheld"] = withheld };
         }
+        if (report["workflowHistory"] != null) Untake(report, "only a current run can offer its reviewed commit");
         if (!Need("result", targets.Count > 0, targets.Count > 0 ? $"The record names {string.Join(" and ", targets.Select(t => $"{t.What}, commit {t.Commit}"))}." : "The record names no result: the run made no commit that its checks ran on, so there is nothing to replay.")) return report;
         report["targets"] = new JsonArray([.. targets.Select(t => (JsonNode)new JsonObject { ["what"] = t.What, ["commit"] = t.Commit, ["tree"] = t.Tree })]);
 
@@ -268,6 +274,9 @@ internal static class EngineeringReplay
         if (S(report["demo"]) is { } demo) text.Append(demo + "\n");
         text.Append($"Record: {S(report["recordFile"])}\nRepository: {S(report["repository"])}\n");
         if (report["recordSays"] is JsonObject says) text.Append($"The record says the result was: {S(says["text"])}. A replay doesn't change that either way.\n");
+        WorkflowDisplay.Text(text, report["workflowHistory"]);
+        if (report["workflowHistory"] is JsonObject history)
+            ApplicationTests.AppEvidenceRecord.Text(text, history[ApplicationTests.AppEvidenceRecord.Member]);
         text.Append("\nWhat it needs\n");
         foreach (var n in report["prerequisites"]!.AsArray()) text.Append($"  [{(B(n!["ok"]) == true ? "ok" : "MISSING")}] {S(n["text"])}\n");
         if (report["commands"]!.AsArray() is { Count: > 0 } commands)

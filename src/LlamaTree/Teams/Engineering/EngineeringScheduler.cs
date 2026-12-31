@@ -381,6 +381,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Freeze c => Frozen(run, c, now),
             Capture c => Captured(run, c),
             RecordChecks c => Checked(run, c, now),
+            ApplicationTests.ApplicationRevision c => c.Apply(run, now),
             ApplicationProgress c => ApplicationTests.ApplicationChecks.Save(run, c),
             ApplicationChoice c => EngineeringApplications.Choose(run, c),
             AcceptException c => Excepted(run, c, now),
