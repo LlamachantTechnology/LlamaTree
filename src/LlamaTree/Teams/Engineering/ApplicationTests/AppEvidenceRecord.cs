@@ -9,10 +9,11 @@ namespace LlamaTree.Teams.Engineering.ApplicationTests;
 /// <summary>Something kept of a go, as a record says it: what it is and whether it is there, and never where.</summary>
 /// <param name="Presence">An <see cref="AppPresence"/>, as it was found when the record was made.</param>
 /// <param name="Went">When it was removed, where it was.</param>
+/// <param name="WholeBytes">For a text that was cut when it was kept and looked through whole: how long all of it was after the pass, as <paramref name="Bytes"/> is measured.</param>
 internal sealed record AppEvidenceAttachment(string Id, string Kind, string MediaType, long Bytes, string Digest, string Redaction, string Presence, bool Required, bool Complete, long? WholeBytes, string? Went,
     string? Title, string? Url, string? FileName, string? Sample)
 {
-    /// <summary>For what is not complete: how many bytes were handed over. (A shape: nothing sets it yet.)</summary>
+    /// <summary>For what is not complete: how many bytes were handed over, before the pass, or how many its taker said there were.</summary>
     public long? OfferedBytes { get; init; }
 }
 
@@ -62,6 +63,8 @@ internal sealed record AppEvidenceSummary(string Scenario, int Version, bool Req
 /// <para>For a person (<see cref="Text"/>) every value is written as a JSON text in a code span, the mark that
 /// ends a span written out: whatever a name or a value holds, it is shown as that text and is no link, picture or
 /// heading.</para>
+/// <para>How much is read of a part is bounded (<see cref="MaxScenarios"/> and the rest), each list for itself:
+/// the largest part that is read whole is large, and reading one through the pass takes time in proportion.</para>
 /// </remarks>
 internal static class AppEvidenceRecord
 {
@@ -81,13 +84,14 @@ internal static class AppEvidenceRecord
     private static readonly IReadOnlyList<string> Compared =
         [AppCompare.Held, AppCompare.Failed, AppCompare.NotObserved, AppCompare.Missing, AppCompare.NotComparable, AppCompare.Disputed, AppCompare.NotCounted, AppCompare.Unconfirmed];
 
-    private static string T(string? text, int max, MachineDetails? machine) => AppArtifactText.Label(text ?? "", max, machine: machine) ?? "";
+    /// <summary>A text as it stands in the part: through the pass, with the scenario's own secret values (<paramref name="secrets"/>) taken out wherever they stand, however short.</summary>
+    private static string T(string? text, int max, MachineDetails? machine, IReadOnlyCollection<string>? secrets = null) => AppArtifactText.Label(text ?? "", max, secrets, machine) ?? "";
 
-    private static string? Maybe(string? text, int max, MachineDetails? machine) => text == null ? null : T(text, max, machine);
+    private static string? Maybe(string? text, int max, MachineDetails? machine, IReadOnlyCollection<string>? secrets = null) => text == null ? null : T(text, max, machine, secrets);
 
     private static AppEvidenceAttachment Kept(AppArtifactState s) => new(s.Artifact.Id, s.Artifact.Kind, s.Artifact.MediaType, s.Artifact.Bytes, s.Artifact.Digest, s.Artifact.Redaction, s.Presence,
         s.Artifact.Required, s.Artifact.Complete, s.Artifact.WholeBytes, s.Artifact.Gone is { } gone ? FactRules.Time(gone.At) : null,
-        s.Artifact.Labels.Title, s.Artifact.Labels.Url, s.Artifact.Labels.FileName, s.Artifact.Labels.Sample);
+        s.Artifact.Labels.Title, s.Artifact.Labels.Url, s.Artifact.Labels.FileName, s.Artifact.Labels.Sample) { OfferedBytes = s.Artifact.OfferedBytes };
 
     /// <summary>
     /// What <paramref name="result"/> came to, for the record of the run <paramref name="store"/> is of.
@@ -98,24 +102,26 @@ internal static class AppEvidenceRecord
     public static AppEvidenceSummary Of(AppScenarioResult result, AppTarget target, AppSpec spec, AppArtifacts store, string role = AppActorRole.Owner, MachineDetails? machine = null)
     {
         var given = AppCollection.Given(result.Id, role);
+        // What the scenario itself sends or expects under a name that says a secret: taken out of every text of the part, wherever a judgment or an application repeated it.
+        var secrets = AppArtifactText.Secrets(spec);
         var goes = new List<AppEvidenceGo>();
         foreach (var attempt in result.Attempts.OrderBy(a => a.Sequence).ThenBy(a => a.InvocationId, StringComparer.Ordinal).Take(MaxGoes))
         {
             var asked = store.Proof(target.RunId, attempt.InvocationId);
             var (proof, why) = asked.Value is { } p ? (p.State, p.Why) : (Unknown, asked.Why);
             var kept = asked.Value is { } found ? found.Records.Concat(found.Attachments).ToList() : [];
-            goes.Add(new AppEvidenceGo(T(attempt.InvocationId, MaxName, machine), T(attempt.EvidenceId, MaxName, machine), attempt.Outcome,
-                kept.FirstOrDefault(k => k.Artifact.Kind == AppArtifactKind.Evidence)?.Artifact.Digest, attempt.Fingerprint, proof, Maybe(why, MaxWords, machine),
-                given ? [.. attempt.Assertions.Take(MaxThings).Select(c => new AppEvidenceThing(T(c.Name, MaxName, machine), c.Result, T(c.Expected, MaxShown, machine), Maybe(c.Actual, MaxShown, machine)))] : [],
+            goes.Add(new AppEvidenceGo(T(attempt.InvocationId, MaxName, machine, secrets), T(attempt.EvidenceId, MaxName, machine, secrets), attempt.Outcome,
+                kept.FirstOrDefault(k => k.Artifact.Kind == AppArtifactKind.Evidence)?.Artifact.Digest, attempt.Fingerprint, proof, Maybe(why, MaxWords, machine, secrets),
+                given ? [.. attempt.Assertions.Take(MaxThings).Select(c => new AppEvidenceThing(T(c.Name, MaxName, machine, secrets), c.Result, T(c.Expected, MaxShown, machine, secrets), Maybe(c.Actual, MaxShown, machine, secrets)))] : [],
                 given ? [.. kept.Take(MaxAttachments).Select(Kept)] : []));
         }
         foreach (var rejected in result.Rejected.Where(r => r.InvocationId != null && result.Attempts.All(a => a.InvocationId != r.InvocationId)).OrderBy(r => r.InvocationId, StringComparer.Ordinal).ThenBy(r => r.Code, StringComparer.Ordinal).Take(Math.Max(0, MaxGoes - goes.Count)))
-            goes.Add(new AppEvidenceGo(T(rejected.InvocationId, MaxName, machine), Maybe(rejected.EvidenceId, MaxName, machine), NotGoneBy, null, null, AppProofState.NotKept,
-                given ? T(rejected.Code + ": " + rejected.Why, MaxWords, machine) : AppReason.Text(rejected.Code), [], []));
+            goes.Add(new AppEvidenceGo(T(rejected.InvocationId, MaxName, machine, secrets), Maybe(rejected.EvidenceId, MaxName, machine, secrets), NotGoneBy, null, null, AppProofState.NotKept,
+                given ? T(rejected.Code + ": " + rejected.Why, MaxWords, machine, secrets) : AppReason.Text(rejected.Code), [], []));
         var counted = goes.Where(g => g.Outcome != NotGoneBy).ToList();
         var stands = counted.Count == 0 ? AppProofState.NotKept : counted.All(g => g.Proof == AppProofState.Stands) ? AppProofState.Stands : counted.Any(g => g.Proof is AppProofState.Invalid or AppProofState.NotKept) ? AppProofState.Invalid : Unknown;
         return new AppEvidenceSummary(given ? result.Id : result.Handle, result.Version, result.Required, result.State, stands, target.Commit, spec.Driver, spec.DriverVersion ?? 0,
-            [.. result.Reasons.Take(MaxReasons).Select(r => new AppWhy(r.Code, given ? T(r.Why, MaxWords, machine) : AppReason.Text(r.Code)))], goes);
+            [.. result.Reasons.Take(MaxReasons).Select(r => new AppWhy(r.Code, given ? T(r.Why, MaxWords, machine, secrets) : AppReason.Text(r.Code)))], goes);
     }
 
     /// <summary>The part as it is written in a record: every member always there, what is absent as null, in one order.</summary>
@@ -130,7 +136,7 @@ internal static class AppEvidenceRecord
             ["attachments"] = new JsonArray([.. g.Attachments.Take(MaxAttachments).Select(a => (JsonNode)new JsonObject
             {
                 ["id"] = a.Id, ["kind"] = a.Kind, ["mediaType"] = a.MediaType, ["bytes"] = a.Bytes, ["digest"] = a.Digest, ["redaction"] = a.Redaction, ["presence"] = a.Presence,
-                ["required"] = a.Required, ["complete"] = a.Complete, ["wholeBytes"] = a.WholeBytes, ["went"] = a.Went,
+                ["required"] = a.Required, ["complete"] = a.Complete, ["wholeBytes"] = a.WholeBytes, ["offeredBytes"] = a.OfferedBytes, ["went"] = a.Went,
                 ["title"] = a.Title, ["url"] = a.Url, ["fileName"] = a.FileName, ["sample"] = a.Sample,
             })]),
         })]),
@@ -170,7 +176,8 @@ internal static class AppEvidenceRecord
                                     AppArtifactKind.MediaType(Said(a["kind"])) is { } media && Said(a["mediaType"]) == media ? media : Unknown, Number(a["bytes"]), Digest(a["digest"]) ?? Unknown, Word(a["redaction"], AppRedaction.All),
                                     Word(a["presence"], AppPresence.All), Flag(a["required"]), Flag(a["complete"]), a["wholeBytes"] == null ? null : Number(a["wholeBytes"]),
                                     a["went"] == null ? null : Said(a["went"]) is { } went && DateTime.TryParse(went, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var at) ? FactRules.Time(at) : Unknown,
-                                    ShownOrNone(a["title"], AppArtifactText.MaxLabel), ShownOrNone(a["url"], AppArtifactText.MaxLabel), ShownOrNone(a["fileName"], AppArtifactText.MaxLabel), ShownOrNone(a["sample"], AppArtifactText.MaxLabel))),
+                                    ShownOrNone(a["title"], AppArtifactText.MaxLabel), ShownOrNone(a["url"], AppArtifactText.MaxLabel), ShownOrNone(a["fileName"], AppArtifactText.MaxLabel), ShownOrNone(a["sample"], AppArtifactText.MaxLabel))
+                                    { OfferedBytes = a["offeredBytes"] == null ? null : Number(a["offeredBytes"]) }),
                             ])),
                     ])),
             ];
@@ -191,19 +198,37 @@ internal static class AppEvidenceRecord
     public static JsonArray Protected(JsonNode? node, MachineDetails? machine = null) => Json(Read(node, protect: true, machine));
 
     /// <summary>
-    /// Whether what a record's part names is kept by this run, asked of the run's own store by the id alone: the
-    /// one thing a reference in a record is ever used for. A reference that is no id (a path, an address), one to
-    /// something this run does not keep, and one whose digest is another than what is kept, are refused, and
-    /// nothing is read, opened or fetched for any of them.
+    /// What this run keeps under the id a record's part names, asked of the run's own store by the id alone: the one
+    /// thing a reference in a record is ever used for. What is answered is the STORE's entry (its kind, what was
+    /// done to it, the go and the scenario it is of, whether it is there), never the record's word for any of that;
+    /// and in what the record's claim differs from it (<see cref="AppResolved.Differs"/>): a record from elsewhere
+    /// may name an id of this run under another go, as another kind, or as something that went through the pass
+    /// when it is kept raw. Whoever shows it shows the store's entry, and says that the record differs. A reference
+    /// that is no id (a path, an address), one to something this run does not keep, and one whose digest is another
+    /// than what is kept, are refused, and nothing is read, opened or fetched for any of them.
     /// </summary>
-    /// <remarks>(The scenario and the go the record says it is of are shapes: nothing is compared with them yet.)</remarks>
-    public static AppOutcome<AppResolved> Resolve(AppArtifacts store, AppEvidenceSummary scenario, AppEvidenceGo go, AppEvidenceAttachment named) =>
-        store.Look(new AppArtifactRef(store.Run, named.Id, named.Digest)) is var looked && looked.Value is { } kept ? new AppOutcome<AppResolved>(new AppResolved(kept, [])) : AppOutcome<AppResolved>.No(looked.Code!, looked.Why!);
+    /// <param name="scenario">The scenario the record says the thing is of.</param>
+    /// <param name="go">The go the record says it is of.</param>
+    public static AppOutcome<AppResolved> Resolve(AppArtifacts store, AppEvidenceSummary scenario, AppEvidenceGo go, AppEvidenceAttachment named)
+    {
+        var looked = store.Look(new AppArtifactRef(store.Run, named.Id, named.Digest));
+        if (looked.Value is not { } kept) return AppOutcome<AppResolved>.No(looked.Code!, looked.Why!);
+        var entry = kept.Artifact;
+        var differs = new List<string>();
+        if (named.Kind != entry.Kind || named.MediaType != entry.MediaType) differs.Add("kind");
+        if (named.Redaction != entry.Redaction) differs.Add("redaction");
+        if (named.Bytes != entry.Bytes) differs.Add("bytes");
+        if (named.Required != entry.Required) differs.Add("required");
+        if (go.Invocation != entry.Invocation) differs.Add("invocation");
+        if (scenario.Scenario != entry.Scenario) differs.Add("scenario");
+        return new AppOutcome<AppResolved>(new AppResolved(kept, differs));
+    }
 
     private static readonly JsonSerializerOptions Spans = new();
 
     /// <summary>A value as it stands in what a person reads: as JSON, in a code span that nothing in it can end.</summary>
-    private static string V(JsonNode? value) => "`" + (value?.ToJsonString(Spans) ?? "null").Replace("`", "\\u0060", StringComparison.Ordinal) + "`";
+    /// <remarks>The mark that ends a span never stands in a JSON text written here: the writer spells it "\u0060", as it does "&lt;", "&gt;" and "&amp;".</remarks>
+    private static string V(JsonNode? value) => "`" + (value?.ToJsonString(Spans) ?? "null") + "`";
 
     private static string V(string? value) => V(value == null ? null : JsonValue.Create(value));
     private static string V(long? value) => V(value == null ? null : JsonValue.Create(value.Value));
@@ -232,7 +257,7 @@ internal static class AppEvidenceRecord
                 foreach (var t in g.Things) text.Append($"    - Expected {V(t.Name)}: {V(t.Outcome)}, expected {V(t.Expected)}, seen {V(t.Seen)}\n");
                 foreach (var a in g.Attachments)
                 {
-                    text.Append($"    - Kept {V(a.Id)}: kind {V(a.Kind)}, type {V(a.MediaType)}, bytes {V(a.Bytes)}, digest {V(a.Digest)}, redaction {V(a.Redaction)}, now {V(a.Presence)}, required {V(a.Required)}, complete {V(a.Complete)}, of {V(a.WholeBytes)} bytes in all, removed {V(a.Went)}, title {V(a.Title)}, address {V(a.Url)}, file {V(a.FileName)}, sample {V(a.Sample)}\n");
+                    text.Append($"    - Kept {V(a.Id)}: kind {V(a.Kind)}, type {V(a.MediaType)}, bytes {V(a.Bytes)}, digest {V(a.Digest)}, redaction {V(a.Redaction)}, now {V(a.Presence)}, required {V(a.Required)}, complete {V(a.Complete)}, of {V(a.WholeBytes)} bytes in all after the pass, {V(a.OfferedBytes)} bytes handed over, removed {V(a.Went)}, title {V(a.Title)}, address {V(a.Url)}, file {V(a.FileName)}, sample {V(a.Sample)}\n");
                     if (a.Presence != AppPresence.Present)
                         text.Append(a.Required ? "      - This is a record the go's proof rests on, and it is not there as it was kept: the go's proof is invalid.\n"
                             : "      - It is no longer there. It was optional: what it was is said above, and the result does not rest on it.\n");
