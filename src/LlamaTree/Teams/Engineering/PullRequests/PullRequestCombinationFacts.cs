@@ -58,7 +58,9 @@ internal static class HumanReview
         // A line that looks like a conflict's mark where the file's own text has one like it, so that it can't be told whether it was left; a git too old to place a conflict's marks.
         MarkerUnclear = "markerUnclear", NewerGit = "needsNewerGit",
         // A proposal that is not what git merged outside the places in conflict: it drops or changes what one side did elsewhere in the file.
-        BeyondConflict = "beyondConflict";
+        BeyondConflict = "beyondConflict",
+        // A proposal of which not every place can be listed whole to whoever decides: more places, more lines at one place, or a longer line than are listed.
+        NotAllShown = "notAllShown";
 }
 
 /// <summary>One path in conflict, with what each of the three inputs has there.</summary>

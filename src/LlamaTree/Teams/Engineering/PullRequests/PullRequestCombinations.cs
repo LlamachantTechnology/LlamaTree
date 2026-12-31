@@ -163,7 +163,7 @@ internal static partial class PullRequestCombinations
             {
                 State = CombinationState.Conflict, Conflicts = paths, AutoTree = auto, MergeBase = onto,
                 Review = [.. paths.SelectMany(p => p.Human).Distinct(StringComparer.Ordinal)],
-                Note = $"The candidate and the target change the same thing in {string.Join(", ", paths.Take(10).Select(p => p.Path))}{(paths.Count > 10 ? "…" : "")}. There is no combination to test.",
+                Note = $"The candidate and the target change the same thing in {string.Join(", ", paths.Take(10).Select(p => Named(p.Path)))}{(paths.Count > 10 ? "…" : "")}. There is no combination to test.",
             };
         }
         if (merged.Exit != 0 || merged.Tree is not { } tree) return As(CombinationState.Unknown, "The candidate couldn't be combined with the target: " + merged.Error);
@@ -247,6 +247,22 @@ internal static partial class PullRequestCombinations
             foreach (var blob in at.Where(s => s is { Mode: "100644" or "100755" }).Select(s => s!.Value.Blob).Distinct(StringComparer.Ordinal))
                 if (await LfsPointerAsync(options, repo, blob, ct)) found[path].Add(HumanReview.Lfs);
 
+        // A name both sides have and the base has not: where either side came to it by renaming another file, two
+        // files were brought onto one name, which is no adding of the same file twice and nothing a task settles.
+        var renamed = new HashSet<string>(StringComparer.Ordinal);
+        if (stages.Values.Any(at => at[0] == null && at[1] != null && at[2] != null))
+        {
+            var common = await Git(options, repo, ["merge-base", ours, theirs], ct);
+            if (!common.Ok || !GitIds.Full(common.Text.Trim())) return Unread();
+            foreach (var side in new[] { ours, theirs })
+            {
+                var moved = await Git(options, repo, ["diff-tree", "-r", "-M", "--diff-filter=R", "--name-status", "-z", "--no-ext-diff", "--no-textconv", common.Text.Trim(), side, "--"], ct, max: 8 << 20);
+                if (!moved.Ok || moved.Truncated) return Unread();
+                var told = moved.Text.Split('\0');
+                for (var at = 0; at + 2 < told.Length; at += 3) renamed.Add(told[at + 2]);
+            }
+        }
+
         return ([.. stages.OrderBy(s => s.Key, StringComparer.Ordinal).Select(s =>
         {
             var kinds = said.GetValueOrDefault(s.Key) ?? [];
@@ -256,7 +272,7 @@ internal static partial class PullRequestCombinations
             var kind = modes.Contains("160000") || Says("submodule") ? ConflictKind.Submodule
                 : Says("binary") ? ConflictKind.Binary
                 : Says("delete") || b != null && (o == null || t == null) ? ConflictKind.Delete
-                : Says("rename") ? ConflictKind.Rename
+                : Says("rename") || b == null && renamed.Contains(s.Key) ? ConflictKind.Rename
                 : modes.Any(m => m is not ("100644" or "100755")) || kinds.Any(k => k.StartsWith("CONFLICT", StringComparison.Ordinal) && !k.Contains("contents", StringComparison.Ordinal)) || o == null || t == null ? ConflictKind.Other
                 : b == null ? ConflictKind.AddAdd : ConflictKind.Content;
             IReadOnlyList<string> of = [.. found[s.Key]];
@@ -282,7 +298,7 @@ internal static partial class PullRequestCombinations
         return human.Count == 0
             ? new(true, [.. paths.Select(p => p.Path)], [], $"A task may propose how to settle {paths.Count} file{(paths.Count == 1 ? "" : "s")}, and may change nothing else. What it proposes is shown as a diff before anything is made of it.")
             : new(false, [], human, grant is not { Scope.Count: > 0 } ? "No one granted settling conflicts here, so they are a person's to settle."
-                : $"A person has to look at {string.Join(", ", human.Take(10).Select(p => $"{p.Path} ({string.Join(", ", p.Human)})"))}{(human.Count > 10 ? "…" : "")}. No task is given the conflict.");
+                : $"A person has to look at {string.Join(", ", human.Take(10).Select(p => $"{Named(p.Path)} ({string.Join(", ", p.Human)})"))}{(human.Count > 10 ? "…" : "")}. No task is given the conflict.");
     }
 
     /// <summary>
@@ -329,39 +345,66 @@ internal static partial class PullRequestCombinations
         var changed = diff.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
         var beside = changed.Where(p => !plan.TaskScope.Contains(p, StringComparer.Ordinal)).Order(StringComparer.Ordinal).ToList();
         if (beside.Count > 0)
-            return Not($"The proposed resolution changes {beside.Count} file{(beside.Count == 1 ? "" : "s")} that were not in conflict ({string.Join(", ", beside.Take(10))}{(beside.Count > 10 ? "…" : "")}). That is more than settling the conflict: a person has to look.", HumanReview.ScopeExpansion);
+            return Not($"The proposed resolution changes {beside.Count} file{(beside.Count == 1 ? "" : "s")} that were not in conflict ({string.Join(", ", beside.Take(10).Select(Named))}{(beside.Count > 10 ? "…" : "")}). That is more than settling the conflict: a person has to look.", HumanReview.ScopeExpansion);
         async Task<string?> TextAsync(string? blob) => blob != null && await Git(options, repo, ["cat-file", "blob", blob], ct, max: 8 << 20) is { Ok: true, Truncated: false } text ? text.Text : null;
         // Every place git marked, with which side was taken there: what a diff against both sides doesn't show where one side was taken whole.
         var places = new System.Text.StringBuilder();
+        var sameText = 0;
         foreach (var path in combination.Conflicts)
         {
-            if (!changed.Contains(path.Path)) return Not($"{path.Path} is as git left it, with the conflict still marked in it.", HumanReview.MarkersLeft);
+            // The two sides have the same text there: no line is in conflict and git marked none. What is in conflict is whether the file may be run.
+            var same = path.Ours != null && path.Ours == path.Theirs;
+            if (!changed.Contains(path.Path) && !same) return Not($"{Named(path.Path)} is as git left it, with the conflict still marked in it.", HumanReview.MarkersLeft);
             var entry = await Git(options, repo, ["ls-tree", "-z", tree, "--", path.Path], ct);
-            if (!entry.Ok) return Not($"{path.Path} as proposed can't be read.", HumanReview.Unexplained);
+            if (!entry.Ok) return Not($"{Named(path.Path)} as proposed can't be read.", HumanReview.Unexplained);
             if (entry.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries) is not [var line] || line.Split('\t', 2) is not [var info, var name] || name != path.Path || info.Split(' ') is not [var mode, var type, var blob])
-                return Not($"The proposed resolution deletes {path.Path}, or puts something else than a file there. A file in conflict is not settled by removing it: a person has to look.", HumanReview.AmbiguousDelete);
+                return Not($"The proposed resolution deletes {Named(path.Path)}, or puts something else than a file there. A file in conflict is not settled by removing it: a person has to look.", HumanReview.AmbiguousDelete);
             if (type != "blob" || mode is not ("100644" or "100755") || mode != path.OursMode && mode != path.TheirsMode)
-                return Not($"The proposed resolution changes what kind of file {path.Path} is ({mode}): a link, or a file that may or may not be run, where neither side has that. That is not settling what the two sides wrote: a person has to look.", HumanReview.ModeChange);
+                return Not($"The proposed resolution changes what kind of file {Named(path.Path)} is ({mode}): a link, or a file that may or may not be run, where neither side has that. That is not settling what the two sides wrote: a person has to look.", HumanReview.ModeChange);
+            static string May(string? of) => of == "100755" ? "may be run" : "may not be run";
+            if (path.Base == null && path.OursMode != path.TheirsMode)
+            {
+                // Both added it, one as a program. A proposal never makes a program of a file the target has as none.
+                if (mode == "100755" && path.OursMode != "100755")
+                    return Not($"{Named(path.Path)} as proposed may be run as a program. Both sides added the file, the candidate's as one that may be run and the target's as one that may not: whether a file the target has as no program becomes one is a person's to decide.", HumanReview.ModeChange);
+                places.Append($"{Named(path.Path)}: both sides added it, the target's as a file that {May(path.OursMode)} and the candidate's as one that {May(path.TheirsMode)}; as proposed it {May(mode)}.\n");
+            }
+            if (same)
+            {
+                if (blob != path.Ours)
+                    return Not($"Git marked no place in {Named(path.Path)}: the two sides have the same text there, and what is in conflict is something else (whether the file may be run). The proposal has another text than both have. "
+                        + "Settling a conflict changes only what is in conflict: a person has to look.", HumanReview.BeyondConflict);
+                places.Append($"{Named(path.Path)} as taken: {blob}, the text both sides have.\n");
+                sameText++;
+                continue;
+            }
             if (blob == path.Ours || blob == path.Theirs)
-                return Not($"The proposed resolution takes {path.Path} whole from one side ({(blob == path.Ours ? "the target's" : "the candidate's")}), which drops what the other side did there. That is a person's to decide.", HumanReview.OneSideWhole);
+                return Not($"The proposed resolution takes {Named(path.Path)} whole from one side ({(blob == path.Ours ? "the target's" : "the candidate's")}), which drops what the other side did there. That is a person's to decide.", HumanReview.OneSideWhole);
             if (await TextAsync(blob) is not { } text || await TextAsync(path.Ours) is not { } ours || await TextAsync(path.Theirs) is not { } theirs)
-                return Not($"{path.Path} as proposed, or as a side has it, can't be read to see what was made of the two.", HumanReview.Unexplained);
+                return Not($"{Named(path.Path)} as proposed, or as a side has it, can't be read to see what was made of the two.", HumanReview.Unexplained);
+            // What is shown of it is its text: bytes that are no text in UTF-8 would be shown as something else than they are.
+            if (await Git(options, repo, ["cat-file", "blob", blob], ct, max: 8 << 20) is not { Ok: true, Truncated: false } bytes) return Not($"{Named(path.Path)} as proposed can't be read.", HumanReview.Unexplained);
+            try { new System.Text.UTF8Encoding(false, true).GetCharCount(bytes.Output); }
+            catch (System.Text.DecoderFallbackException)
+            {
+                return Not($"{Named(path.Path)} as proposed is not valid UTF-8: it has bytes that are no character, so what it says can't be shown as it is. A person has to look.", HumanReview.Unexplained);
+            }
             if (Normal(text) == Normal(ours) || Normal(text) == Normal(theirs))
-                return Not($"The proposed resolution takes {path.Path} whole from one side ({(Normal(text) == Normal(ours) ? "the target's" : "the candidate's")}) but for blanks and line endings, which drops what the other side did there. That is a person's to decide.", HumanReview.OneSideWhole);
+                return Not($"The proposed resolution takes {Named(path.Path)} whole from one side ({(Normal(text) == Normal(ours) ? "the target's" : "the candidate's")}) but for blanks and line endings, which drops what the other side did there. That is a person's to decide.", HumanReview.OneSideWhole);
             // A line that looks like a conflict's mark, where git would have written one (MarkersAsync).
             switch (await MarkersAsync(options, repo, path.Base, path.Ours!, path.Theirs!, text, ct))
             {
                 case MarkerVerdict.None: break;
                 case MarkerVerdict.Left:
-                    return Not($"{path.Path} as proposed has a line that looks like a conflict marker, and nothing of the file's own where it stands is like it (in a place that was in conflict, or anywhere else in the file).", HumanReview.MarkersLeft);
+                    return Not($"{Named(path.Path)} as proposed has a line that looks like a conflict marker, and nothing of the file's own where it stands is like it (in a place that was in conflict, or anywhere else in the file).", HumanReview.MarkersLeft);
                 case MarkerVerdict.Lone:
-                    return Not($"{path.Path} as proposed has more lines in the form of a conflict marker of another size than git writes here (three or more of \"<\", \">\", \"|\" or \"=\") than the file's own text has: than the lines both sides agree on and, where they were in conflict, the side with more of them. One of them may be a mark that a tool left, or a line of the resolution's own (a doctest, a heading's underline): a person has to look.", HumanReview.MarkerUnclear);
+                    return Not($"{Named(path.Path)} as proposed has more lines in the form of a conflict marker of another size than git writes here (three or more of \"<\", \">\", \"|\" or \"=\") than the file's own text has: than the lines both sides agree on and, where they were in conflict, the side with more of them. One of them may be a mark that a tool left, or a line of the resolution's own (a doctest, a heading's underline): a person has to look.", HumanReview.MarkerUnclear);
                 case MarkerVerdict.Unclear:
-                    return Not($"{path.Path} as proposed has a line that looks like a conflict marker where the two sides were in conflict, and the file's own text has a line like it at that very place (a title underlined with seven \"=\", say). Whether it is the file's own line or a marker that was left can't be told here: a person has to look.", HumanReview.MarkerUnclear);
+                    return Not($"{Named(path.Path)} as proposed has a line that looks like a conflict marker where the two sides were in conflict, and the file's own text has a line like it at that very place (a title underlined with seven \"=\", say). Whether it is the file's own line or a marker that was left can't be told here: a person has to look.", HumanReview.MarkerUnclear);
                 case MarkerVerdict.OldGit:
-                    return Not($"{path.Path} as proposed has a line that looks like a conflict marker. Saying whether it is one that was left needs git {MarkersNeed} or later (git merge-file --object-id), and the git here is older: update Git, or a person looks.", HumanReview.NewerGit);
+                    return Not($"{Named(path.Path)} as proposed has a line that looks like a conflict marker. Saying whether it is one that was left needs git {MarkersNeed} or later (git merge-file --object-id), and the git here is older: update Git, or a person looks.", HumanReview.NewerGit);
                 default:
-                    return Not($"Whether a line of {path.Path} as proposed that looks like a conflict marker is one that was left couldn't be told.", HumanReview.Unexplained);
+                    return Not($"Whether a line of {Named(path.Path)} as proposed that looks like a conflict marker is one that was left couldn't be told.", HumanReview.Unexplained);
             }
             // Outside the places in conflict it is what git merged: nothing one side did elsewhere in the file, or to whether it may be run, is dropped or changed (SettledAsync).
             var settled = await SettledAsync(options, repo, path, mode, blob, auto, ct);
@@ -388,9 +431,17 @@ internal static partial class PullRequestCombinations
         // the bytes (PullRequestHeads.Safe). "--text" is given too, though a diff against two parents goes by the settings alone.
         var shown = await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "--cc", "--no-commit-id", "-p", "--text", "--full-index", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", commit], ct, max: 1 << 20);
         // Where a change is, by its numbers alone (Numbered), and every object by its whole id ("--full-index"): neither is left to a setting.
-        var explanation = shown.Ok && !shown.Truncated ? Numbered(options.DiffSeen?.Invoke(shown.Text) ?? shown.Text) : "";
-        if (!shown.Ok || shown.Truncated || explanation.Trim().Length == 0)
+        // And with nothing in it that isn't seen: what a file has of that is written out (Visible).
+        var explanation = shown.Ok && !shown.Truncated ? Visible(Numbered(options.DiffSeen?.Invoke(shown.Text) ?? shown.Text)) : "";
+        if (!shown.Ok || shown.Truncated)
             return Not("The proposed resolution can't be shown as a diff against both sides" + (shown.Truncated ? ": it is too much to show." : shown.ExitCode == 129 ? ": this git can't make a diff without the folder's attributes, which needs git 2.41 or later." : "."), HumanReview.Unexplained);
+        if (explanation.Trim().Length == 0)
+        {
+            // Nothing to show is not "can't be shown": said as what it is.
+            if (sameText < combination.Conflicts.Count)
+                return Not("A diff of the proposed resolution against both sides shows nothing: at every place it has one side's lines as they are, so no line of it differs from both. What was made of the two sides is then not something a diff can show: a person has to look.", HumanReview.Unexplained);
+            explanation = "(No diff: the two sides have the same text in every file here, and so has the proposal. What was in conflict is whether a file may be run, which is said above.)\n";
+        }
         // Every file in conflict here was read as text. A diff that says of one only that binary files differ shows nothing of it: that is never an explanation.
         // (No line of a file's own begins so in a diff: each of those begins with a blank, a "+" or a "-".)
         if (explanation.Split('\n').Any(line => line.StartsWith("Binary files ", StringComparison.Ordinal)))
@@ -545,14 +596,15 @@ internal static partial class PullRequestCombinations
         Task<GitResult> Git(PullRequestHeadsOptions with, string _, IEnumerable<string> args, CancellationToken at, int? max = null) => store.GitAsync(with, args, at, max);
         if (await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "-r", "-p", "--full-index", .. how, GitService.PlainSubmoduleDiff, from, to, "--"], ct, max: 4 << 20) is not { Ok: true, Truncated: false } diff) return null;
         // Where a change is, by its numbers alone, and every object by its whole id: neither is left to a setting (Numbered).
-        var text = Numbered(options.DiffSeen?.Invoke(diff.Text) ?? diff.Text);
+        var text = Visible(Numbered(options.DiffSeen?.Invoke(diff.Text) ?? diff.Text));
         var said = text.Split('\n').Count(line => line.StartsWith("Binary files ", StringComparison.Ordinal));
         if (said == 0) return text;
         var counted = await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "-r", "--numstat", "-z", .. how, from, to, "--"], ct, max: 4 << 20);
         if (!counted.Ok || counted.Truncated) return null;
         // Each file the diff says that of has to be one git counts no lines of, and a binary by its bytes: a diff that says it of more files than that says it of a text.
         var binaries = 0;
-        foreach (var entry in counted.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        // What a test has git say in the diff, it has git say in the count as well (a file git takes for a binary by something else than its first bytes: its size).
+        foreach (var entry in (options.DiffSeen?.Invoke(counted.Text) ?? counted.Text).Split('\0', StringSplitOptions.RemoveEmptyEntries))
         {
             if (entry.Split('\t', 3) is not ["-", "-", var path]) continue;
             binaries++;

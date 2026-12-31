@@ -473,9 +473,11 @@ public sealed class EngineeringGitHubHeadSeventhReviewTests : IDisposable
         Assert.Null(other.Commit);
         // Whether it is taken at all is the plan's; where it is, only with the text git merged.
         var same = await ResolveAsync(combination, candidate, "mode:100755:the same on both sides\n", "c1b", "tools-run");
-        if (path.Human.Count == 0) Assert.True(same.State == CombinationState.Resolved, same.Note);
-        if (same.State != CombinationState.Resolved) Assert.DoesNotContain(HumanReview.BeyondConflict, same.Review);
-        Assert.Contains(other.Review, r => r == HumanReview.BeyondConflict || path.Human.Contains(r));
+        // The file as git left it (the text both have, as the target has it: one that may be run) is taken, with that said; another text is beyond the conflict.
+        // (What was written of the file when the combination was made, with nothing granted yet, says "noGrant": the proposal is asked with what is granted now.)
+        Assert.True(same.State == CombinationState.Resolved, same.Note);
+        Assert.Contains("as proposed it may be run", same.Explanation);
+        Assert.Equal(HumanReview.BeyondConflict, Assert.Single(other.Review));
     }
 
     private static string Two(string first, string second, string between = "") =>

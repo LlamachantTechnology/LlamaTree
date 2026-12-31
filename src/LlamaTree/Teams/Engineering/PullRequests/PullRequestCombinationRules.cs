@@ -297,7 +297,7 @@ internal static partial class PullRequestCombinations
                 else if (was != @is && (was == "100755" || @is == "100755") && @is != "000000") modes.Add(parts[i + 1]);
             }
         }
-        static string Some(IReadOnlyList<string> paths) => $"{string.Join(", ", paths.Take(10))}{(paths.Count > 10 ? "…" : "")}";
+        static string Some(IReadOnlyList<string> paths) => $"{string.Join(", ", paths.Take(10).Select(Named))}{(paths.Count > 10 ? "…" : "")}";
         if (modules.Count > 0)
             return $"The result changes which commit of another repository is used ({Some(modules)}). No task changes that, whatever it may change: what is brought in that way is nothing anyone here looked at.";
         if (links.Count > 0)
@@ -731,28 +731,28 @@ internal static partial class PullRequestCombinations
         var entry = left == null ? default : await Git(options, repo, ["ls-tree", "-z", left, "--", path.Path], ct);
         if (entry is not { Ok: true } || entry.Text.Split('\0', StringSplitOptions.RemoveEmptyEntries) is not [var line] || line.Split('\t', 2) is not [var info, var name] || name != path.Path
             || info.Split(' ') is not [var leftMode, "blob", var leftBlob])
-            return ($"What git left at {path.Path} when it merged the two is not one file that can be read, so what the proposal changes beside the conflict can't be told: a person has to look.", HumanReview.Unexplained, null);
+            return ($"What git left at {Named(path.Path)} when it merged the two is not one file that can be read, so what the proposal changes beside the conflict can't be told: a person has to look.", HumanReview.Unexplained, null);
         // One side changed whether the file may be run and the other didn't: git merged that, and it is in what git left.
         if (path.Base != null && mode != leftMode)
-            return ($"{path.Path} as proposed {(mode == "100755" ? "may be run" : "may not be run")}, and git merged the two sides to a file that {(leftMode == "100755" ? "may be run" : "may not be run")}: one side changed that and the other left it alone. "
+            return ($"{Named(path.Path)} as proposed {(mode == "100755" ? "may be run" : "may not be run")}, and git merged the two sides to a file that {(leftMode == "100755" ? "may be run" : "may not be run")}: one side changed that and the other left it alone. "
                 + "Settling a conflict changes only what is in conflict; dropping what one side did to the file beside it is a person's to decide.", HumanReview.BeyondConflict, null);
         var (problem, asked) = await LayoutAsync(options, repo, path.Base, path.Ours!, path.Theirs!, ct);
         ConflictLayout? layout = null;
         if (asked != null)
         {
             if (!asked.Regions && blob != leftBlob)
-                return ($"Git marked no place in {path.Path}: the two sides have the same text there, and what is in conflict is something else (whether the file may be run, say). The proposal has another text than git merged. "
+                return ($"Git marked no place in {Named(path.Path)}: the two sides have the same text there, and what is in conflict is something else (whether the file may be run, say). The proposal has another text than git merged. "
                     + "Settling a conflict changes only what is in conflict: a person has to look.", HumanReview.BeyondConflict, null);
             if (!asked.Regions) return (null, null, "");
             if (await Git(options, repo, ["cat-file", "blob", leftBlob], ct, max: 24 << 20) is not { Ok: true, Truncated: false } marked || (layout = AsLeft(asked, marked.Output)) == null)
-                return ($"Where git marked the conflict in {path.Path} couldn't be laid beside what the two sides have there (a mark of another size than git writes by itself, or a line of the file's own in the form of a mark where a mark stands), "
+                return ($"Where git marked the conflict in {Named(path.Path)} couldn't be laid beside what the two sides have there (a mark of another size than git writes by itself, or a line of the file's own in the form of a mark where a mark stands), "
                     + "so what the proposal changes outside the conflict can't be told: a person has to look.", HumanReview.Unexplained, null);
         }
         if (layout == null)
             return problem == MarkerVerdict.OldGit
-                ? ($"Whether {path.Path} as proposed changes anything outside the conflict can't be told with this git: it needs git {MarkersNeed} or later (git merge-file --object-id). Update Git, or a person looks.", HumanReview.NewerGit, null)
-                : ($"Whether {path.Path} as proposed changes anything outside the conflict couldn't be told.", HumanReview.Unexplained, null);
-        if (await Git(options, repo, ["cat-file", "blob", blob], ct, max: 8 << 20) is not { Ok: true, Truncated: false } read) return ($"{path.Path} as proposed can't be read.", HumanReview.Unexplained, null);
+                ? ($"Whether {Named(path.Path)} as proposed changes anything outside the conflict can't be told with this git: it needs git {MarkersNeed} or later (git merge-file --object-id). Update Git, or a person looks.", HumanReview.NewerGit, null)
+                : ($"Whether {Named(path.Path)} as proposed changes anything outside the conflict couldn't be told.", HumanReview.Unexplained, null);
+        if (await Git(options, repo, ["cat-file", "blob", blob], ct, max: 8 << 20) is not { Ok: true, Truncated: false } read) return ($"{Named(path.Path)} as proposed can't be read.", HumanReview.Unexplained, null);
         var proposal = RawLines(read.Output);
 
         // The runs of agreed lines, one before each region and one after the last; any of them may be empty.
@@ -782,7 +782,7 @@ internal static partial class PullRequestCombinations
             var (target, candidate) = (RawLines(layout.Ours), RawLines(layout.Theirs));
             string Told(string line)
             {
-                var words = new string([.. Read(line).Trim().Select(c => char.IsControl(c) ? ' ' : c)]);
+                var words = Visible(Read(line).Trim());
                 var (inTarget, inCandidate) = (target.IndexOf(line), candidate.IndexOf(line));
                 var where = inTarget >= 0 ? $"line {inTarget + 1} of the target's" : inCandidate >= 0 ? $"line {inCandidate + 1} of the candidate's" : "a line";
                 var whose = inTarget >= 0 && inCandidate < 0 ? ", which the target changed and the candidate left alone" : inCandidate >= 0 && inTarget < 0 ? ", which the candidate changed and the target left alone" : "";
@@ -791,7 +791,7 @@ internal static partial class PullRequestCombinations
             var what = missing.Count > 0
                 ? $"{missing.Count} line{(missing.Count == 1 ? "" : "s")} git merged there {(missing.Count == 1 ? "is" : "are")} not in it as merged ({string.Join("; ", missing.Take(5).Select(Told))}{(missing.Count > 5 ? "; …" : "")})"
                 : $"something was put between lines git merged without a conflict, or at the file's start or end (near {Told(run.FirstOrDefault(l => l.Trim().Length > 0) ?? run[0])})";
-            return ($"{path.Path} as proposed differs from what git merged outside the places in conflict: {what}. A line counts as changed where only how it ends differs. "
+            return ($"{Named(path.Path)} as proposed differs from what git merged outside the places in conflict: {what}. A line counts as changed where only how it ends differs. "
                 + "Settling a conflict changes only what is in conflict; dropping or changing what one side did elsewhere in the file is a person's to decide.", HumanReview.BeyondConflict, null);
         }
 
@@ -807,48 +807,157 @@ internal static partial class PullRequestCombinations
             var found = -1;
             for (var at = pos; at + run.Count <= limit && budget > 0; at++)
                 if (At(run, at)) { found = at; break; }
-            if (budget <= 0) return ($"{path.Path} is too large to say whether the proposal changes anything outside the conflict.", HumanReview.Unexplained, null);
+            if (budget <= 0) return ($"{Named(path.Path)} is too large to say whether the proposal changes anything outside the conflict.", HumanReview.Unexplained, null);
             if (found < 0) return Not(run, pos, limit);
             chosen.Add(proposal[pos..found]);
             pos = found + run.Count;
         }
         chosen.Add(proposal[pos..limit]);
-        return (null, null, Places(path.Path, layout, chosen));
+        var listed = Places(path.Path, blob, read.Output.Length == 0 || read.Output[^1] == (byte)'\n', layout, chosen, await OwnLinesAsync(options, repo, layout, true, ct), await OwnLinesAsync(options, repo, layout, false, ct));
+        return listed.Listing == null ? (listed.Why, HumanReview.NotAllShown, null) : (null, null, listed.Listing);
     }
 
-    /// <summary>The most places of one file that are listed, and the most lines of one place.</summary>
-    internal const int MaxPlaces = 200, MaxPlaceLines = 40;
+    /// <summary>The most places of one file that are listed, the most lines of one place, and the most characters of one line. A proposal with more of any is not taken: every place is listed whole or nothing is.</summary>
+    internal const int MaxPlaces = 200, MaxPlaceLines = 40, MaxPlaceLine = 2000;
 
     /// <summary>
-    /// Every place git marked in one file, in order: which lines of each side it is, which side the proposal took
-    /// there ("the target's side taken", "the candidate's side taken", or "mixed": something of both, or
-    /// something else), and what stands there now, each line after "    | ". This is what shows a place where one
-    /// side was taken whole, of which a diff against both sides at once shows nothing.
+    /// A text as it is shown to whoever decides: with every character that isn't seen, or that does something
+    /// to where it is shown, written out as its number ("\u001B", "\u202E", "\u200B"; "\U" and eight digits
+    /// beyond the first plane), and a carriage return as "\r". So: the control characters (an escape that
+    /// colours or moves the cursor, a backspace, a bell, a delete), the marks of direction, the joiners and
+    /// other format characters, a byte order mark, the separators of lines and paragraphs, half a pair, and
+    /// characters of private use or with no meaning yet. A line feed and a tab stay. Nothing is left out and
+    /// nothing is shown as it is: what is there is seen, and does nothing. A text that itself has a "\", a "u"
+    /// and four digits reads the same as one written out here; the file's id, said with it, tells them apart.
     /// </summary>
-    private static string Places(string path, ConflictLayout layout, List<List<string>> chosen)
+    internal static string Visible(string text)
     {
-        static string Span(int first, int count, string whose) =>
-            count == 0 ? $"nothing of {whose}, after its line {first - 1}" : count == 1 ? $"line {first} of {whose}" : $"lines {first} to {first + count - 1} of {whose}";
-        static string Shown(string raw) => new string([.. Read(raw).Select(c => char.IsControl(c) && c != '\t' ? ' ' : c)]) is var text && text.Length > 300 ? text[..300] + "…" : text;
-        var (told, ours, theirs, place) = (new StringBuilder(), 1, 1, 0);
-        var places = layout.File.Count(item => item.Agreed == null);
+        StringBuilder? shown = null;
+        var at = 0;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            var hidden = rune.Value is not ('\n' or '\t') && Rune.GetUnicodeCategory(rune) is System.Globalization.UnicodeCategory.Control or System.Globalization.UnicodeCategory.Format
+                or System.Globalization.UnicodeCategory.LineSeparator or System.Globalization.UnicodeCategory.ParagraphSeparator or System.Globalization.UnicodeCategory.Surrogate
+                or System.Globalization.UnicodeCategory.PrivateUse or System.Globalization.UnicodeCategory.OtherNotAssigned;
+            if (hidden)
+            {
+                shown ??= new StringBuilder(text, 0, at, text.Length + 16);
+                shown.Append(rune.Value == '\r' ? "\\r" : rune.Value <= 0xFFFF ? $"\\u{rune.Value:X4}" : $"\\U{rune.Value:X8}");
+            }
+            else shown?.Append(rune.ToString());
+            at += rune.Utf16SequenceLength;
+        }
+        return shown?.ToString() ?? text;
+    }
+
+    /// <summary>
+    /// A file's name as it goes into a sentence, the way git itself writes a name that needs it: as it is where
+    /// it has nothing but what is seen; else between double quotes, on one line, with a line feed as "\n", a tab
+    /// as "\t", a quote and a "\" with a "\" before them, and everything else that isn't seen written out
+    /// (<see cref="Visible"/>). A name is a worker's to choose: one with line breaks in it could otherwise write
+    /// a line of a listing, or a sentence, of its own.
+    /// </summary>
+    internal static string Named(string path)
+    {
+        var cut = path.Length > 300 ? path[..(char.IsHighSurrogate(path[299]) ? 299 : 300)] : path;
+        var written = Visible(cut.Replace("\\", "\\\\").Replace("\"", "\\\"")).Replace("\n", "\\n").Replace("\t", "\\t");
+        return written == cut && cut.Length == path.Length ? path : "\"" + written + (cut.Length < path.Length ? "…" : "") + "\"";
+    }
+
+    /// <summary>
+    /// Where each place of <paramref name="layout"/> begins in one side's own file, counted from 1: for a place
+    /// where the side has nothing, the line it would stand before. The lines git merged are not all lines of that
+    /// side (the other side's changes that were no conflict are among them, and what it took away is not), so the
+    /// side's file is laid against them by git, in a store of the app's own that holds the two texts and nothing
+    /// else, and each place is counted from where the side's own file has it. An entry is null where that can't
+    /// be told (the place's lines are not found as they are); all are null when git can't be asked.
+    /// </summary>
+    private static async Task<int?[]> OwnLinesAsync(PullRequestHeadsOptions options, string repo, ConflictLayout layout, bool ours, CancellationToken ct)
+    {
+        var starts = new List<(int At, int Count)>();
+        var merged = new StringBuilder();
+        var lines = 0;
         foreach (var item in layout.File)
         {
-            if (item.Agreed != null) { ours++; theirs++; continue; }
+            if (item.Agreed != null) { merged.Append(item.Agreed); lines++; continue; }
+            var side = ours ? item.Ours : item.Theirs;
+            starts.Add((lines + 1, side.Count));
+            foreach (var line in side) merged.Append(line);
+            lines += side.Count;
+        }
+        var unknown = new int?[starts.Count];
+        var (store, _) = await PullRequestHeads.StoreAsync(options, repo, ct);
+        if (store == null) return unknown;
+        using var held = store;
+        if (store.Put("blob", ours ? layout.Ours : layout.Theirs) is not { } own || store.Put("blob", Encoding.Latin1.GetBytes(merged.ToString())) is not { } laid) return unknown;
+        if (own == laid) return [.. starts.Select(s => (int?)s.At)];
+        var diff = await store.GitAsync(options, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "--unified=0", "--diff-algorithm=histogram", own, laid, "--"], ct, max: 16 << 20);
+        if (diff.ExitCode is not (0 or 1) || diff.Truncated) return unknown;
+        // Each change between the two: where it is in the side's own file and how many lines, and the same in the lines git merged.
+        var hunks = new List<(int Own, int OwnCount, int Laid, int LaidCount)>();
+        foreach (var line in diff.Text.Split('\n'))
+        {
+            if (!line.StartsWith("@@ -", StringComparison.Ordinal) || line.Split(' ') is not [_, var from, var to, ..]) continue;
+            static (int At, int Count)? Span(string text) =>
+                text[1..].Split(',') is var parts && int.TryParse(parts[0], out var at) ? (at, parts.Length > 1 && int.TryParse(parts[1], out var count) ? count : 1) : null;
+            if (Span(from) is not var (a, b) || Span(to) is not var (c, d)) return unknown;
+            hunks.Add((b == 0 ? a + 1 : a, b, d == 0 ? c + 1 : c, d));
+        }
+        return [.. starts.Select(s =>
+        {
+            // A line of a place that git says the side's own file doesn't have as it is: its number can't be told.
+            if (hunks.Any(k => k.LaidCount > 0 && k.Laid < s.At + s.Count && s.At < k.Laid + k.LaidCount)) return (int?)null;
+            return s.At + hunks.Where(k => k.Laid + k.LaidCount <= s.At).Sum(k => k.OwnCount - k.LaidCount);
+        })];
+    }
+
+    /// <summary>
+    /// Every place git marked in one file, in order and whole: which lines of each side it is, by each side's own
+    /// numbers (<see cref="OwnLinesAsync"/>), which side the proposal took there ("the target's side taken", "the
+    /// candidate's side taken", or "mixed": something of both, or something else), and what stands there now, each
+    /// line after "    | " with nothing in it that isn't seen (<see cref="Visible"/>); what of a line's end isn't
+    /// seen is said in words after it (a carriage return, blanks). Before them the file as it was taken, by its
+    /// id; after them, where that is so, that its last line has no end. This is what shows a place where one side
+    /// was taken whole, of which a diff against both sides at once shows nothing.
+    /// <para>
+    /// Whole or not at all: with more places than <see cref="MaxPlaces"/>, more lines at one place than
+    /// <see cref="MaxPlaceLines"/> or a longer line than <see cref="MaxPlaceLine"/> there is no listing, and why
+    /// is said instead: a proposal of which a place can't be shown is not taken, so that nobody decides on what
+    /// they were not shown.
+    /// </para>
+    /// </summary>
+    private static (string? Listing, string? Why) Places(string path, string blob, bool ended, ConflictLayout layout, List<List<string>> chosen, int?[] oursAt, int?[] theirsAt)
+    {
+        static string Span(int? first, int count, string whose) =>
+            first is not { } at ? $"lines of {whose} whose numbers couldn't be told" : count == 0 ? $"nothing of {whose}, after its line {at - 1}" : count == 1 ? $"line {at} of {whose}" : $"lines {at} to {at + count - 1} of {whose}";
+        var name = Named(path);
+        var places = layout.File.Count(item => item.Agreed == null);
+        const string Then = " A proposal is taken only when every place of it is shown whole to whoever decides, so this one is not: a person looks.";
+        if (places > MaxPlaces) return (null, $"{name} has {places} places in conflict, and no more than {MaxPlaces} of one file are listed with which side was taken there." + Then);
+        var (told, place) = (new StringBuilder($"{name} as taken: {blob}\n"), 0);
+        foreach (var item in layout.File)
+        {
+            if (item.Agreed != null) continue;
             var now = place < chosen.Count ? chosen[place] : [];
             place++;
-            if (place <= MaxPlaces)
+            if (now.Count > MaxPlaceLines) return (null, $"{name} as proposed has {now.Count} lines at place {place} of {places}, and no more than {MaxPlaceLines} lines of one place are listed." + Then);
+            var taken = now.SequenceEqual(item.Ours, StringComparer.Ordinal) ? "the target's side taken" : now.SequenceEqual(item.Theirs, StringComparer.Ordinal) ? "the candidate's side taken" : "mixed";
+            told.Append($"{name}, place {place} of {places} ({Span(place <= oursAt.Length ? oursAt[place - 1] : null, item.Ours.Count, "the target's file")}, {Span(place <= theirsAt.Length ? theirsAt[place - 1] : null, item.Theirs.Count, "the candidate's")}): {taken}\n");
+            if (now.Count == 0) told.Append("    (no line stands there now)\n");
+            foreach (var raw in now)
             {
-                var taken = now.SequenceEqual(item.Ours, StringComparer.Ordinal) ? "the target's side taken" : now.SequenceEqual(item.Theirs, StringComparer.Ordinal) ? "the candidate's side taken" : "mixed";
-                told.Append($"{path}, place {place} of {places} ({Span(ours, item.Ours.Count, "the target's file")}, {Span(theirs, item.Theirs.Count, "the candidate's")}): {taken}\n");
-                if (now.Count == 0) told.Append("    (no line stands there now)\n");
-                foreach (var line in now.Take(MaxPlaceLines)) told.Append("    | ").Append(Shown(line)).Append('\n');
-                if (now.Count > MaxPlaceLines) told.Append($"    … and {now.Count - MaxPlaceLines} more line{(now.Count - MaxPlaceLines == 1 ? "" : "s")}, which the diff below has\n");
+                var line = Encoding.UTF8.GetString(Encoding.Latin1.GetBytes(raw)).TrimEnd('\n');
+                if (line.Length > MaxPlaceLine) return (null, $"{name} as proposed has a line of {line.Length} characters at place {place} of {places}, and no more than {MaxPlaceLine} of one line are listed." + Then);
+                var (text, returned) = line.EndsWith('\r') ? (line[..^1], true) : (line, false);
+                var blanks = text.Length - text.TrimEnd(' ', '\t').Length;
+                told.Append("    | ").Append(Visible(line));
+                if (blanks > 0 || returned)
+                    told.Append("    [").Append(blanks > 0 ? $"ends in {blanks} blank{(blanks == 1 ? "" : "s")}" : "").Append(blanks > 0 && returned ? ", then " : "").Append(returned ? (blanks > 0 ? "a carriage return" : "ends in a carriage return") : "").Append(']');
+                told.Append('\n');
             }
-            (ours, theirs) = (ours + item.Ours.Count, theirs + item.Theirs.Count);
         }
-        if (places > MaxPlaces) told.Append($"{path}: {places - MaxPlaces} more place{(places - MaxPlaces == 1 ? "" : "s")} not listed here\n");
-        return told.ToString();
+        if (!ended) told.Append($"{name} as taken: its last line has no end of line.\n");
+        return (told.ToString(), null);
     }
 
     /// <summary>

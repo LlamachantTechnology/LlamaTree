@@ -164,6 +164,9 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
 
     private static readonly string[] Own = ["GIT_INDEX_FILE", "GIT_WORK_TREE"];
 
+    /// <summary>The variables by which the environment says how a diff is made ("GIT_DIFF_OPTS": how many lines of context), which program shows or edits something, or what a program git starts for a diff is told: each taken away. ("GIT_EXTERNAL_DIFF" is taken away beside them, and the pager is "cat".)</summary>
+    private static readonly string[] DiffVariables = ["GIT_DIFF_OPTS", "GIT_DIFF_PATH_COUNTER", "GIT_DIFF_PATH_TOTAL", "PAGER", "LESS", "LV", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_MERGE_AUTOEDIT"];
+
     /// <summary>The variables by which git is told to write down what it does: each turned off, which outranks a target the settings name.</summary>
     private static readonly string[] Traces =
     [
@@ -223,6 +226,9 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         foreach (var (name, value) in PullRequestService.CredentialEnvironment) env[name] = value;
         (env["GIT_ATTR_NOSYSTEM"], env["GIT_NO_REPLACE_OBJECTS"], env["GIT_GRAFT_FILE"]) = ("1", "1", empty);
         (env["GIT_REPLACE_REF_BASE"], env["GIT_SHALLOW_FILE"], env["GIT_EXTERNAL_DIFF"]) = (null, null, null);
+        // Nothing of the environment says how a diff is made or shown, or starts a program to show or edit one.
+        foreach (var name in DiffVariables) env[name] = null;
+        env["GIT_PAGER"] = "cat";
         env["GIT_NO_LAZY_FETCH"] = network ? null : "1";
         static string Slashes(string path) => path.Replace('\\', '/');
         return GitService.WithOverrides(env, [("core.hooksPath", Slashes(hooks)), ("core.attributesFile", Slashes(empty)), .. Safe, .. settings ?? []])!;
@@ -677,12 +683,41 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         private readonly Dictionary<string, (string Type, byte[] Bytes)> held = new(StringComparer.Ordinal);
         private long bytes;
 
-        internal TrueStore(SendingRepository repository) => this.repository = repository;
+        private readonly string format;
+
+        internal TrueStore(SendingRepository repository, string format) => (this.repository, this.format) = (repository, format);
 
         public void Dispose() => repository.Dispose();
 
         /// <summary>An object as the store holds it: the bytes that were held to its id. Null when it is not there.</summary>
         public (string Type, byte[] Bytes)? Held(string id) => held.TryGetValue(id, out var one) ? one : null;
+
+        /// <summary>
+        /// Writes an object of this code's own making into the store (a text to be compared, never anything of
+        /// the person's repository) and gives its id, named as the store names objects; null when it can't be written.
+        /// </summary>
+        public string? Put(string type, byte[] content)
+        {
+            using var hash = IncrementalHash.CreateHash(format == "sha1" ? HashAlgorithmName.SHA1 : HashAlgorithmName.SHA256);
+            hash.AppendData(Encoding.ASCII.GetBytes($"{type} {content.Length}\0"));
+            hash.AppendData(content);
+            var id = Convert.ToHexStringLower(hash.GetHashAndReset());
+            if (held.ContainsKey(id)) return id;
+            try
+            {
+                var file = Path.Combine(repository.Folder, "objects", id[..2], id[2..]);
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                using (var to = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var packed = new System.IO.Compression.ZLibStream(to, System.IO.Compression.CompressionLevel.Fastest))
+                {
+                    packed.Write(Encoding.ASCII.GetBytes($"{type} {content.Length}\0"));
+                    packed.Write(content);
+                }
+                held[id] = (type, content);
+                return id;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or NotSupportedException) { return null; }
+        }
 
         /// <summary>Git in the store and nowhere else.</summary>
         public Task<GitResult> GitAsync(PullRequestHeadsOptions options, IEnumerable<string> args, CancellationToken ct, int? max = null, string? stdin = null) =>
@@ -729,7 +764,7 @@ internal sealed partial class PullRequestHeads(string folder, PullRequestHeadsOp
         var format = await GitAsync(options, repo, ["rev-parse", "--show-object-format"], ct);
         if (!format.Ok) return (null, "Git couldn't say how this repository names its objects, so nothing is decided by it.");
         var (made, why) = await OwnAsync(options, format.Text.Trim(), null, "A store of LlamaTree's own to judge in couldn't be made", ct);
-        return made == null ? (null, why + ", so nothing is decided.") : (new TrueStore(made), null);
+        return made == null ? (null, why + ", so nothing is decided.") : (new TrueStore(made, format.Text.Trim()), null);
     }
 
     /// <summary>
