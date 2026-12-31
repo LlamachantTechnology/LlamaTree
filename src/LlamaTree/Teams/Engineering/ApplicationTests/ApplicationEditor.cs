@@ -28,27 +28,32 @@ internal sealed class ApplicationEditor(EngineeringStore store, EngineeringCoord
     internal sealed record ApprovedStart(string Scenario, string Identity, string Launch, bool New, bool Withheld);
 
     internal static ApprovedStart StartPreview(AppTrusted local, string scenario,
-        bool fresh = false, bool withheld = false)
+        bool fresh = false, bool withheld = false, AppBrowserStatus? browser = null)
     {
         var spec = Must(AppActions.Read(scenario));
-        if (spec.Driver != "http" || spec.Authority != null || spec.Version != 1 || (AppCollection.Of(spec.Id) == AppCollection.Withheld) != withheld)
-            throw new ArgumentException("Choose a new HTTP scenario. Browser and desktop drivers are unavailable.");
+        if (spec.Driver is not (AppDriverName.Http or AppDriverName.Browser) || spec.Authority != null || spec.Version != 1 || (AppCollection.Of(spec.Id) == AppCollection.Withheld) != withheld)
+            throw new ArgumentException("Choose a new HTTP or browser scenario. Native desktop is unavailable.");
         var pinned = Must(local.Pin(spec));
+        if (spec.Driver == AppDriverName.Browser && browser?.Supports(pinned) != true)
+            throw new ArgumentException(browser?.Why ?? "Provision the matching Playwright and Chromium driver build with closeBrowserContext cleanup.");
         return new(pinned.Spec.ToJson().ToJsonString(), pinned.Identity, Launch(pinned.Profile), fresh, withheld);
     }
 
-    internal static ApprovedStart[] StartPreview(AppTrusted local, ApplicationStart start) =>
-        [.. start.Scenarios.Select(d => StartPreview(local, d.Json, d.New, d.Withheld))];
+    internal static ApprovedStart[] StartPreview(AppTrusted local, ApplicationStart start, AppBrowserStatus? browser = null) =>
+        [.. start.Scenarios.Select(d => StartPreview(local, d.Json, d.New, d.Withheld, browser))];
 
     internal static ApplicationStart StartApproved(AppTrusted local, params ApprovedStart[] shown) =>
+        Confirm(local, shown, null);
+
+    internal static ApplicationStart Confirm(AppTrusted local, ApprovedStart[] shown, AppBrowserStatus? browser) =>
         new([.. shown.Select(d =>
         {
-            if (StartPreview(local, d.Scenario, d.New, d.Withheld) != d)
+            if (StartPreview(local, d.Scenario, d.New, d.Withheld, browser) != d)
                 throw new ArgumentException("The local profile or driver changed after the preview.");
             return new ApplicationDefinition(d.Scenario, d.New, d.Withheld, d.Identity);
         })]);
 
-    public object Inspection()
+    public object Inspection(AppBrowserStatus? browser = null)
     {
         var run = Run;
         var summaries = EngineeringApplications.Summaries(run).TakeLast(30).ToList();
@@ -59,7 +64,8 @@ internal sealed class ApplicationEditor(EngineeringStore store, EngineeringCoord
             var spec = Must(folder.Read(Owner, reference.Id, reference.Version)).Spec;
             var local = Trusted.Pin(spec);
             return new { spec.Id, spec.Version, spec.Required, spec.Driver, spec.DriverVersion, spec.Profile, spec.ProfileVersion,
-                available = spec.Driver == "http" && local.Value?.Identity == reference.Identity,
+                available = local.Value is { } current && current.Identity == reference.Identity &&
+                    (spec.Driver == AppDriverName.Http && spec.DriverVersion == AppHttpDriver.Version || browser?.Supports(current) == true),
                 launch = local.Value is { } pinned && pinned.Identity == reference.Identity ? Launch(pinned.Profile) : "Profile changed or unavailable.",
                 cleanup = local.Value?.Cleanup };
         }).ToArray();

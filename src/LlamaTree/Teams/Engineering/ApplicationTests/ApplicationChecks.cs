@@ -30,11 +30,13 @@ internal sealed class ApplicationChecks
         host = new AppSessions(Path.Combine(store.DataFolder, "app-sessions", runId), Path.Combine(store.DataFolder, "app-host"), journal);
     }
 
-    internal sealed record ApplicationPrompt(string Id, string Commit, string Scenario, string Purpose);
-    private sealed record WaitForPerson(ApplicationPrompt Prompt, TaskCompletionSource<bool> Reply);
+    internal sealed record ApplicationPrompt(string Id, string Commit, string Scenario, string Purpose, bool Browser);
+    private sealed record WaitForPerson(ApplicationPrompt Prompt, TaskCompletionSource<(bool Allow, bool Capture)> Reply);
     private WaitForPerson? pending;
     internal ApplicationPrompt? Pending => Volatile.Read(ref pending)?.Prompt;
-    internal bool Answer(string id, bool allow) => Volatile.Read(ref pending) is { } current && current.Prompt.Id == id && current.Reply.TrySetResult(allow);
+    internal bool Answer(string id, bool allow, bool capture = false) =>
+        Volatile.Read(ref pending) is { } current && current.Prompt.Id == id &&
+        (!capture || allow && current.Prompt.Browser) && current.Reply.TrySetResult((allow, capture));
 
     internal IEnumerable<string> HistoricalProfiles(EngineeringRun run)
     {
@@ -59,15 +61,17 @@ internal sealed class ApplicationChecks
         Attend = async (request, ct) =>
         {
             if (enabled?.Invoke() == false) return null;
-            var prompt = new ApplicationPrompt(request.InvocationId, request.Commit, request.Pinned.Spec.Id, request.Purpose!);
+            var prompt = new ApplicationPrompt(request.InvocationId, request.Commit, request.Pinned.Spec.Id, request.Purpose!,
+                request.Pinned.Spec.Driver == AppDriverName.Browser);
             var wait = new WaitForPerson(prompt, new(TaskCreationOptions.RunContinuationsAsynchronously));
             if (Interlocked.CompareExchange(ref pending, wait, null) != null)
                 throw new InvalidOperationException("Another application check is already waiting.");
             try
             {
                 changed();
-                if (!await wait.Reply.Task.WaitAsync(TimeSpan.FromMinutes(2), ct) || enabled?.Invoke() == false) return null;
-                return AppAttendance.ByPerson("Engineering window", request.InvocationId, request.Commit, request.Pinned.Identity);
+                var answer = await wait.Reply.Task.WaitAsync(TimeSpan.FromMinutes(2), ct);
+                if (!answer.Allow || enabled?.Invoke() == false) return null;
+                return AppAttendance.ByPerson("Engineering window", request.InvocationId, request.Commit, request.Pinned.Identity, answer.Capture);
             }
             catch (TimeoutException) { return null; }
             finally
@@ -263,20 +267,52 @@ internal sealed class ApplicationChecks
                 request = request with { Attended = attendance };
             }
             ct.ThrowIfCancellationRequested();
-            var driver = new AppHttpDriver(pin);
-            var report = await host.RunAsync(request, driver.DriveAsync, ct);
+            AppSessionReport report;
+            IAppDelivery? delivered;
+            if (spec.Driver == AppDriverName.Browser)
+            {
+                // The store also enforces consent. Never use a previously saved choice to
+                // authorize capture for another launch, including after a restart.
+                var capture = request.Attended?.MaskedFailure == true;
+                var records = Artifacts(Now(original));
+                if (capture || records.Capture != null)
+                {
+                    var permission = Must(records.AllowCapture(AppActor.ByPerson("Engineering window"), capture));
+                    await Progress(original, go, permission);
+                }
+                var browser = new AppBrowserDriver(pin, capture);
+                report = await host.RunAsync(request, browser.DriveAsync, ct);
+                delivered = browser.Delivery;
+            }
+            else if (spec.Driver == AppDriverName.Http)
+            {
+                var http = new AppHttpDriver(pin);
+                report = await host.RunAsync(request, http.DriveAsync, ct);
+                delivered = http.Delivery;
+            }
+            else throw new InvalidOperationException("The approved application driver is unavailable.");
             Observed?.Invoke(report);
             var signed = host.Started(report);
             go = go with { Observed = signed == null ? null : report.Go ?? report.NotWhole };
             var interrupted = ct.IsCancellationRequested || report.Reason == AppSessionReason.Cancelled;
             var end = interrupted ? AppFact.Cancelled : report.Reason ?? report.Completion;
-            if (signed != null && driver.Delivery is { } delivery)
+            if (signed != null && delivered is { } delivery)
             {
                 var evidence = delivery.Evidence(target, Id(), report, DateTime.UtcNow);
                 if (interrupted) evidence = evidence with { Completion = AppCompletion.Interrupted };
                 var artifacts = Artifacts(Now(original));
                 AppArtifact Keep(string kind, JsonObject data) =>
                     Must(artifacts.Keep(new AppArtifactOffer(kind, go.Id, spec.Id, Encoding.UTF8.GetBytes(data.ToJsonString())) { Spec = spec }));
+                if (!interrupted && report.Go != null && delivery is AppBrowserDelivery { Screenshot: { } shot } && artifacts.Capture != null)
+                {
+                    var picture = artifacts.Keep(new AppArtifactOffer(AppArtifactKind.Screenshot, go.Id, spec.Id, shot)
+                        { Spec = spec, MaskedAtCapture = true }).Value;
+                    if (picture != null)
+                    {
+                        await Progress(original, go, picture.Anchor);
+                        evidence = evidence with { Artifacts = [new ArtifactRef(picture.Id, picture.Digest)] };
+                    }
+                }
                 var first = Keep(AppArtifactKind.Evidence, evidence.ToJson());
                 go = go with { EvidenceFile = first.Id, EvidenceDigest = first.Digest };
                 await Progress(original, go, first.Anchor);
@@ -311,13 +347,20 @@ internal sealed class ApplicationChecks
         finally { journal.Release(lease); }
     }
 
-    internal static IReadOnlyDictionary<string, int> Installed { get; } =
-        new Dictionary<string, int> { [AppDriverName.Http] = AppHttpDriver.Version };
+    internal static IReadOnlyList<AppRequirement> Available(List<AppPinned> pins, AppBrowserStatus? browser)
+    {
+        var installed = new Dictionary<string, int> { [AppDriverName.Http] = AppHttpDriver.Version };
+        if (browser?.Installed == true) installed.Add(AppDriverName.Browser, AppBrowserDriver.Version);
+        var requirements = AppRequirement.Of(pins.Select(p => p.Spec), installed);
+        return [.. requirements.Select((r, i) => r.Driver != AppDriverName.Browser || browser?.Supports(pins[i]) == true
+            ? r : r with { State = AppAvailable.Unavailable, Why = browser?.Why ?? "Install the approved Playwright and Chromium build with browser cleanup." })];
+    }
 
-    private static IReadOnlyList<AppRequirement> Available(List<AppPinned> pins) =>
-        AppRequirement.Of(pins.Select(p => p.Spec), Installed);
+    private static async Task<IReadOnlyList<AppRequirement>> AvailableAsync(List<AppPinned> pins, CancellationToken ct) =>
+        Available(pins, pins.Any(p => p.Spec.Driver == AppDriverName.Browser) ? await AppBrowserPackage.ProbeAsync(ct) : null);
 
-    private async Task<AppTarget> Baseline(EngineeringRun original, AppTrusted trusted, List<AppPinned> pins, CancellationToken ct)
+    private async Task<AppTarget> Baseline(EngineeringRun original, AppTrusted trusted, List<AppPinned> pins,
+        IReadOnlyList<AppRequirement> availability, CancellationToken ct)
     {
         if (!recovered)
         {
@@ -331,7 +374,7 @@ internal sealed class ApplicationChecks
         var commit = original.BaseCommit;
         var tree = await CandidateBuilder.TreeOfAsync(repo, commit) ?? throw new InvalidOperationException("The application baseline tree is unavailable.");
         var target = new AppTarget(runId, "baseline", "baseline", CheckPurpose.Baseline, commit, tree, commit, null, null);
-        foreach (var pin in pins.Where(p => p.Spec.Required && Available(pins).Any(a => a.Scenario == p.Spec.Id && a.State == AppAvailable.Available)))
+        foreach (var pin in pins.Where(p => p.Spec.Required && availability.Any(a => a.Scenario == p.Spec.Id && a.State == AppAvailable.Available)))
         {
             var state = Now(original).Applications!;
             if (state.Goes.Any(g => g.Target == target && g.Identity == pin.Identity)) continue;
@@ -346,7 +389,8 @@ internal sealed class ApplicationChecks
         try
         {
             var trusted = Trusted();
-            await Baseline(run, trusted, Read(run, trusted), ct);
+            var pins = Read(run, trusted);
+            await Baseline(run, trusted, pins, await AvailableAsync(pins, ct), ct);
         }
         catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
         {
@@ -405,8 +449,8 @@ internal sealed class ApplicationChecks
                 return Missing("Application checks were not run because the project checks did not establish a usable build.");
             var trusted = Trusted();
             var pins = Read(run, trusted);
-            var availability = Available(pins);
-            var baseline = await Baseline(run, trusted, pins, ct);
+            var availability = await AvailableAsync(pins, ct);
+            var baseline = await Baseline(run, trusted, pins, availability, ct);
             string Round(AppPinned p) => EngineeringApplications.Digest(new { target, p.Identity, Aside = run.Applications!.SetAside
                 .Where(s => run.Applications.Goes.Any(g => g.Id == s.InvocationId && g.Identity == p.Identity)).Select(s => s.DecisionId).ToArray() });
 

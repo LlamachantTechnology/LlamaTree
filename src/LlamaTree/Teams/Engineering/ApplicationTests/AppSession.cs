@@ -227,7 +227,10 @@ internal sealed class AppAttendance
     /// the one go they asked for (its id, the commit, the approved scenario and environment). Nothing that runs by
     /// itself (a scheduler, a watch, a worker's request, a recovery) calls this.
     /// </summary>
-    public static AppAttendance ByPerson(string surface, string invocationId, string commit, string identity) => new(surface, invocationId, commit, identity);
+    public static AppAttendance ByPerson(string surface, string invocationId, string commit, string identity, bool maskedFailure = false) =>
+        new(surface, invocationId, commit, identity) { MaskedFailure = maskedFailure };
+
+    internal bool MaskedFailure { get; private init; }
 
     /// <summary>
     /// Why this is not the person's word for the go named; null when it is, and then it has been used and is good

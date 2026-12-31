@@ -370,7 +370,7 @@ internal sealed record AppHttpExchange(string Step, string Method, string Route,
 /// <param name="Why">Why the go did not go to its end, or did not see everything, in the driver's own words; null where it did.</param>
 /// <param name="Target">Where the driver went: the origin it was given, and nowhere else.</param>
 /// <param name="Closed">An <see cref="AppCleanup"/> of the driver's own: whether the one thing it opened, its client with every connection, was closed. The application and the session are the host's to put away.</param>
-internal sealed record AppHttpDelivery(AppPinned Pinned, string Completion, IReadOnlyList<AppAssertion> Assertions, IReadOnlyList<AppHttpExchange> Exchanges, string? Unknown, string? Why, string? Target, string Closed)
+internal sealed record AppHttpDelivery(AppPinned Pinned, string Completion, IReadOnlyList<AppAssertion> Assertions, IReadOnlyList<AppHttpExchange> Exchanges, string? Unknown, string? Why, string? Target, string Closed) : IAppDelivery
 {
     /// <summary>
     /// Whether the go is to be made again from a new fixture: a request that may have changed something got no

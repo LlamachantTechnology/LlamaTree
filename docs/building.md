@@ -101,7 +101,7 @@ Keep the preview disabled in your usual profile. Use a fresh checkout and a sepa
 
 After publishing, check a clean output folder with `node tests/evaluation/workflow-package.cjs <publish-folder>`. The check starts the command-line entry point twice with an isolated profile, checks the initial refusal, enables the preview in that profile and reads `--engineering-drivers`. It checks the packaged web assets without launching an application under test. For a framework-dependent package, install the matching runtime first.
 
-The built-in HTTP adapter shares the application's .NET runtime. There is no additional driver package, third-party notice, browser download or helper executable. Inspect the normal dependency pins and notices when packaging. Budget space for application copies, build output and retained evidence. Use a new temporary folder for each publish. Stop owned processes before removing test profiles. The release process sets the app version.
+The built-in HTTP adapter shares the application's .NET runtime. It needs no additional package, third-party notice, browser download or helper executable. The [optional browser driver](../tools/LlamaTree.Browser/README.md) has its own project, dependency pin, notice, provisioning instructions and separate validation run. Inspect the normal dependency pins and notices when packaging. Budget space for application copies, build output and retained evidence. Use a new temporary folder for each publish. Stop owned processes before removing test profiles. The release process sets the app version.
 
 ### What the build establishes
 
@@ -115,7 +115,7 @@ For interactive Windows startup validation, dispatch **Build** on a reviewed mai
 ./tools/validate-engineering-windows.ps1 -Package '<unpacked Windows folder>' -Interactive
 ```
 
-Record the revision, OS, startup result and operator observation. A hosted build, a prepared kit and a skipped test cannot confirm interactive startup. Never give a PR runner access to that workstation. Native application automation and a provisioned candidate browser driver both await separate owner decisions.
+Record the revision, OS, startup result and operator observation. A hosted build, a prepared kit and a skipped test cannot confirm interactive startup. Never give a PR runner access to that workstation. Native application automation remains deferred. A browser support claim requires a successful live driver run on the stated platform.
 
 ### Platform evidence
 

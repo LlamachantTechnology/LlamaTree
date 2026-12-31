@@ -677,6 +677,8 @@ With the preview on, open **Start a run…** or **Manage this run…** in a loca
 4. Inspect the target, starting result, observed process, expected and actual assertions, cleanup and attachments. For a proposed change, read the reason, differences and affected checks before approving. A worker can propose a disclosed revision. The person approves the current version separately. Check the new version again.
 5. Untick **Running application tests** and save to refuse new launches. Stop any running work separately. Old evidence stays in history. For a fresh comparison, approve the local profile in a new run and compare commits, versions and observations with the historical record. A replay cannot restore the original authority.
 
+For browser scenarios, see the [separate Playwright helper](../tools/LlamaTree.Browser/README.md). Check availability with `--engineering-drivers`, then use the advanced list. If the approved build is missing, a required browser check stays unavailable. **Run once** does not capture a screenshot. The additional browser choice permits a masked failure picture for one launch.
+
 ### Follow a pull request
 
 Enter a GitHub URL at start and confirm the link in the run, or use **Look up link** in the running window. Compare the repository, number, branches and both commits. **Link and observe** uses your account for reads. Refresh to see observation age, current CI attempts and review state. Check [publication and retry controls](git.md#publishing-an-engineering-repair) before changing policy. Monitoring can be paused without discarding the result.

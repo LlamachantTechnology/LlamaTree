@@ -49,10 +49,12 @@ internal static class EngineeringCli
         switch (args)
         {
             case [Drivers]:
-                foreach (var (id, name) in new[] { (AppDriverName.Http, "HTTP"), (AppDriverName.Browser, "Browser"), (AppDriverName.Desktop, "Native desktop") })
-                    output.WriteLine(ApplicationChecks.Installed.TryGetValue(id, out var version)
-                        ? $"{name} v{version} installed. Running it requires a trusted local profile and launch approval."
-                        : $"{name} unavailable. This build has no adapter for it.");
+                var browser = await AppBrowserPackage.ProbeAsync(ct);
+                output.WriteLine($"HTTP v{AppHttpDriver.Version} installed. Running it requires a trusted local profile and launch approval.");
+                output.WriteLine(browser.Installed
+                    ? $"Browser v{AppBrowserDriver.Version} installed. Playwright {BrowserRequest.Playwright}, Chromium {browser.Engine}, build {browser.Build}. Requires a trusted local profile and launch approval."
+                    : $"Browser unavailable. {browser.Why}");
+                output.WriteLine("Native desktop unavailable. This build has no adapter for it.");
                 return Done;
             case [Replay, { Length: > 0 } record, ..] when !record.StartsWith("--", StringComparison.Ordinal) && Value("--repo") is { Length: > 0 } repo:
             {

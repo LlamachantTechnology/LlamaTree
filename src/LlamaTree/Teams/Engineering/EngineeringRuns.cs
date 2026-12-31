@@ -407,6 +407,7 @@ internal sealed partial class EngineeringRuns(string dataFolder, TeamStore? team
             page["applicationPrompt"] = new System.Text.Json.Nodes.JsonObject
             {
                 ["id"] = ask.Id, ["commit"] = ask.Commit, ["scenario"] = ask.Scenario, ["purpose"] = ask.Purpose,
+                ["browser"] = ask.Browser,
             };
         return page;
     }

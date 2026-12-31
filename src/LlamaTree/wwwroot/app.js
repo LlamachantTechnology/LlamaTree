@@ -6482,6 +6482,10 @@ function showRunDialog(s, initialUrl = '') {
       state.engineering && run.applicationPrompt && h('div', { class: 'run-result accepted' },
         h('div', {}, `Run ${run.applicationPrompt.scenario} on ${run.applicationPrompt.purpose} ${run.applicationPrompt.commit}?`),
         h('div', { class: 'help' }, 'This builds and runs repository code on this computer. Stay here while it runs. Your choice applies to this launch only.'),
+        run.applicationPrompt.browser && h('button', { class: 'btn', onclick: () =>
+          request('engineering.attend', { id: s.id, actor: 'person', version: run.version, run: run.runId,
+            invocation: run.applicationPrompt.id, allow: true, capture: true }).catch(e => toast(e.message, true)) },
+        'Run once with masked failure screenshot'),
         [true, false].map(allow => h('button', { class: 'btn', onclick: () =>
           request('engineering.attend', { id: s.id, actor: 'person', version: run.version, run: run.runId, invocation: run.applicationPrompt.id, allow }).catch(e => toast(e.message, true)) },
         allow ? 'Run once' : 'Do not start'))),

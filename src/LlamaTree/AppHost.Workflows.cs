@@ -50,8 +50,13 @@ internal sealed partial class AppHost
         if (c != null || lead != run.LeadSessionId || allow.Root != run.RepoIdentity ||
             allow.Options != new WorkflowOptions(runs.Store, run.RepoIdentity).Get() || !allow.Options.Applications)
             throw new ArgumentException("Review this project's launch again.");
-        return ApplicationEditor.StartApproved(Catalog(runs, run.RepoIdentity), allow.Approved);
+        var browser = await BrowserFor(allow.Approved.Select(d => d.Scenario));
+        return ApplicationEditor.Confirm(Catalog(runs, run.RepoIdentity), allow.Approved, browser);
     }
+
+    private static async Task<AppBrowserStatus?> BrowserFor(IEnumerable<string> scenarios) =>
+        scenarios.Any(json => AppActions.Read(json).Value?.Driver == AppDriverName.Browser)
+            ? await AppBrowserPackage.ProbeAsync() : null;
 
     private async Task<object?> WorkflowRequestAsync(EngineeringRuns runs, string type, JsonElement msg)
     {
@@ -89,7 +94,8 @@ internal sealed partial class AppHost
         {
             if (type != "engineering.app.preview" || ApplicationStart.Read(msg) is not { } start)
                 throw new ArgumentException("Preview the scenarios and launches before starting.");
-            var preview = ApplicationEditor.StartPreview(Catalog(runs, run.RepoIdentity), start);
+            var browser = await BrowserFor(start.Scenarios.Select(d => d.Json));
+            var preview = ApplicationEditor.StartPreview(Catalog(runs, run.RepoIdentity), start, browser);
             return actions.Show(run, "startApp", new { scenarios = preview.Select(p => new
             {
                 p.Launch, p.New, p.Withheld, scenario = JsonSerializer.Deserialize<JsonElement>(p.Scenario)
@@ -99,7 +105,7 @@ internal sealed partial class AppHost
         var editor = new ApplicationEditor(runs.Store, coordinator, changed: Changed);
         switch (type)
         {
-            case "engineering.app.inspect": return editor.Inspection();
+            case "engineering.app.inspect": return editor.Inspection(await AppBrowserPackage.ProbeAsync());
             case "engineering.app.artifact": return editor.Artifact(Field(msg, "artifact"), Field(msg, "invocation"));
             case "engineering.app.preview":
                 var preview = editor.Inspect(Field(msg, "proposal"));
@@ -110,7 +116,8 @@ internal sealed partial class AppHost
                 await editor.SaveAsync(approved, approved.Weakens);
                 return new { message = "Saved the new version. Run the affected checks again." };
             case "engineering.attend":
-                if (run.ApplicationChecks?.Answer(Field(msg, "invocation"), Flag(msg, "allow")) != true)
+                if (run.ApplicationChecks?.Answer(Field(msg, "invocation"), Flag(msg, "allow"),
+                    msg.TryGetProperty("capture", out _) && Flag(msg, "capture")) != true)
                     throw new ArgumentException("That launch is no longer pending.");
                 return null;
             default: throw new ArgumentException("Unknown engineering action.");

@@ -23,6 +23,21 @@ test('form fields reproduce the approved HTTP contract, including the independen
   assert.equal(flow.spec({ ...fields, count: '0' }).steps[1].expect.json.count, 0);
 });
 
+test('the application panel explains the optional browser without assuming installation', () => {
+  const source = fs.readFileSync(path.join(root, 'engineering-workflows.js'), 'utf8');
+  assert.match(source, /Playwright/);
+  assert.match(source, /Chromium/);
+  assert.match(source, /--engineering-drivers/);
+  assert.doesNotMatch(source, /Only HTTP is available/);
+});
+
+test('a browser prompt alone offers a separate masked failure picture for one launch', () => {
+  const ui = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
+  assert.match(ui, /run\.applicationPrompt\.browser &&/);
+  assert.match(ui, /Run once with masked failure screenshot/);
+  assert.match(ui, /'Run once' : 'Do not start'/);
+});
+
 test('edits, a newer run and a second click cannot send an old confirmation', async () => {
   const gate = flow.confirmation();
   gate.show('r', 1, 'exact', 'once');

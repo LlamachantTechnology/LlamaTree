@@ -299,6 +299,13 @@ internal sealed class AppSessionProcess : IDisposable
         return AppSessionNative.GroupOf(Pid) == Pid && AppSessionNative.GroupOf(pid) == Pid;
     }
 
+    /// <summary>Give a supervised helper its one request through the private pipe, after group assignment.</summary>
+    public async Task SendAsync(ReadOnlyMemory<byte> bytes, CancellationToken ct)
+    {
+        await process.StandardInput.BaseStream.WriteAsync(bytes, ct).ConfigureAwait(false);
+        Ask();
+    }
+
     /// <summary>Ends the process's input, which a program started to be stopped this way takes as being asked to stop. Nothing else is done.</summary>
     public void Ask()
     {
