@@ -77,7 +77,7 @@ internal static class AppSessionReason
     public const string StandIn = "standIn", TooManyFiles = "tooManyFiles", SpecialFile = "specialFile", PortUnavailable = "portUnavailable";
     /// <summary>A file a builder reads by itself was found in a folder above the copy, where the host put none.</summary>
     public const string ConfigAbove = "configAbove";
-    /// <summary>The session was asked to be driven a second time: one session is one go by one driver.</summary>
+    /// <summary>The session was asked to be driven a second time: one session is one go by one driver. The word of a refused call (<see cref="AppSessionReport.Refusals"/>), never of what a session came to.</summary>
     public const string AlreadyDriven = "alreadyDriven";
     public const string PrepareTimeout = "prepareTimeout", LeaseTimeout = "leaseTimeout", NotLoopback = "notLoopback", ExecutableChanged = "executableChanged";
     // ---- unavailable ----
@@ -1935,22 +1935,14 @@ internal sealed partial class AppSession : IAsyncDisposable
     /// </summary>
     public async Task<AppSession> DriveAsync(Func<AppBound, CancellationToken, Task> driver, CancellationToken ct = default)
     {
-        // Asked again once a driver was started, while it drives or after its go ended, and before the session is put away: the second driver is not run, and the session
-        // ends as refused by a word of its own. Whoever asked is not left with "ok" for a driver that never ran, and a go its asker took for another's is not vouched for.
-        // (A session that was put away answers nothing more: what it reported stands.)
-        if (Volatile.Read(ref drives) != 0 && Stage is AppSessionStage.Ready or AppSessionStage.Exercised)
-        {
-            End(AppSessionOutcome.Refused, AppSessionReason.AlreadyDriven, "The session was asked to be driven again, while a driver was driving it or after its go had ended. The second driver was not run, and the go is not vouched for: one session is one go by one driver.");
-            return this;
-        }
+        // One session is one go by one driver. A call that is asked once a driver was started (while it drives, after its go ended, after the session was put away),
+        // or of a session that was put away without one, runs nothing and is answered by a word of its own in the report (Refusals). It changes nothing else: a go
+        // that is running goes on and is vouched for what it does, one that ended stays as it ended, vouched for or failed, and what a session put away reported stands.
+        var call = Interlocked.Increment(ref driveCalls);
+        if (Volatile.Read(ref drives) != 0) { RefuseCall(AppSessionReason.AlreadyDriven, call, "A driver was started in this session already: one session is one go by one driver. This driver was not run, and nothing of the session or of its go was changed by the asking."); return this; }
+        if (Stage == AppSessionStage.Stopped) { RefuseCall(AppSessionReason.Stopped, call, "The session was put away before any driver was started. This driver was not run."); return this; }
         if (Ended || Stage != AppSessionStage.Ready) return this;
-        // One session is one go by one driver. A second asking while the first driver is at it is not run, and ends the session as refused: a go two drivers had a hand in is
-        // nobody's to vouch for. (After a go that ended, the stage is no longer "ready", and the asking changed nothing above.)
-        if (Interlocked.Exchange(ref drives, 1) != 0)
-        {
-            End(AppSessionOutcome.Refused, AppSessionReason.AlreadyDriven, "The session was asked to be driven while a driver was driving it. The second driver was not run, and the go is not vouched for: one session is one go by one driver.");
-            return this;
-        }
+        if (Interlocked.Exchange(ref drives, 1) != 0) { RefuseCall(AppSessionReason.AlreadyDriven, call, "A driver was started in this session at the same moment: one session is one go by one driver. This driver was not run."); return this; }
         var watch = Stopwatch.StartNew();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping.Token);
         var limit = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);   // disposed below only when the driver has ended: one left behind still reads it
@@ -2047,6 +2039,12 @@ internal sealed partial class AppSession : IAsyncDisposable
             driveReturned.TrySetResult();
         }
         return this;
+    }
+
+    /// <summary>Keeps the answer to a call that was not done (<see cref="AppSessionReport.Refusals"/>), and nothing else.</summary>
+    private void RefuseCall(string code, int call, string words)
+    {
+        lock (gate) refusals.Add(new AppRefusedCall(code, $"DriveAsync, call {call}", DateTime.UtcNow, words));
     }
 
     private bool Left { get { lock (gate) return driverLeft; } }
