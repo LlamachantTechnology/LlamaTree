@@ -346,6 +346,17 @@ internal sealed partial class AppHost
             return new { version = kept.Version, identity = kept.Identity };
         }
 
+        if (type == "engineering.attend")
+        {
+            if (!runs.Enabled || coordinator.Run.ApplicationChecks?.Answer(Str(msg, "invocation"),
+                msg.TryGetProperty("allow", out var allow) && allow.ValueKind == JsonValueKind.True) != true)
+                throw new ArgumentException("That application check isn't waiting to start anymore.");
+            return null;
+        }
+
+        if (type == "engineering.copyTake")
+            return new { command = await runs.ConfirmTakeAsync(coordinator.Run.RunId, LandingFolder(coordinator.Run), Str(msg, "shown")) };
+
         if (type == "engineering.target")
         {
             // The run is about to be shown to be acted on: its branch is looked at again, and what was checked for it
@@ -428,6 +439,7 @@ internal sealed partial class AppHost
                 : throw new ArgumentException($"Write the answer (up to {EngineeringBoard.MaxAnswer} characters)."),
             "accept" => words.Length is > 0 and <= EngineeringBoard.MaxReason ? new AcceptException(Str(msg, "task"), words, seen)
                 : throw new ArgumentException($"Say why it's accepted as it is (up to {EngineeringBoard.MaxReason} characters): the reason is kept with the run."),
+            "applicationChoice" => new ApplicationChoice(Str(msg, "decisionId"), Str(msg, "binding"), Str(msg, "scenario"), OptStr(msg, "invocation"), words),
             "retry" => new Retry(Str(msg, "task"), seen),
             "fix" => words.Length <= EngineeringBoard.MaxReason ? new RequestFix(words.Length > 0 ? words : null, seen)
                 : throw new ArgumentException($"What you add for whoever mends it can be up to {EngineeringBoard.MaxReason} characters."),

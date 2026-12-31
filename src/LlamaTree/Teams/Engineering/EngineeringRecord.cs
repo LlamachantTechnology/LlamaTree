@@ -26,7 +26,7 @@ internal static class EngineeringRecord
 
     /// <param name="output">What a go at the checks printed, by its reference; null when it's no longer kept.</param>
     /// <param name="sight">What is known of the run where it is shown and isn't in the run itself (see <see cref="RunSight"/>): what the record offers to take is what the window offers at that moment. Null: nothing.</param>
-    public static JsonObject Build(EngineeringRun run, Func<string, string?> output, DateTime now, RunSight? sight = null)
+    public static JsonObject Build(EngineeringRun run, Func<string, string?> output, DateTime now, RunSight? sight = null, IEnumerable<ApplicationTests.AppEvidenceSummary>? applications = null)
     {
         var offer = EngineeringBoard.Offer(run, sight);
         var status = EngineeringScheduler.Status(run);
@@ -42,7 +42,7 @@ internal static class EngineeringRecord
             ["output"] = Digest(p.LogRef), ["outputState"] = EngineeringLogs.StateOf(p.LogRef, output), ["stoppedBeforeAnyTest"] = p.BeforeTests, ["said"] = EngineeringLogs.ProbeText(p, tries.Count),
             ["steps"] = new JsonArray([.. p.Steps.Select(s => (JsonNode)new JsonObject { ["step"] = s.Step, ["check"] = s.CheckId, ["command"] = s.Command, ["ran"] = s.Ran, ["outcome"] = s.Outcome, ["noticed"] = s.Noticed, ["stoppedBeforeAnyTest"] = s.BeforeTests })]),
         })]);
-        return new JsonObject
+        var record = new JsonObject
         {
             ["format"] = Format, ["madeBy"] = "LlamaTree engineering run", ["madeAt"] = now.ToString("o"),
             // Kept on this computer unless the person asks for a copy to share (RecordRedaction.Shared), which says so here.
@@ -171,6 +171,9 @@ internal static class EngineeringRecord
             // What stood between the result and its being verified and offered when this was written, each with why and what there was to do about it.
             ["blocks"] = RepositoryProfiles.Blocks(run, sight),
         };
+        if (applications != null || run.Applications != null)
+            record[ApplicationTests.AppEvidenceRecord.Member] = RecordParts.Evidence(applications ?? EngineeringApplications.Summaries(run));
+        return record;
     }
 
     /// <summary>

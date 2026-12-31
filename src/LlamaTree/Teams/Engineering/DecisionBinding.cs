@@ -17,7 +17,7 @@ namespace LlamaTree.Teams.Engineering;
 /// <param name="Evidence">For a go at the checks: the ids of the results it left (<see cref="EngineeringEvidence.EvidenceId"/>), with commas between. Null when it left none, or for another kind of task.</param>
 /// <param name="ReviewAttempt">For a review: the go whose verdict is decided on. Null for another kind of task.</param>
 /// <param name="Examples">For a go at the checks or a review, in a run that keeps the person's examples: the version the result is held to, its identity and what it shows of the result (<see cref="EngineeringBehaviour.Binding"/>). Null for a run that keeps none, for another kind of task, and in a run kept before this was noted.</param>
-internal sealed record DecisionBinding(string RunId, string TaskId, int TaskVersion, string? AttemptId = null, string? Candidate = null, string? Evidence = null, string? ReviewAttempt = null, string? Examples = null)
+internal sealed record DecisionBinding(string RunId, string TaskId, int TaskVersion, string? AttemptId = null, string? Candidate = null, string? Evidence = null, string? ReviewAttempt = null, string? Examples = null, string? Application = null)
 {
     /// <summary>What a decision about <paramref name="t"/> would be made on, as <paramref name="run"/> stands.</summary>
     public static DecisionBinding Of(EngineeringRun run, EngineeringTask t)
@@ -27,11 +27,12 @@ internal sealed record DecisionBinding(string RunId, string TaskId, int TaskVers
         return new DecisionBinding(run.RunId, t.Id, t.TaskVersion, a?.AttemptId, a?.InputCommits.Count == 1 ? a.InputCommits[0] : null,
             evidence.Length > 0 ? evidence : null, t.Kind == TaskKind.Review ? a?.AttemptId : null,
             // What the result is held to by the person's examples, and what they show of it: a decision about the checks or a review is about that too.
-            t.Kind is TaskKind.Verification or TaskKind.Review ? EngineeringBehaviour.Binding(run) : null);
+            t.Kind is TaskKind.Verification or TaskKind.Review ? EngineeringBehaviour.Binding(run) : null,
+            t.Kind is TaskKind.Verification or TaskKind.Review ? EngineeringApplications.Binding(run) : null);
     }
 
     /// <summary>All of it as one text, the same for the same binding and for no other: what the window keeps a draft under.</summary>
-    public string Key => string.Join("|", RunId, TaskId, TaskVersion.ToString(System.Globalization.CultureInfo.InvariantCulture), AttemptId, Candidate, Evidence, ReviewAttempt) + (Examples != null ? "|" + Examples : "");
+    public string Key => string.Join("|", RunId, TaskId, TaskVersion.ToString(System.Globalization.CultureInfo.InvariantCulture), AttemptId, Candidate, Evidence, ReviewAttempt) + (Examples != null ? "|" + Examples : "") + (Application == null ? "" : "|app:" + Application);
 
     /// <summary>How the task as it is <paramref name="now"/> differs from this, which is how it was shown: in words for the person.</summary>
     public string Differs(DecisionBinding now) =>
@@ -39,6 +40,7 @@ internal sealed record DecisionBinding(string RunId, string TaskId, int TaskVers
         : Candidate != now.Candidate ? $"it was about the commit {Short(Candidate)}, and the result is now {Short(now.Candidate)}."
         : AttemptId != now.AttemptId ? "it has been done again since, and what that came to is not what you were shown."
         : Evidence != now.Evidence || ReviewAttempt != now.ReviewAttempt ? "what it came to is not what you were shown."
+        : Application != now.Application ? "the approved application checks or the evidence for them have changed."
         : Examples != now.Examples ? "the examples the result is held to, or what they show of it, have changed since you were shown it."
         : "it has changed since it was shown.";
 
@@ -46,7 +48,7 @@ internal sealed record DecisionBinding(string RunId, string TaskId, int TaskVers
 
     public JsonObject ToJson() => new()
     {
-        ["run"] = RunId, ["task"] = TaskId, ["taskVersion"] = TaskVersion, ["attempt"] = AttemptId, ["candidate"] = Candidate, ["evidence"] = Evidence, ["reviewAttempt"] = ReviewAttempt, ["examples"] = Examples, ["key"] = Key,
+        ["run"] = RunId, ["task"] = TaskId, ["taskVersion"] = TaskVersion, ["attempt"] = AttemptId, ["candidate"] = Candidate, ["evidence"] = Evidence, ["reviewAttempt"] = ReviewAttempt, ["examples"] = Examples, ["application"] = Application, ["key"] = Key,
     };
 
     /// <summary>
@@ -58,6 +60,6 @@ internal sealed record DecisionBinding(string RunId, string TaskId, int TaskVers
         if (msg.ValueKind != JsonValueKind.Object || !msg.TryGetProperty("seen", out var seen) || seen.ValueKind != JsonValueKind.Object) return null;
         string? Text(string name) => seen.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && v.GetString() is { Length: > 0 and <= 4000 } s ? s : null;
         if (Text("run") is not { } run || Text("task") is not { } task || !seen.TryGetProperty("taskVersion", out var n) || n.ValueKind != JsonValueKind.Number || !n.TryGetInt32(out var version)) return null;
-        return new DecisionBinding(run, task, version, Text("attempt"), Text("candidate"), Text("evidence"), Text("reviewAttempt"), Text("examples"));
+        return new DecisionBinding(run, task, version, Text("attempt"), Text("candidate"), Text("evidence"), Text("reviewAttempt"), Text("examples"), Text("application"));
     }
 }

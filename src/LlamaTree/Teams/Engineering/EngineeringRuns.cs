@@ -8,7 +8,7 @@ internal delegate Task<(EngineeringLanding Landing, List<EngineeringEvidence> Ev
 /// <summary>What the person chose for a new run: its goal, who takes part, its limits and its checks. None of it comes from an agent.</summary>
 /// <param name="WorkersChoose">Whether someone who writes and is free takes their next task themselves, rather than being given it.</param>
 internal sealed record EngineeringStart(string Goal, IReadOnlyList<EngineeringRole> Roles, IReadOnlyList<CheckProfile> Checks, EngineeringLimits? Limits = null,
-    IReadOnlyList<string>? Constraints = null, bool WorkersChoose = false, AcceptanceStart? Acceptance = null, bool Demo = false);
+    IReadOnlyList<string>? Constraints = null, bool WorkersChoose = false, AcceptanceStart? Acceptance = null, bool Demo = false, ApplicationStart? Applications = null);
 
 /// <summary>
 /// The engineering runs of one profile: read from disk when LlamaTree starts (and what was under way then held, see
@@ -182,6 +182,29 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     {
         targets[runId] = folder;
         if (Of(runId) is not { } coordinator || Landing(runId) || HeldOf(runId) != null) return;
+        if (coordinator.Run.Applications != null && coordinator.Run.Landings.Count == 0 && EngineeringBoard.Result(coordinator.Run) != null)
+        {
+            var run = coordinator.Run;
+            var order = looks.GetOrAdd(runId, _ => new Looks());
+            long at;
+            lock (order) at = ++order.Begun;
+            using var stop = new CancellationTokenSource(LookWithin);
+            string? tip;
+            try { tip = (await Where(folder, stop.Token).WaitAsync(stop.Token)).Tip; }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { tip = null; }
+            const string moved = "Your branch moved or could not be read. Check the application against the branch again.";
+            var changed = false;
+            lock (order)
+            {
+                if (at < order.Stands || !ReferenceEquals(run, coordinator.Run) || Landing(runId)) return;
+                order.Stands = at;
+                if (tip == run.BaseCommit)
+                    changed = unoffered.TryRemove(new KeyValuePair<string, string>(runId, moved));
+                else if (!unoffered.ContainsKey(runId)) changed = unoffered.TryAdd(runId, moved);
+            }
+            if (changed) Changed?.Invoke(run);
+            return;
+        }
         if (EngineeringBoard.Offer(coordinator.Run) is not { Latest: { Takeable: true, Stands: EngineeringLanding.Done } latest }) return;
         var (was, why) = (offered.GetValueOrDefault(runId), unseen.GetValueOrDefault(runId));
         await SeeAsync(runId, latest, folder);
@@ -342,6 +365,19 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         if (reviewed != null) await reviewed.SendAsync(new LandingSeen(latest.Id, where.Tip, where.Branch, trouble ?? (where.Tip == null ? "no commit could be read there" : null), null));
     }
 
+    // A displayed take is a snapshot. Re-read the branch before returning any command for the clipboard.
+    public async Task<string> ConfirmTakeAsync(string runId, string folder, string shown)
+    {
+        var coordinator = Of(runId) ?? throw new ArgumentException("This run is no longer open.");
+        using var stop = new CancellationTokenSource(LookWithin);
+        var (tip, branch) = await Where(folder, stop.Token).WaitAsync(stop.Token);
+        var run = coordinator.Run;
+        if (!EngineeringApplications.Configured(run) || !EngineeringApplications.CanConfirm(run, shown, tip, branch) ||
+            EngineeringBoard.Offer(run, Sight(runId))?.Command is not { } command || !ReferenceEquals(run, coordinator.Run))
+            throw new ArgumentException("The branch, result or its application evidence changed. Check the branch again before taking the result.");
+        return command;
+    }
+
     private readonly ConcurrentDictionary<string, string> trouble = new(StringComparer.Ordinal);
 
     /// <summary>What is keeping a run from going on that isn't in the run itself (it can't be saved), in words for the person; null when nothing is.</summary>
@@ -366,6 +402,12 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         (page["concurrency"]!["profileCapacity"], page["concurrency"]!["profileBusy"]) = (MaxSessions, Busy);
         if (TroubleOf(run.RunId) is { } trouble) page["trouble"] = trouble;
         if (Landing(run.RunId)) page["landing"] = true;
+        if (HeldOf(run.RunId) == null && EngineeringApplications.Choices(run) is { } choices) page["applicationChoices"] = choices;
+        if (run.ApplicationChecks?.Pending is { } ask)
+            page["applicationPrompt"] = new System.Text.Json.Nodes.JsonObject
+            {
+                ["id"] = ask.Id, ["commit"] = ask.Commit, ["scenario"] = ask.Scenario, ["purpose"] = ask.Purpose,
+            };
         return page;
     }
 
@@ -586,6 +628,11 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         var id = run.RunId;
         var scheduler = new EngineeringScheduler(elsewhere: _ => (runs.Values.Where(c => c.Run.RunId != id).Sum(c => EngineeringScheduler.AtWork(c.Run)), MaxSessions));
         var coordinator = new EngineeringCoordinator(run, scheduler, time, save: save ?? Store.SaveAsync, turn: turn);
+        if (run.ApplicationChecks is { } apps)
+        {
+            apps.Coordinator = coordinator;
+            if (Enabled && attach != null) apps.AskPerson(() => Changed?.Invoke(coordinator.Run));
+        }
         lastBusy[id] = EngineeringScheduler.AtWork(run);
         coordinator.Committed += r =>
         {
@@ -627,6 +674,7 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
                 Constraints = [.. start.Constraints ?? []], Limits = start.Limits ?? new EngineeringLimits(), Roles = [.. start.Roles], Checks = [.. start.Checks],
             };
             // The person's examples are kept before anyone can act: outside the repository and every worktree, or the run isn't started.
+            if (start.Applications is { } applications) new ApplicationTests.ApplicationChecks(Store, run).Start(run, applications);
             if (start.Acceptance is { } given) run.Acceptance.Add(KeepExamples(run, directory, given, null));
             try { Store.Save(run); }   // on disk before anyone can act on it
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw new ArgumentException("The run couldn't be saved, so it wasn't started: " + ex.Message); }

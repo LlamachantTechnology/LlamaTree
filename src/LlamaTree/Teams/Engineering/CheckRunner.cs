@@ -269,6 +269,10 @@ internal sealed class CheckRunner(EngineeringStore store, TimeProvider? time = n
 
     private static readonly AsyncLocal<Asked?> Noted = new();
 
+    // Standalone target preparation has no EngineeringRuns.LandAsync scope. A caller's scope
+    // (including a diagnostic purpose) must always win.
+    internal static Asked? ForLanding() => Noted.Value == null ? Begin(CheckPurpose.Landing, CheckPurpose.Target) : null;
+
     /// <summary>
     /// Says what the goes at the checks made from here on are for, until what is returned is disposed: whoever asks
     /// for checks knows why, and each go is kept with it (<see cref="Asked.Goes"/>, <see cref="EngineeringEvidence.Purpose"/>).

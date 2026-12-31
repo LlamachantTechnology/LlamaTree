@@ -199,6 +199,7 @@ internal static class EngineeringCombined
     public static string? Unverified(EngineeringRun run, EngineeringLanding l)
     {
         if (l.Checks != CheckFact.Passed) return "its own checks aren't kept as passed.";
+        if (EngineeringApplications.Withheld(run, l) is { } reason) return reason;
         if (l.Behaviour != null && !AcceptanceRules.AllowsVerified(l.Behaviour)) return "the examples you gave for this run aren't shown to hold on it" + (l.BehaviourWhy is { Length: > 0 } why ? ": " + why : ".");
         var own = run.Checks.Select(p => run.Evidence.LastOrDefault(e => e.AttemptId == "landing:" + l.Id && e.ProfileId == p.Id && e.ProfileVersion == p.Version && e.CandidateCommit == l.Commit && e.TreeId == l.Tree)).ToList();
         // The last go kept for each set decides, with what every step did; and no go kept for it on this very commit, by the checks as they are, failed or couldn't say.

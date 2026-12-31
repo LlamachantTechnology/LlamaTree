@@ -6084,6 +6084,7 @@ function showStartRunDialog(s) {
   // Optional: examples of your own that the result is held to besides its own tests. Kept by LlamaTree outside the repository.
   const exampleKind = h('select', { title: 'A bug fix: the examples must fail on the commit the run starts from and hold on the result. A refactor: they must hold on both. A new feature: they must hold on the result.' },
     h('option', { value: 'bug-fix' }, 'a bug fix'), h('option', { value: 'refactor' }, 'a refactor'), h('option', { value: 'feature' }, 'a new feature'));
+  const appScenarios = h('textarea', { class: 'first-prompt run-checks', spellcheck: 'false', placeholder: '[{"scenario": {…}, "new": false}]' });
   const exampleCommand = h('input', { type: 'text', spellcheck: 'false', maxlength: '1000', placeholder: 'for example: node {evaluator}/accept.js {checkout}' });
   const exampleFiles = h('textarea', { class: 'first-prompt run-checks', spellcheck: 'false', placeholder: 'accept.js' });
   const examples = h('textarea', { class: 'first-prompt run-checks', spellcheck: 'false', placeholder: 'adjacent: a booking that ends when another starts is allowed' });
@@ -6295,11 +6296,14 @@ function showStartRunDialog(s) {
     try {
       // The message is built where it can be tested without a window, and read by the host's EngineeringBoard.Start.
       // Its limits are the numbers the dialog is showing (set.values), each as typed or the one default for a box left empty.
-      const done = await request('engineering.start', EC.startMessage({
+      const applications = appScenarios.value.trim() ? JSON.parse(appScenarios.value) : undefined;
+      if (applications !== undefined && (!Array.isArray(applications) || !applications.length))
+        throw new Error('Enter an array of scenarios or leave the field empty.');
+      const done = await request('engineering.start', { applications, ...EC.startMessage({
         session: s.id, goal: goal.value, writer: writer.value, ...set.values, mode: pickedMode(), tokenBudget: tokenBudget.value, budgetMinutes: budgetMinutes.value,
         reviewer: reviewer.value, reviewer2: reviewer2.value, constraints: constraints.value, rows, shared: shared.value, workersChoose: choose.checked, independentReview: independent.checked,
         acceptance: { kind: exampleKind.value, command: exampleCommand.value, files: exampleFiles.value, examples: examples.value },
-      }));
+      }) });
       closeModal();
       expand(s.id);
       if (done?.leftOut?.length) toast(`${done.leftOut.length} file(s) with changes not committed are left out: the run starts from the last commit.`, false, 9000);
@@ -6329,6 +6333,7 @@ function showStartRunDialog(s) {
     limitNotes.checkMinutes,
     field('What the checks can’t share', shared, 'Optional. If two goes at these checks at once would get in each other’s way (one database, one port), name each such thing, with commas between. A go waits its turn for each, whichever run it is for. Leave empty and goes may overlap.'),
     h('div', { class: 'help' }, 'Examples of your own (optional). The result is held to them besides its own tests: LlamaTree keeps them and the program that judges them in its own folder, outside the repository and every worktree, and runs that program itself on the commit the run starts from and on each result. Leave the three boxes empty for a run without them.'),
+    field('Application scenarios to approve', appScenarios, 'Optional JSON array. Each entry contains a scenario and may mark it new or withheld. Starting approves these exact checks. Only the HTTP driver is available. Each launch asks you first.'),
     field('The examples are for', exampleKind),
     field('Command that judges them', exampleCommand, 'One command, run by LlamaTree in a clean copy. {checkout} stands for the folder of the commit being judged, {evaluator} for the folder the kept files are in, {report} for a file LlamaTree makes room for each time. The command writes “llamatree-examples 1” to that file, then a line for each example: “held NAME” or “failed NAME”. The examples are shown to hold only when every one of them is reported as held; a command that only ends well shows nothing of them.'),
     field('Files to keep with them', exampleFiles, 'A line each, from this session’s folder or by full path: the program that judges, and anything it reads. They are copied as they are now.'),
@@ -6462,6 +6467,23 @@ function showRunDialog(s) {
       // Green only for a result that was verified (run.decision): a run is also over, with state "verified", when nobody was asked to review.
       h('div', { class: 'run-status' }, badge(run.place[0].toUpperCase() + run.place.slice(1), run.needsYou ? 'warning' : run.decision?.label === 'verified' ? 'success' : run.decision?.label === 'acceptedWithException' ? 'warning' : 'info'), h('span', { class: 'run-goal' }, run.goal)),
       run.trouble && h('div', { class: 'run-result accepted' }, run.trouble),
+      run.applicationChoices && h('details', {},
+        h('summary', {}, 'Review application evidence'),
+        h('div', { class: 'help' }, 'These decisions apply only to the named scenario and go. Afterwards, run the checks again.'),
+        run.applicationChoices.choices.map(c => {
+          const binding = run.applicationChoices.binding;
+          const key = 'application:' + binding + ':' + c.scenario + ':' + (c.invocation ?? 'baseline');
+          return h('div', { class: 'run-accept' }, h('div', {}, c.scenario),
+            box(key, 'Reason for this decision', state.runLimits?.reason ?? 2000),
+            h('button', { class: 'btn', onclick: () => act({ action: 'applicationChoice', decisionId: crypto.randomUUID(),
+              scenario: c.scenario, invocation: c.invocation, binding, text: drafts.get(key) ?? '' }) }, c.label));
+        })),
+      run.applicationPrompt && h('div', { class: 'run-result accepted' },
+        h('div', {}, `Run ${run.applicationPrompt.scenario} on ${run.applicationPrompt.purpose} ${run.applicationPrompt.commit}?`),
+        h('div', { class: 'help' }, 'This builds and runs repository code on this computer. Stay here while it runs. Your choice applies to this launch only.'),
+        [true, false].map(allow => h('button', { class: 'btn', onclick: () =>
+          request('engineering.attend', { run: run.runId, invocation: run.applicationPrompt.id, allow }).catch(e => toast(e.message, true)) },
+        allow ? 'Run once' : 'Do not start'))),
       // Held: LlamaTree read the run and couldn't save that it had started again. It is shown as it was kept, with nothing
       // to decide or take, and the one thing to do about it: have it tried again once what stopped the save is put right.
       run.quarantined && h('div', { class: 'run-result accepted' }, badge('Held', 'danger'), ' ', run.quarantined,
@@ -6540,6 +6562,13 @@ function showRunDialog(s) {
           ? h('div', { class: 'run-landing' }, target?.failed
             ? [badge('Nothing is offered to take now', 'danger'), ` LlamaTree couldn’t look at your branch just now, so nothing is offered: ${target.failed}`]
             : h('span', { class: 'help' }, 'Looking at your branch before anything is offered to take…'))
+          : run.take.command && run.take.applicationKey ? h('button', { class: 'btn', onclick: async () => {
+            try {
+              const current = await request('engineering.copyTake', { run: run.runId, shown: run.take.applicationKey });
+              await navigator.clipboard.writeText(current.command);
+              toast('Copied the command for the checked result.');
+            } catch (e) { toast(e.message, true); }
+          } }, 'Recheck branch and copy command')
           : run.take.command && run.take.combined ? [' To take what was checked for your branch as it is now (the result combined with it, below): ',
             h('code', {}, run.take.command),
             h('div', { class: 'help' }, 'Then ', h('code', {}, 'git rev-parse HEAD'), ' must print that commit',

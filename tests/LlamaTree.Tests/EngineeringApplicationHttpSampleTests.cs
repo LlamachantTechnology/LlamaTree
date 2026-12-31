@@ -35,7 +35,7 @@ public class EngineeringApplicationHttpSampleTests(BookingSample sample, ITestOu
     /// the bookings read again are as many as the table says by the list's own length, exactly as many of them as
     /// the table says have that id and those times, and the seed's booking is still there once.
     /// </summary>
-    private static JsonObject Case(string id)
+    internal static JsonObject Case(string id)
     {
         var c = Truth.Of(id);
         var body = new JsonObject { ["start"] = c.Start, ["end"] = c.End };
@@ -158,7 +158,7 @@ public class EngineeringApplicationHttpSampleTests(BookingSample sample, ITestOu
     private const string RunId = "run-1", LeaseSecret = "a-test-host keeps this: 0123456789 ABCDEFGHIJKLMNOP";
 
     /// <summary>The trusted profiles with the booking service as a session starts it: built in the copy by dotnet, told the file to answer in and the go's id, stopped by ending its input.</summary>
-    private static AppTrusted Trusted()
+    internal static AppTrusted Trusted()
     {
         var dotnet = AppSpecs.Ok(AppExecutables.Resolve("dotnet", []));
         var all = AppSpecs.Catalog();

@@ -201,10 +201,12 @@ internal sealed record ResultDecision(string Status, string Label, string? Commi
         // its own tests say. A run that keeps none is asked nothing here.
         var examples = EngineeringBehaviour.Current(run) == null ? null : EngineeringBehaviour.Result(run);
         var behaviour = EngineeringBehaviour.Current(run) == null ? OriginState.NotApplicable : examples?.State ?? OriginState.NotShown;
+        if (EngineeringApplications.Current(run) is { } app) notes.Add(app.Why);
+        else if (EngineeringApplications.Configured(run)) notes.Add(EngineeringApplications.Missing);
         var label = !has ? ResultLabel.None
             : exceptions.Count > 0 ? ResultLabel.Accepted
             // Verified only on complete evidence: every test by name, and every step that runs tests strict in where its tests took their code from.
-            : checks == CheckFact.Passed && coverage == TestCoverage.Identities && origin == OriginGrade.Strict && reviews == ReviewFact.Clean && AcceptanceRules.AllowsVerified(behaviour) ? ResultLabel.Verified
+            : checks == CheckFact.Passed && coverage == TestCoverage.Identities && origin == OriginGrade.Strict && reviews == ReviewFact.Clean && AcceptanceRules.AllowsVerified(behaviour) && EngineeringApplications.Passed(run) ? ResultLabel.Verified
             : ResultLabel.ChecksPassed;
 
         if (has)

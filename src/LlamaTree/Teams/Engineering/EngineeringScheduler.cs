@@ -73,7 +73,7 @@ internal sealed record ConfirmResult(string RequestId, string WorkerId, string T
 /// exactly the commit the checks were given, accepts the task.
 /// </summary>
 /// <param name="Behaviour">What applying the person's kept examples came to, where the run keeps any: on the candidate, and on the starting commit when that was still to be done.</param>
-internal sealed record RecordChecks(string AttemptId, IReadOnlyList<EngineeringEvidence> Evidence, IReadOnlyList<CheckInvocation>? Goes = null, IReadOnlyList<BehaviourEvidence>? Behaviour = null) : EngineeringCommand;
+internal sealed record RecordChecks(string AttemptId, IReadOnlyList<EngineeringEvidence> Evidence, IReadOnlyList<CheckInvocation>? Goes = null, IReadOnlyList<BehaviourEvidence>? Behaviour = null, ApplicationAssessment? Application = null) : EngineeringCommand;
 /// <summary>
 /// The person's acceptance examples were kept as a new version (<see cref="AcceptanceStore.Keep"/>): from now it is the
 /// one the result is held to. Earlier versions stay, and what was shown under them no longer counts. Theirs alone: no
@@ -381,6 +381,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             Freeze c => Frozen(run, c, now),
             Capture c => Captured(run, c),
             RecordChecks c => Checked(run, c, now),
+            ApplicationProgress c => ApplicationTests.ApplicationChecks.Save(run, c),
+            ApplicationChoice c => EngineeringApplications.Choose(run, c),
             AcceptException c => Excepted(run, c, now),
             Fail c => Failed(run, c, now),
             Interrupt c => Interrupted(run, c),
@@ -524,6 +526,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         {
             // A reviewer that found something isn't overruled by everything else being done: only by the person.
             if (tasks.Any(t => t.Kind == TaskKind.Review && t.Exception == null && run.Attempt(t.CurrentAttemptId)?.Verdict != Clean)) return RunStatus.NeedsDecision;
+            if (!EngineeringApplications.Accepted(run)) return RunStatus.NeedsDecision;
             return tasks.Any(t => t.Exception != null) ? RunStatus.AcceptedWithException : RunStatus.Verified;
         }
         if (tasks.Any(t => t.Status is WorkStatus.Reserved or WorkStatus.Running or WorkStatus.Submitted))
@@ -1040,6 +1043,14 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         var tree = candidate == null ? null : run.Attempts.LastOrDefault(o => o.OutputCommit == candidate && o.OutputTree is { Length: > 0 })?.OutputTree;
         if (c.Evidence.FirstOrDefault(e => Foreign(run, e, CheckPurpose.Candidate, a.AttemptId, tree) != null) is { } foreign)
             return No(ForeignEvidence, $"A result among those ({(foreign.EvidenceId.Length > 0 ? foreign.EvidenceId : "without an id")}) wasn't made for this go at this run's checks: {Foreign(run, foreign, CheckPurpose.Candidate, a.AttemptId, tree)} Nothing was recorded.");
+        if (EngineeringApplications.Configured(run) || c.Application != null)
+        {
+            var files = tree ?? c.Evidence.FirstOrDefault()?.TreeId;
+            if (candidate == null || files == null || !EngineeringApplications.Fits(run, c.Application,
+                new(run.RunId, t.Id, a.AttemptId, CheckPurpose.Candidate, candidate, files, run.BaseCommit, null, null)))
+                return No(ForeignEvidence, "The application evidence is missing, no longer current, or for another candidate or attempt. Nothing was recorded.");
+            run.Applications!.Results.Add(c.Application!);
+        }
         foreach (var e in c.Evidence)
         {
             e.AttemptId = a.AttemptId;
@@ -1068,7 +1079,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         var missing = run.Checks.Where(p => c.Evidence.All(e => e.ProfileId != p.Id)).Select(p => p.Name).ToList();
         var bad = c.Evidence.Where(e => e.Outcome != CheckOutcome.Passed).ToList();
         a.Deadline = null;
-        if (run.Checks.Count > 0 && missing.Count == 0 && bad.Count == 0)
+        if (run.Checks.Count > 0 && missing.Count == 0 && bad.Count == 0 && c.Application is not { Passed: false })
         {
             a.Status = AttemptStatus.Accepted;
             Set(t, WorkStatus.Accepted);
@@ -1080,6 +1091,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             t.Note = run.Checks.Count == 0 ? "No checks were agreed for this run, so nothing has verified the candidate."
                 : missing.Count > 0 ? "Not run: " + string.Join(", ", missing) + "."
                 : string.Join(" ", bad.Select(e => $"{run.Checks.First(p => p.Id == e.ProfileId).Name}: {e.Note ?? e.Outcome}"));
+            if (c.Application is { Passed: false } app) t.Note = (t.Note + " Application checks: " + app.Why).Trim();
             a.Error = t.Note;
             // Before anyone is asked to mend it: which tasks the failure comes from is looked for, where that can be
             // told (a new failure, several tasks, goes left). Noted either way, with why when nothing is run.
@@ -1148,7 +1160,10 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         // Only a check that ran and failed where it passed before is taken up unasked. One that couldn't be run, that
         // fails as it did before the run began, or whose failure can't be told from one that was there, is the person's.
         var newlyFailed = failed != null && results.Count > 0 && results.All(e => e != null) && results.Any(e => e!.Outcome == CheckOutcome.Failed);
-        return (failed, findings, newlyFailed || findings.Count > 0);
+        var application = EngineeringApplications.Current(run);
+        var repair = failed != null && application is { Repair: true } && results.All(e => e?.Outcome == CheckOutcome.Passed)
+            && EngineeringApplications.Fits(run, application, application.Target);
+        return (failed, findings, newlyFailed || findings.Count > 0 || repair);
     }
 
     /// <summary>
@@ -1185,7 +1200,9 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         var accepted = new List<string>();
         // Each whole, however long: whoever mends it is sent a short brief that says so, and reads the whole a page at a
         // time (engineering_brief). What matters most in a finding may well be said last.
-        if (wrong.Checks != null) accepted.Add("The checks LlamaTree runs pass. Now: " + wrong.Checks.Note);
+        if (wrong.Checks != null) accepted.Add(EngineeringApplications.Current(run) is { Repair: true } app
+            ? "Keep the approved application scenarios unchanged. Correct the reproduced failures. " + app.Why
+            : "The checks LlamaTree runs pass. Now: " + wrong.Checks.Note);
         if (isolated != null) accepted.AddRange(EngineeringIsolation.Brief(run, isolated));
         foreach (var review in wrong.Findings)
             accepted.Add($"What {run.Role(run.Attempt(review.CurrentAttemptId)?.RoleId ?? "")?.Title ?? "the reviewer"} found is dealt with: {run.Attempt(review.CurrentAttemptId)?.Summary}");
@@ -1542,7 +1559,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         TakeBackCombined(run, null, "The result was checked against your branch again, so what this review was given is no longer what would land.");
         run.Landings.Add(new EngineeringLanding
         {
-            Id = c.LandingId, State = EngineeringLanding.Pending, PlanRevision = run.PlanRevision, Profiles = Profiles(run), Result = candidate, Tip = c.Tip, Branch = c.Branch, At = now,
+            Id = c.LandingId, State = EngineeringLanding.Pending, ApplicationBinding = EngineeringApplications.Binding(run), PlanRevision = run.PlanRevision, Profiles = Profiles(run), Result = candidate, Tip = c.Tip, Branch = c.Branch, At = now,
             Note = "This check against your branch has begun, and hasn't come to anything yet.",
         });
         if (run.Landings.Count > 20) run.Landings.RemoveRange(0, run.Landings.Count - 20);
@@ -1569,7 +1586,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             return new EngineeringResult();
         }
         if (Status(run) is not (RunStatus.Verified or RunStatus.AcceptedWithException) || run.CandidateTask()?.OutputCommit is not { } candidate) return No("no_result", "This run has no result to take.");
-        if (candidate != begun.Result || c.Landing.Result != begun.Result || begun.PlanRevision != run.PlanRevision || !Profiles(run).SequenceEqual(begun.Profiles))
+        if (begun.ApplicationBinding != EngineeringApplications.Binding(run) || candidate != begun.Result || c.Landing.Result != begun.Result || begun.PlanRevision != run.PlanRevision || !Profiles(run).SequenceEqual(begun.Profiles))
             return No(StaleLanding, "The run's result, its plan or its checks changed while that was being prepared, so what was prepared isn't kept.");
         // What it says must be what it brings. Its results are this run's, made for what would land, of the very commit
         // and files it offers; and one that says the combination passed brings a pass of each of the run's sets of checks
@@ -1580,6 +1597,11 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             return No(ForeignEvidence, $"A result that came with that check against the branch ({(foreign.EvidenceId.Length > 0 ? foreign.EvidenceId : "without an id")}) wasn't made for it: {Foreign(run, foreign, CheckPurpose.Landing, go, c.Landing.Tree)} Nothing was kept.");
         if (c.Evidence.Any(e => e.PlanRevision != run.PlanRevision || (c.Landing.Commit != null && e.CandidateCommit != c.Landing.Commit)))
             return No(ForeignEvidence, "A result that came with that check against the branch is of another commit or plan than it offers, so nothing was kept.");
+        c.Landing.ApplicationBinding = begun.ApplicationBinding;
+        if (c.Landing.Application is { } app && !EngineeringApplications.Fits(run, app, EngineeringApplications.LandingTarget(run, c.Landing)))
+            return No(ForeignEvidence, "This application result is not for that combination, target, or approval.");
+        if (c.Landing.Outcome is LandingOutcome.Passed or LandingOutcome.AsItIs && EngineeringApplications.Withheld(run, c.Landing) is { } why)
+            return No(UnsupportedLanding, why);
         if (c.Landing.Outcome == LandingOutcome.Passed)
         {
             var unshown = c.Landing.Commit == null || c.Landing.Tree == null || c.Landing.Commit == c.Landing.Result ? "it offers no combined commit with its files"
@@ -1601,6 +1623,7 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             var decision = ResultDecision.Of(run);
             (c.Landing.Reviews, c.Landing.Checks, c.Landing.Label, c.Landing.Reviewed) = (decision.Reviews, decision.Checks, decision.Label, decision.Reviews is ReviewFact.Clean or ReviewFact.Waived);
         }
+        if (c.Landing.Application != null) run.Applications!.Results.Add(c.Landing.Application);
         foreach (var e in c.Evidence) e.AttemptId = go;
         run.Evidence.AddRange(c.Evidence);
         if (c.Goes != null) run.CheckGoes.AddRange(c.Goes);
@@ -1807,6 +1830,19 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
 
     private static EngineeringResult Reopened(EngineeringRun run, DateTime now)
     {
+        if (run.Applications is { } history)
+        {
+            for (var i = 0; i < history.Goes.Count; ++i)
+            {
+                if (history.Goes[i] is not { End: null } go) continue;
+                history.Goes[i] = go with { End = Facts.AppFact.Cancelled };
+                if (go.Target.Purpose != CheckPurpose.Candidate || run.Attempt(go.Target.AttemptId) is not { Status: AttemptStatus.Running } a ||
+                    run.TaskOf(a.TaskId) is not { Kind: TaskKind.Verification } t || t.CurrentAttemptId != a.AttemptId) continue;
+                Interrupted(run, new Interrupt(a.AttemptId, "LlamaTree closed during application verification. Check the candidate again."));
+                foreach (var op in run.Operations.Where(o => o.AttemptId == a.AttemptId && o.Kind == EngineeringOperation.Verify))
+                    op.State = EngineeringOperation.Done;
+            }
+        }
         // A go at landing that was out when LlamaTree closed came to nothing, and says so before anything is offered:
         // whoever was preparing it is gone, and what it would have come to is late if it ever arrives.
         foreach (var l in run.Landings.Where(l => l.State == EngineeringLanding.Pending))

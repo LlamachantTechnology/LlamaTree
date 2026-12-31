@@ -358,6 +358,7 @@ internal static partial class EngineeringBoard
         // would be taken, as they are now (a new version may have been given since it was checked), leave nothing to
         // take, unless the person accepted that very failure as it is.
         withheld ??= EngineeringBehaviour.Unheld(run, latest);
+        withheld ??= EngineeringApplications.Withheld(run, latest);
         // Kept as done isn't enough where the branch can be looked at: it is the one to take once it was prepared, or
         // seen to hold for the branch as it is, since LlamaTree started.
         var current = withheld == null && latest is { Takeable: true } && (sight == null || sight.Current == latest.Id);
@@ -499,6 +500,7 @@ internal static partial class EngineeringBoard
             {
                 // Null with "withheld" saying why: nothing is offered then, and what was shown before is not left standing.
                 // The one command there is (LandingOffer.Commit): the result's own before any check against the branch, what the latest check came to after.
+                ["applicationKey"] = offer.Command != null && EngineeringApplications.Configured(run) ? EngineeringApplications.TakeKey(run, offer.Latest) : null,
                 ["command"] = offer.Command, ["confirm"] = offer.Confirm, ["withheld"] = offer.Withheld, ["combined"] = offer.Combined,
                 ["tree"] = result.Tree, ["takes"] = offer.Commit, ["takesTree"] = offer.Tree, ["accepted"] = new JsonArray([.. result.Accepted.Select(a => (JsonNode)a)]),
                 ["landing"] = Latest(offer), ["earlier"] = EarlierGoes(offer),
@@ -1104,6 +1106,6 @@ internal static partial class EngineeringBoard
         // What the checks use that two goes can't use at once, each by a name of the person's.
         var shared = Text(msg, "shared").Split([',', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(n => n.Trim()).Where(n => n.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         if (shared.Count > 8 || shared.Any(n => n.Length > 80)) throw new ArgumentException("Name up to 8 things the checks can't share, each in up to 80 characters.");
-        return new EngineeringStart(goal, roles, [new CheckProfile { Id = "checks", Name = "Checks", Steps = steps, Resources = shared }], limits, constraints, choose, EngineeringBehaviour.Read(msg));
+        return new EngineeringStart(goal, roles, [new CheckProfile { Id = "checks", Name = "Checks", Steps = steps, Resources = shared }], limits, constraints, choose, EngineeringBehaviour.Read(msg), Applications: ApplicationStart.Read(msg));
     }
 }

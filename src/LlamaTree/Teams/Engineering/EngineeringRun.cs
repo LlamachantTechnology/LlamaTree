@@ -1,4 +1,5 @@
 using System.Text.Json;
+using LlamaTree.Teams.Engineering.ApplicationTests;
 
 namespace LlamaTree.Teams.Engineering;
 
@@ -956,6 +957,8 @@ internal sealed class EngineeringRun
     /// (Format 4, like the fields above; the part has a version of its own, <see cref="RunReferences.CurrentVersion"/>.)
     /// </summary>
     public RunReferences? References { get; set; }
+    public ApplicationHistory? Applications { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore] public ApplicationChecks? ApplicationChecks { get; set; }
 
     /// <summary>What an answer to <paramref name="actor"/>'s request <paramref name="requestId"/> is kept under.</summary>
     public static string ReceiptKey(string actor, string requestId) => actor + "|" + requestId;
@@ -981,5 +984,10 @@ internal sealed class EngineeringRun
     public EngineeringAttempt? ActiveOf(string workerId) => Attempts.FirstOrDefault(a => a.WorkerId == workerId && AttemptStatus.Active(a.Status));
 
     /// <summary>A copy to try a change on: the run itself is only replaced once the change is whole.</summary>
-    public EngineeringRun Copy() => JsonSerializer.Deserialize<EngineeringRun>(JsonSerializer.Serialize(this, Json), Json)!;
+    public EngineeringRun Copy()
+    {
+        var copy = JsonSerializer.Deserialize<EngineeringRun>(JsonSerializer.Serialize(this, Json), Json)!;
+        copy.ApplicationChecks = ApplicationChecks;
+        return copy;
+    }
 }

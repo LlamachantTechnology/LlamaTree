@@ -595,6 +595,7 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
                 }
             }
             foreach (var tried in result.Checks) Saw(tried);
+            if (run.ApplicationChecks is { } apps) await apps.PreflightAsync(run, stop);
             if (BeforeBaselineKept is { } hold) await hold(result).WaitAsync(stop);
             // Kept in the run before anything is held against it. A save that fails is tried a few times, then said.
             for (var again = 0; ; again++)
@@ -1345,7 +1346,8 @@ internal sealed class EngineeringDispatch(EngineeringCoordinator coordinator, IW
             }
             // The person's examples, applied to this very candidate in a copy of its own: what the checks are held to besides.
             var applied = await AppliedAsync(attempt.InputCommits[0], stop.Token);
-            return new RecordChecks(attempt.AttemptId, evidence, asked.Goes, applied);
+            var application = now.ApplicationChecks == null ? null : await now.ApplicationChecks.CandidateAsync(now, attempt, evidence, stop.Token);
+            return new RecordChecks(attempt.AttemptId, evidence, asked.Goes, applied, application);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {

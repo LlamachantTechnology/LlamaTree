@@ -50,6 +50,8 @@ internal sealed class EngineeringLanding
     /// <summary>The run's result this was prepared for, and its tree: what the reviews were of.</summary>
     public string? Result { get; set; }
     public string? ResultTree { get; set; }
+    public string? ApplicationBinding { get; set; }
+    public ApplicationAssessment? Application { get; set; }
     /// <summary>The tree of the branch as it was: what a failure of the combination is compared with.</summary>
     public string? TipTree { get; set; }
     /// <summary>
@@ -272,8 +274,9 @@ internal static class EngineeringLandings
         EngineeringRun run, string candidate, Func<Task<(string? Tip, string? Branch)>> target, CheckRunner checks, string id, DateTime now, CancellationToken ct = default, Func<Task>? checkedOnce = null,
         LandingWords? words = null)
     {
+        using var scope = CheckRunner.ForLanding();
         words ??= LandingWords.Folder;
-        var landing = new EngineeringLanding { Id = id, At = now };
+        var landing = new EngineeringLanding { Id = id, At = now, ApplicationBinding = EngineeringApplications.Binding(run) };
         var evidence = new List<EngineeringEvidence>();
         (EngineeringLanding, List<EngineeringEvidence>) As(string outcome, string note)
         {
@@ -288,6 +291,7 @@ internal static class EngineeringLandings
 
         (landing.Result, landing.ResultTree) = (candidate, await TreeAsync(candidate));
     again:
+        landing.Application = null;
         // Nothing of an earlier round, made against the branch as it was then, is left to be taken for this one's.
         evidence.Clear();
         landing.Compared.Clear();
@@ -325,6 +329,16 @@ internal static class EngineeringLandings
                 (landing.Reviews, landing.Checks, landing.Label) = (decision.Reviews, decision.Checks, decision.Label);
                 landing.Reviewed = decision.Reviews is ReviewFact.Clean or ReviewFact.Waived;
             }
+            if (run.ApplicationChecks is { } original && tip != run.BaseCommit)
+            {
+                landing.Application = await original.LandingAsync(run, landing, run.Evidence.Where(e => decision.Evidence.Contains(e.EvidenceId)).ToList(), ct);
+                if (await WhereAsync() != (tip, branch))
+                {
+                    if (++landing.MovedAgain <= 2) goto again;
+                    return As(LandingOutcome.Unknown, words.KeptMoving);
+                }
+                if (!landing.Application.Passed) return As(LandingOutcome.NotPassed, landing.Application.Why);
+            }
             return As(LandingOutcome.AsItIs, words.Unchanged(decision.Commit == candidate ? decision : null));
         }
 
@@ -354,6 +368,8 @@ internal static class EngineeringLandings
             (landing.Behaviour, landing.BehaviourWhy) = (shown.State, shown.Why);
             foreach (var e in evidence) EngineeringBehaviour.Fail(run, e, shown);
         }
+        if (run.ApplicationChecks is { } apps)
+            landing.Application = await apps.LandingAsync(run, landing, evidence, ct);
         if (checkedOnce != null) await checkedOnce();   // for a test to move the branch at this very moment
         // What was checked is offered only for the branch it was checked against: if that moved meanwhile, begin again.
         var (still, on) = await WhereAsync();
@@ -371,6 +387,7 @@ internal static class EngineeringLandings
             : evidence.Any(e => e.Outcome is CheckOutcome.Failed or CheckOutcome.ExistingFailure or CheckOutcome.UnclassifiedFailure) ? CheckFact.Failed
             : bad != null ? CheckFact.Inconclusive : CheckFact.Passed;
         return evidence.Count == 0 ? As(LandingOutcome.NotPassed, words.NoChecks)
+            : landing.Application is { Passed: false } app ? As(LandingOutcome.NotPassed, app.Why)
             : bad == null ? As(LandingOutcome.Passed, words.Combined(landing))
             : As(LandingOutcome.NotPassed, words.NotPassed(tip[..10], bad.Note));
     }
