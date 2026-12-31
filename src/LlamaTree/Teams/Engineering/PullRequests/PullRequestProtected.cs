@@ -139,7 +139,13 @@ internal sealed record ProjectProtected
 /// and "CODEOWNERS" outside the places a host reads it (the top, "docs", ".github", ".gitlab"). ".gitattributes" is
 /// never changed at any depth, since git reads it at any depth. And on purpose at any depth, changed only where
 /// named: "package.json", "global.json", "tasks.py", "conftest.py", "setup.py" and the other names of
-/// <see cref="BuildNames"/>, which a tool reads from whatever folder it is started in. A list of Python requirements or constraints is the
+/// <see cref="BuildNames"/>, which a tool reads from whatever folder it is started in. What an agent that writes in the
+/// repository reads as its instructions ("CLAUDE.md", "AGENTS.md", "GEMINI.md", ".cursorrules", ".cursor", ".codex",
+/// ".aider.conf.yml", ".windsurfrules", ".clinerules") and what a program is started with on a person's machine
+/// (".env", ".env." and anything) are never changed at any depth: an agent that repairs something reads the nested
+/// ones too. "renovate.json" and ".renovaterc" with any ending are changed only where named at the top, and are
+/// CI's under ".github". On purpose ordinary: a script (".ps1", ".sh", ".bat", ".cmd") outside the top and the
+/// folders of scripts ("src/build.ps1"); a project that wants more names it as changed only where named. A list of Python requirements or constraints is the
 /// word, then nothing or one of "-", "_" or "." and anything, then ".txt" or ".in": "requirements-reader.txt" can't
 /// be told from "requirements-dev.txt" and is named-only too; and any ".txt" directly in a folder named
 /// "requirements". "Jenkinsfile-" and anything can't be told from a pipeline by another name and is named-only.
@@ -157,7 +163,7 @@ internal static class PullRequestProtected
     public static readonly IReadOnlyList<string> CiFolders =
     [
         ".github", ".gitlab", ".circleci", ".buildkite", ".teamcity", ".woodpecker", ".azure-pipelines", ".gitea", ".forgejo", ".husky",
-        ".jenkins", ".drone", ".githooks", ".lefthook", ".devcontainer", ".claude", ".cursor",
+        ".jenkins", ".drone", ".githooks", ".lefthook", ".devcontainer", ".claude", ".cursor", ".codex", ".clinerules",
     ];
 
     /// <summary>A folder, or two folders one in the other, at the top of the repository only: everything under it is a pipeline's. Deeper, a folder of that name is a folder like any other ("src/azure-pipelines/readme.txt").</summary>
@@ -175,10 +181,15 @@ internal static class PullRequestProtected
         ".gitattributes", ".gitmodules", ".lfsconfig",
         // What a tool on a person's machine reads and runs by itself when the folder is entered or opened.
         ".envrc", ".mise.toml", ".mcp.json",
+        // What an agent that writes in the repository reads as its instructions, from whatever folder it works in.
+        "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".cursorrules", ".aider.conf.yml", ".windsurfrules", ".clinerules",
     ];
 
     /// <summary>A file of one of these names at the top of the repository only: deeper it is a file like any other ("tools/mise.toml").</summary>
     public static readonly IReadOnlyList<string> CiTopNames = ["mise.toml"];
+
+    /// <summary>A file whose name is one of these, or one of these, a "." and anything, in whatever folder: what a program is started with on a person's machine, and may hold what nobody else is to read (".env", ".env.local", ".env.production").</summary>
+    public static readonly IReadOnlyList<string> CiDotted = [".env"];
 
     /// <summary>Who owns what: the name, at the top of the repository or directly in one of the folders at the top, which is where a host reads it (and under ".github" or ".gitlab", which are CI's folders whole). Anywhere else it is a file like any other.</summary>
     public static readonly (string Name, IReadOnlyList<string> Folders) CiOwners = ("CODEOWNERS", ["docs"]);
@@ -259,6 +270,9 @@ internal static class PullRequestProtected
 
     /// <summary>A path that is one of these or ends with "/" and one of these.</summary>
     public static readonly IReadOnlyList<string> BuildPaths = [".config/dotnet-tools.json", "docs/conf.py", "gradle/wrapper/gradle-wrapper.properties"];
+
+    /// <summary>What dependencies are updated by, at the top of the repository only (under ".github" it is CI's, with the folder): a file of one of the names, or one whose name is the beginning or the beginning, a "." and anything ("renovate.json", ".renovaterc", ".renovaterc.json5"). Deeper it is a file like any other.</summary>
+    public static readonly (IReadOnlyList<string> Names, string Beginning) BuildTop = (["renovate.json", "renovate.json5"], ".renovaterc");
 
     /// <summary>A folder of one of these names, at any depth: everything under it is a build tool's own settings.</summary>
     public static readonly IReadOnlyList<string> BuildFolders = [".mvn", ".cargo"];
@@ -425,6 +439,7 @@ internal static class PullRequestProtected
             || CiTopFolders.Any(folder => path.StartsWith(folder + "/", Any))
             || Has(CiNames, name)
             || top && Has(CiTopNames, name)
+            || CiDotted.Any(b => IsOrDotted(name, b))
             || name.Equals(CiOwners.Name, Any) && (top || parts.Length == 2 && Has(CiOwners.Folders, parts[0]))
             || At(CiPaths, path)
             || CiBeginnings.Any(b => IsOrDotted(name, b)) && (top || !SourceEndings.Any(e => name.EndsWith(e, Any)))
@@ -465,6 +480,7 @@ internal static class PullRequestProtected
             || Worded(name, BuildTypeScript.Beginning, BuildTypeScript.Ending, ".")
             || BuildEndings.Any(e => name.EndsWith(e, Any))
             || At(BuildPaths, path)
+            || parts.Length == 1 && (Has(BuildTop.Names, name) || IsOrDotted(name, BuildTop.Beginning))
             || parts[..^1].Any(folder => Has(BuildFolders, folder))
             || ScriptEndings.Any(e => name.EndsWith(e, Any)) && (parts.Length == 1 || scripts)
             || ScriptFolderEndings.Any(e => name.EndsWith(e, Any)) && near;
