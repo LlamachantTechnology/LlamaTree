@@ -584,7 +584,7 @@ internal static partial class PullRequestCombinations
     /// Every byte of it is read from a store that holds only what was held to its id
     /// (<see cref="PullRequestHeads.TrueStore"/>): no other copy of a file than the one that was hashed is shown.
     /// </remarks>
-    private static async Task<string?> DiffAsync(PullRequestHeadsOptions options, string repo, string empty, string from, string to, CancellationToken ct)
+    internal static async Task<string?> DiffAsync(PullRequestHeadsOptions options, string repo, string empty, string from, string to, CancellationToken ct, bool patch = false)
     {
         string[] how = ["--no-commit-id", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--no-renames"];
         // Shown from the bytes that were held to their ids: the two commits and every folder and file in which they differ are brought into a store that holds nothing else, and git is asked there.
@@ -594,8 +594,11 @@ internal static partial class PullRequestCombinations
         if ((await store.TakeAsync(options, repo, [from, to], ct)).Objects is not { } ends || PullRequestHeads.Header(ends[from]) is not { } was || PullRequestHeads.Header(ends[to]) is not { } now
             || await BringDifferenceAsync(options, repo, store, was.Tree, now.Tree, files: true, ct) != null) return null;
         Task<GitResult> Git(PullRequestHeadsOptions with, string _, IEnumerable<string> args, CancellationToken at, int? max = null) => store.GitAsync(with, args, at, max);
-        if (await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "-r", "-p", "--full-index", .. how, GitService.PlainSubmoduleDiff, from, to, "--"], ct, max: 4 << 20) is not { Ok: true, Truncated: false } diff) return null;
+        if (await Git(options, repo, ["--attr-source=" + empty, "diff-tree", "-r", "-p", "--full-index", .. patch ? new[] { "--binary" } : Array.Empty<string>(), .. how, GitService.PlainSubmoduleDiff, from, to, "--"], ct, max: 4 << 20) is not { Ok: true, Truncated: false } diff) return null;
         // Where a change is, by its numbers alone, and every object by its whole id: neither is left to a setting (Numbered).
+        // The complete local patch must also show binary changes. Never approve
+        // a lossy conversion of file contents or a shortened preview.
+        if (patch) return Encoding.UTF8.GetBytes(diff.Text).AsSpan().SequenceEqual(diff.Output) ? diff.Text : null;
         var text = Visible(Numbered(options.DiffSeen?.Invoke(diff.Text) ?? diff.Text));
         var said = text.Split('\n').Count(line => line.StartsWith("Binary files ", StringComparison.Ordinal));
         if (said == 0) return text;

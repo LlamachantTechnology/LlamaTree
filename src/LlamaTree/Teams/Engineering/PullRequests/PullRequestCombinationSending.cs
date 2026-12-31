@@ -83,6 +83,32 @@ internal sealed class PushCommand : IDisposable
 /// </summary>
 internal sealed class MaySend
 {
+    // A new feature branch has no H or pull number. Its reviewed candidate
+    // must descend from B. The empty lease expects the ref to be absent.
+    internal static async Task<MaySend> NewBranchAsync(PullRequestHeadsOptions options, string repo,
+        string remote, PrBinding binding, string runId, string candidate, IReadOnlyList<string> scope,
+        CandidateTerms? terms, CancellationToken ct)
+    {
+        var link = binding.Link;
+        if (link.Problem != null || link.Number != null || link.RunId != runId ||
+            link.HeadRepositoryId != link.BaseRepositoryId || binding.Fork || link.HeadRef == link.BaseRef ||
+            !link.HeadRef.StartsWith("refs/heads/", StringComparison.Ordinal) || PullRequestRefs.RefProblem(link.HeadRef) != null ||
+            !link.BaseRef.StartsWith("refs/heads/", StringComparison.Ordinal) || PullRequestRefs.RefProblem(link.BaseRef) != null ||
+            !PullRequestRefs.Run(runId) || candidate == binding.Base)
+            throw new ArgumentException("Name one new feature branch in the reviewed repository.");
+        var (push, why) = await PullRequestHeads.PushTargetAsync(options, repo, remote, binding, ct);
+        if (push == null) throw new ArgumentException(why);
+        async Task<string?> Still(CancellationToken at)
+        {
+            var gate = await PullRequestHeads.GateAsync(options, repo, "publish a new branch");
+            if (gate.Status != null) return gate.Why ?? "The repository is no longer trusted.";
+            var (problem, chain) = await PullRequestCombinations.HistoryAsync(options, repo, runId, binding.Base, candidate, terms, at);
+            return problem ?? await PullRequestCombinations.ScopeProblemAsync(options, repo, chain, scope, at);
+        }
+        if (await Still(ct) is { } problem) throw new ArgumentException(problem);
+        return new MaySend(candidate, link.HeadRef, "", remote, push, binding, runId, options, Still);
+    }
+
     private readonly TimeProvider time;
     private readonly long made;
     private readonly PushTarget target;

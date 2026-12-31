@@ -106,6 +106,15 @@ public sealed class EngineeringGitHubRepairTests : IDisposable
         if (at == crash) throw new IOException("power lost at " + at);
     });
 
+    private sealed class PublishReading(PrCheckout f) : IPublicationHost
+    {
+        public Task<PublicationReading> ReadAsync(PrLink link, CancellationToken ct) =>
+            Task.FromResult(new PublicationReading(link, "up/repo", "me", "first", f.H1, f.B0, true, false, true,
+                [new(link, f.H1, f.B0, false, "writer", null)], [], null, f.Clock.GetUtcNow(), null));
+        public Task<HostDelivery> CreateDraftAsync(PrLink link, DraftText text, CancellationToken ct) =>
+            throw new InvalidOperationException();
+    }
+
     private Task<RepairReading> Latest() => Task.FromResult(reading);
 
     [Theory]
@@ -384,8 +393,24 @@ public sealed class EngineeringGitHubRepairTests : IDisposable
         Assert.Equal(ReviewFact.Clean, report.Review);
         Assert.Equal(RepairOutcome.Repaired, Assert.Single(report.Findings).Outcome);
         Assert.Equal(RepairOutcome.Repaired, Assert.Single(runs.Of("run1")!.Run.References!.Children).Outcome);
+        var prior = reading;
         reading = reading with { Snapshot = reading.Snapshot with { Base = f.Local } };
         Assert.False((await repairs.AssessAsync(child.RunId, Latest)).Ready);
+        f.Untouched(before);
+
+        // G7 publishes only a child that still inherits the same parent requirements.
+        var link = prior.Link;
+        var pins = LinkedRepairs.ChildPins(order);
+        Ok(Set(journal, link, WatchState.Watching, PrPolicy.PublishRepairs, clock: TimeProvider.System));
+        var combination = await PullRequestCombinations.PrepareAsync(heads, f.Owner, child.RunId, "publication", pins, candidate);
+        var target = new PublicationTarget(f.Binding() with { Link = link }, "origin", ["b.txt"], pins, combination);
+        var parent = runs.Of("run1")!.Run;
+        var publication = new PublicationService(runs.Store, f.Options, () => coordinator.Run, target,
+            new PublishReading(f), parent: _ => parent);
+        var preview = await publication.PreviewAsync(ActionOperation.Push, "publish1");
+        Assert.Equal(candidate, preview.Intent.Commit);
+        parent.Checks.Clear();
+        await Assert.ThrowsAsync<ArgumentException>(() => publication.PreviewAsync(ActionOperation.Push, "publish2"));
         f.Untouched(before);
     }
 
