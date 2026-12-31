@@ -447,7 +447,19 @@ internal sealed class GitHubClient(HttpMessageHandler handler, IGitCredentials c
                 }
                 // A 403 with no word of a limit in its headers. GitHub sends one for a credential that may not read this, and also for
                 // asking too fast (its secondary limits) when it leaves the headers out. Only its text differs, and that is not taken as fact.
-                return Ended(GitHubStatus.Forbidden, "GitHub refused this (403) and its headers don't say why: the credential may lack the permission, or GitHub was asked too fast.");
+                // Whether its message names a limit is looked at for one thing: whether asking again later can help. Nothing of the message is kept.
+                var saysLimit = false;
+                try
+                {
+                    if (response.Content.Headers.ContentLength is null or <= 65536 && await BodyAsync(response, both.Token) is { Length: <= 65536 } refusal)
+                    {
+                        using var doc = JsonDocument.Parse(refusal, new JsonDocumentOptions { MaxDepth = 8 });
+                        if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("message", out var message) && message.ValueKind == JsonValueKind.String && message.GetString() is { } words)
+                            saysLimit = words.Contains("rate limit", StringComparison.OrdinalIgnoreCase) || words.Contains("abuse", StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+                catch (JsonException) { }
+                return Ended(GitHubStatus.Forbidden, "GitHub refused this (403) and its headers don't say why: the credential may lack the permission, or GitHub was asked too fast.") with { SaysLimit = saysLimit };
             }
             if (code is 404 or 410) return Ended(GitHubStatus.NotFound, "GitHub answered that there is no such thing. It answers the same for what the credential may not see.");
             if (code >= 500) return Ended(GitHubStatus.ServerError, "GitHub answered that it failed.");

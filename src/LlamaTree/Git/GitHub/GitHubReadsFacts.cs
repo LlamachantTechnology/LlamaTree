@@ -242,12 +242,15 @@ internal sealed record GitHubReview(string Id, GitHubAuthor Author, string State
 /// <para>
 /// Which interface gives what. The REST API, from which reviews, comments on lines and comments of the conversation are read, says
 /// neither who last edited a comment nor whether it is minimised: of what is read from it alone the answer is <see cref="NotGiven"/>.
-/// GitHub's GraphQL API says both of the comments of a review thread (<c>editor</c>, <c>lastEditedAt</c>, <c>isMinimized</c>,
-/// <c>minimizedReason</c>), so a comment on a line has <see cref="Yes"/> or <see cref="No"/> when the thread it is in was read with
-/// it, and <see cref="Unknown"/> when the threads were asked for and this comment was not among what came (the threads were cut
-/// short, refused or answered with errors), or the answer left the thing out, or the editor is of a kind with no number (neither a
-/// user nor a bot), or the comment's author is not known. Where the threads are not asked for at all (turned off, or no credential:
-/// GraphQL answers only to someone signed in) it is <see cref="NotGiven"/>.
+/// GitHub's GraphQL API says both (<c>editor</c>, <c>lastEditedAt</c>, <c>isMinimized</c>, <c>minimizedReason</c>): of the comments
+/// of a review thread with the thread, and of the comments of the conversation and of the reviews in a question each
+/// (<see cref="GitHubClient.ConversationFactsQuery"/>, <see cref="GitHubClient.ReviewFactsQuery"/>), asked after the REST API has
+/// been read for them, out of that source's own bytes, as many pages as of any list, and costing that reading nothing when it
+/// fails. So each of the three has <see cref="Yes"/> or <see cref="No"/> when the question was answered for it, and
+/// <see cref="Unknown"/> when the question was asked, or could have been, and this one was not among what came (cut short,
+/// refused, answered with errors, a limit of the reading), or the answer left the thing out, or the editor is of a kind with no
+/// number (neither a user nor a bot), or the author is not known. Where GraphQL is not asked at all (turned off, or no
+/// credential: it answers only to someone signed in) it is <see cref="NotGiven"/>.
 /// </para>
 /// <para>
 /// For whoever goes by it: a comment that is <see cref="Yes"/> on either is not its author's request as it stands; <see cref="Unknown"/>
@@ -255,8 +258,13 @@ internal sealed record GitHubReview(string Id, GitHubAuthor Author, string State
 /// not held against the comment. <c>author_association</c> and <c>performed_via_github_app</c> are not read: whom to trust is told
 /// by an account's number alone (<see cref="GitHubAuthor.Id"/>), which neither of them is.
 /// </para>
-/// UNVERIFIED: the GraphQL fields named above, that <c>editor</c> is null with <c>lastEditedAt</c> null for a comment never edited,
-/// and that a user and a bot give <c>databaseId</c> there, the same number the REST API gives as the account's <c>id</c>.
+/// UNVERIFIED: the GraphQL fields named above on a comment of a thread, a comment of the conversation and a review; that
+/// <c>editor</c> is null with <c>lastEditedAt</c> null for a comment never edited; and that a user and a bot give
+/// <c>databaseId</c> there, the same number the REST API gives as the account's <c>id</c>. A wrong name makes the whole question
+/// fail. So when GitHub answers that it knows no such field, naming one of these, the threads are asked for once more without
+/// them (<see cref="GitHubClient.ReviewThreadsPlainQuery"/>) and are read all the same, the facts then <see cref="Unknown"/>.
+/// UNVERIFIED too: how GitHub says that (an error whose <c>extensions.code</c> is "undefinedField" with <c>fieldName</c>, or
+/// whose message says the field "doesn't exist on type").
 /// </summary>
 internal static class GitHubMark
 {

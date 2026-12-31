@@ -881,23 +881,22 @@ internal sealed class PullRequestWatch(PrLink link, IPullRequestIdentity identit
     private const string NotAsked = "notAsked";
 
     /// <summary>
-    /// The journal as it is read now, in the words a renewal would answer with: <see cref="NotAsked"/> when the watch stands in it as
-    /// it did (or the journal was busy, or could not be read just now, which says nothing), else why a reading for it ends.
+    /// The journal as it stands now, in the words a renewal would answer with: <see cref="NotAsked"/> when the watch stands in it as
+    /// it did (or the journal was busy, or could not be read just now, which says nothing), else why a reading for it ends. Asked
+    /// before each request between two renewals, so it is the journal's own cheap look (<see cref="EngineeringJournal.MayRead"/>):
+    /// nothing is written, and the file is read only when it changed.
     /// </summary>
     private string Looked()
     {
         try
         {
-            var view = Owner!.Journal.Read();
-            if (view.Problem == JournalCode.Busy) return NotAsked;
-            if (view.Problem != null) return Broken(view.Problem) ? view.Problem : NotAsked;
-            return view.State.Watch(Link.Fingerprint) switch
+            var answer = Owner!.Journal.MayRead(Link.Fingerprint);
+            return answer.Ok ? NotAsked : answer.Code switch
             {
-                null => view.State.WatchForgotten(Link.Fingerprint) ? JournalCode.ForgottenByPerson : JournalCode.Unknown,
-                { State: WatchState.Watching } => NotAsked,
-                { State: WatchState.Paused, By: ReferenceActor.Person } => JournalCode.PausedByPerson,
-                { State: WatchState.Stopped, By: ReferenceActor.Person } => JournalCode.StoppedByPerson,
-                _ => JournalCode.PersonOnly,
+                JournalCode.PausedByPerson or JournalCode.StoppedByPerson or JournalCode.ForgottenByPerson or JournalCode.PersonOnly or JournalCode.Unknown => answer.Code,
+                // Stopped or paused by LlamaTree itself: not for this reading to go on through, and only the person sets it going.
+                JournalCode.NotWatching => JournalCode.PersonOnly,
+                var code => Broken(code) ? code! : NotAsked,
             };
         }
         catch (JournalUnavailableException) { return JournalCode.Unavailable; }
