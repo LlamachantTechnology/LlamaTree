@@ -77,6 +77,8 @@ internal static partial class PlanValidator
                 else errors.Add($"{name}: the write scope \"{Shown(raw)}\" {why}.");
             if (own.Count > MaxScopes) errors.Add($"{name} has {own.Count} write scopes; a task has up to {MaxScopes}.");
             // Kept as written, each once: what a task may change is said by exact Git paths, and src/ is not Src/.
+            if (run.Repair is { } repair && (own.Count == 0 || own.Any(path => !repair.Intent.Scope.Contains(path))))
+                errors.Add($"{name} must name only the exact files approved for this repair.");
             scopes.Add(own.Distinct(StringComparer.Ordinal).ToList());
         }
 

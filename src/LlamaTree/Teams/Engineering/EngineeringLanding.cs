@@ -50,6 +50,7 @@ internal sealed class EngineeringLanding
     /// <summary>The run's result this was prepared for, and its tree: what the reviews were of.</summary>
     public string? Result { get; set; }
     public string? ResultTree { get; set; }
+    public string? RepairRequest { get; set; }
     public string? ApplicationBinding { get; set; }
     public ApplicationAssessment? Application { get; set; }
     /// <summary>The tree of the branch as it was: what a failure of the combination is compared with.</summary>

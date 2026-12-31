@@ -85,6 +85,20 @@ internal sealed class ApplicationChecks
         run.ApplicationChecks = this;
     }
 
+    // Transfer the approved definitions, including withheld ones, inside the host. A new run
+    // gets its own approvals and invocation identities. No prior observation travels with it.
+    internal ApplicationStart ForRepair(EngineeringRun parent) => new([.. Read(parent, Trusted()).Select(p =>
+        new ApplicationDefinition((p.Spec with { Authority = null, Version = 1 }).ToJson().ToJsonString(),
+            parent.Applications!.New.Contains(p.Identity), AppCollection.Of(p.Spec.Id) == AppCollection.Withheld))]);
+
+    internal bool SameRequirements(EngineeringRun parent, ApplicationChecks other, EngineeringRun child)
+    {
+        static IEnumerable<(string, string, bool)> Requirements(ApplicationChecks checks, EngineeringRun run) =>
+            checks.Read(run, checks.Trusted()).OrderBy(p => p.Spec.Id, StringComparer.Ordinal)
+                .Select(p => ((p.Spec with { Version = 1 }).Digest, p.Environment, run.Applications!.New.Contains(p.Identity)));
+        return Requirements(this, parent).SequenceEqual(Requirements(other, child));
+    }
+
     private List<AppPinned> Read(EngineeringRun run, AppTrusted trusted)
     {
         var reader = AppActor.ByHost(run, "verification");

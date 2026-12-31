@@ -957,6 +957,7 @@ internal sealed class EngineeringRun
     /// (Format 4, like the fields above; the part has a version of its own, <see cref="RunReferences.CurrentVersion"/>.)
     /// </summary>
     public RunReferences? References { get; set; }
+    public PullRequests.RepairOrder? Repair { get; set; }
     public ApplicationHistory? Applications { get; set; }
     [System.Text.Json.Serialization.JsonIgnore] public ApplicationChecks? ApplicationChecks { get; set; }
 

@@ -118,6 +118,7 @@ internal sealed class ChildRef
     public string Head { get; set; } = "";
     /// <summary>What was reserved for it, in one order. Each belongs to this child and no other.</summary>
     public List<string> Reservations { get; set; } = [];
+    public RepairAllowance? Allowance { get; set; }
     /// <summary>Which go at the incident, from 1.</summary>
     public int Go { get; set; } = 1;
     /// <summary>A <see cref="RepairOutcome"/>. Set by the run: it begins as reserved.</summary>
@@ -475,10 +476,15 @@ internal static class EngineeringReferences
         if (children.FirstOrDefault(k => k.IntentId == child.IntentId || k.ChildRunId == child.ChildRunId || k.Request == child.Request || k.Reservations.Intersect(child.Reservations).Any()) is { } taken)
             return No(ReservationTaken, $"The run {taken.ChildRunId} is linked already for that repair, that child or one of those reservations. A reservation has one child.");
         if (children.Count >= RunReferences.MaxChildren) return No(TooMany, $"A run keeps at most {RunReferences.MaxChildren} linked repairs.");
+        if (child.Allowance != null)
+        {
+            try { RepairOrder.CheckBudget(run, child.Allowance); }
+            catch (ArgumentException ex) { return No("repair_budget", ex.Message); }
+        }
         children.Add(new ChildRef
         {
             ChildRunId = child.ChildRunId, ParentRunId = child.ParentRunId, IntentId = child.IntentId, Request = child.Request, Link = child.Link, Head = child.Head,
-            Reservations = [.. child.Reservations.Order(StringComparer.Ordinal)], Go = child.Go, Outcome = RepairOutcome.Reserved,
+            Reservations = [.. child.Reservations.Order(StringComparer.Ordinal)], Go = child.Go, Allowance = child.Allowance, Outcome = RepairOutcome.Reserved,
         });
         return new EngineeringResult();
     }

@@ -20,7 +20,7 @@ internal sealed record EngineeringStart(string Goal, IReadOnlyList<EngineeringRo
 /// <param name="attach">Called for each run as it's opened or started, to carry out what it needs done (<see cref="EngineeringDispatch"/>).</param>
 /// <param name="save">Keeps a run in place of the store, for a test to refuse a save. Null: the store's own.</param>
 /// <param name="time">The clock the runs are held to (when one began, what a command is applied at, what a tick looks at). Null: the system's.</param>
-internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null, Action<EngineeringCoordinator>? attach = null, Func<string>? newId = null, Func<EngineeringRun, Task>? save = null, TimeProvider? time = null)
+internal sealed partial class EngineeringRuns(string dataFolder, TeamStore? teams = null, Action<EngineeringCoordinator>? attach = null, Func<string>? newId = null, Func<EngineeringRun, Task>? save = null, TimeProvider? time = null)
 {
     private readonly TimeProvider time = time ?? TimeProvider.System;
     private readonly ConcurrentDictionary<string, EngineeringCoordinator> runs = new(StringComparer.Ordinal);
@@ -502,6 +502,13 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
         var (found, problems) = Store.Load();
         foreach (var run in found)
         {
+            // Between creation and the saved initial plan, only the fenced repair path can resume it.
+            if (run.Repair != null && run.PlanRevision == 0) continue;
+            if (run.Repair != null && !PullRequests.LinkedRepairs.Recorded(Store, run))
+            {
+                problems.Add($"Repair {run.RunId} has no matching recorded start. Its files were kept and no sessions were started.");
+                continue;
+            }
             var coordinator = Add(run);
             // It takes nothing from anyone until it has been told that LlamaTree started again, and that was saved.
             coordinator.Hold("LlamaTree is still opening this run.");
@@ -652,34 +659,51 @@ internal sealed class EngineeringRuns(string dataFolder, TeamStore? teams = null
     /// </summary>
     public async Task<EngineeringRun> StartAsync(string lead, string directory, EngineeringStart start)
     {
+        ValidateStart(start);
+        var from = await CandidateBuilder.BaseAsync(directory);
+        if (from.Commit == null) throw new ArgumentException(from.Problem);
+        var root = await Git.GitService.GetTopLevelAsync(directory) ?? throw new ArgumentException("This folder isn't in a Git repository.");
+        EngineeringCoordinator coordinator;
+        lock (starting)
+        {
+            var run = NewRun(lead, directory, Path.GetFullPath(root), from.Commit, null, start);
+            try { Store.Save(run); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw new ArgumentException("The run couldn't be saved, so it wasn't started: " + ex.Message); }
+            coordinator = Add(run);
+        }
+        return Attach(coordinator);
+    }
+
+    private void ValidateStart(EngineeringStart start)
+    {
         if (!Enabled) throw new ArgumentException("Engineering runs are a preview that's off for this profile.");
         if (string.IsNullOrWhiteSpace(start.Goal)) throw new ArgumentException("Say what the run is to do.");
         if (start.Roles.Count == 0 || !start.Roles.Any(r => r.Writes)) throw new ArgumentException("A run needs someone who writes.");
         if (start.Roles.Select(r => r.Id).Distinct().Count() != start.Roles.Count || start.Roles.Any(r => string.IsNullOrWhiteSpace(r.Id) || LlamaTree.Sessions.Agents.For(r.Command) == null))
             throw new ArgumentException("Each role needs a name of its own and an AI agent LlamaTree can start.");
-        var from = await CandidateBuilder.BaseAsync(directory);
-        if (from.Commit == null) throw new ArgumentException(from.Problem);
-        var root = await Git.GitService.GetTopLevelAsync(directory) ?? throw new ArgumentException("This folder isn't in a Git repository.");
+    }
 
-        EngineeringCoordinator coordinator;
-        lock (starting)   // two starts for one session at the same moment: the second finds the first
+    // Called under starting. A pin is chosen only by the repair host, never from an agent's start request.
+    private EngineeringRun NewRun(string lead, string directory, string root, string commit, string? id, EngineeringStart start)
+    {
+        ValidateStart(start);
+        if (EngineeringFeature.WhyNotLead(lead, teams ?? new TeamStore(null), All) is { } why) throw new ArgumentException(why);
+        var run = new EngineeringRun
         {
-            if (EngineeringFeature.WhyNotLead(lead, teams ?? new TeamStore(null), All) is { } why) throw new ArgumentException(why);
-            var run = new EngineeringRun
-            {
-                RunId = newId(), LeadSessionId = lead, RepoIdentity = Path.GetFullPath(root), BaseCommit = from.Commit, Goal = start.Goal.Trim(), StartedAt = time.GetUtcNow().UtcDateTime,
-                AutoAssign = !start.WorkersChoose,
-                // Only the demonstration starts a run so (EngineeringDemo); no message from the window or an agent can.
-                Demo = start.Demo ? EngineeringDemo.Notice : null,
-                Constraints = [.. start.Constraints ?? []], Limits = start.Limits ?? new EngineeringLimits(), Roles = [.. start.Roles], Checks = [.. start.Checks],
-            };
-            // The person's examples are kept before anyone can act: outside the repository and every worktree, or the run isn't started.
-            if (start.Applications is { } applications) new ApplicationTests.ApplicationChecks(Store, run).Start(run, applications);
-            if (start.Acceptance is { } given) run.Acceptance.Add(KeepExamples(run, directory, given, null));
-            try { Store.Save(run); }   // on disk before anyone can act on it
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw new ArgumentException("The run couldn't be saved, so it wasn't started: " + ex.Message); }
-            coordinator = Add(run);
-        }
+            RunId = id ?? newId(), LeadSessionId = lead, RepoIdentity = root, BaseCommit = commit, Goal = start.Goal.Trim(), StartedAt = time.GetUtcNow().UtcDateTime,
+            AutoAssign = !start.WorkersChoose,
+            // Only the demonstration starts a run so (EngineeringDemo); no message from the window or an agent can.
+            Demo = start.Demo ? EngineeringDemo.Notice : null,
+            Constraints = [.. start.Constraints ?? []], Limits = start.Limits ?? new EngineeringLimits(), Roles = [.. start.Roles], Checks = [.. start.Checks],
+        };
+        // The person's examples are kept before anyone can act: outside the repository and every worktree, or the run isn't started.
+        if (start.Applications is { } applications) new ApplicationTests.ApplicationChecks(Store, run).Start(run, applications);
+        if (start.Acceptance is { } given) run.Acceptance.Add(KeepExamples(run, directory, given, null));
+        return run;
+    }
+
+    private EngineeringRun Attach(EngineeringCoordinator coordinator)
+    {
         attach?.Invoke(coordinator);
         Changed?.Invoke(coordinator.Run);
         return coordinator.Run;

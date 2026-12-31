@@ -547,6 +547,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (c.ExpectedPlanRevision != run.PlanRevision)
             return No("stale_plan", $"The plan was made for revision {c.ExpectedPlanRevision}, and the run is at {run.PlanRevision}: read where it stands, then plan from there.");
         if (run.PlanRevision > 0 && RunStatus.Over(Status(run))) return No("run_over", "This run is over, so its plan isn't changed any more: the person can start another.");
+        if (run.Repair != null && run.PlanRevision != 0)
+            return No("repair_plan", "This repair has a single approved task. A different plan needs a new proposal.");
         if (run.PlanRevision > run.Limits.Replans)
             return No("replan_limit", $"The plan has been changed {run.Limits.Replans} time{(run.Limits.Replans == 1 ? "" : "s")}, which is as often as this run allows. Tell the person what you'd change and why.");
         var (tasks, ids, errors) = PlanValidator.Validate(run, c.Plan, newId);
@@ -721,6 +723,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             return "This run reached its budget, so this isn't given out until you raise the budget.";
         }
         // Offered first to someone else who is there and free to take it: theirs to take before anyone else's.
+        if (t.Kind is TaskKind.Implementation or TaskKind.Fix && PullRequests.RepairOrder.AttemptsSpent(run))
+            return "All writer attempts reserved for this repair have been used.";
         if (workerId != null && run.Worker(workerId) is { } asks && !First(run, t, asks) && run.Workers.Any(w => First(run, t, w)))
             return "It is offered first to whoever wrote the tasks the failure was found to come from, and one of them is free to take it.";
         // Two that change files at the same time don't share any: each has a worktree of its own, but the results have to combine.
@@ -921,6 +925,9 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         // What was read inside the call that handed it in is what is frozen for it, and nothing read since.
         if (a.PreparedCommit != null && (a.PreparedCommit, a.PreparedTree) != (c.Commit, c.Tree))
             return No(NotAsPrepared, $"This folder was read as commit {a.PreparedCommit} inside the call that handed it in: it isn't frozen as another ({c.Commit}).");
+        if (run.Repair is { } repair && (c.Changed == null || c.ChangedCount != c.Changed.Count ||
+            c.Changed.Any(path => !repair.Intent.Scope.Contains(path) || !t.WriteScopes.Contains(path))))
+            return No("repair_scope", "The complete hand-in must be confined to the exact files approved for this repair.");
         (a.FrozenCommit, a.FrozenTree, a.FrozenAt, a.Deadline, a.Overdue) = (c.Commit, c.Tree, now, now.AddMinutes(run.Limits.LaunchMinutes), false);
         (a.FrozenChanged, a.FrozenChangedCount) = (c.Changed == null ? null : [.. c.Changed], c.Changed == null ? null : c.ChangedCount ?? c.Changed.Count);
         t.Note = $"Its folder is frozen as commit {Short(c.Commit)}, which isn't its result yet: its worker has to confirm it.";
@@ -1191,6 +1198,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             if (about != wrong.Checks && !wrong.Findings.Contains(about))
                 return new EngineeringResult { Ok = false, Code = StaleDecision, TaskId = about.Id, Current = DecisionBinding.Of(run, first), Message = $"\"{about.Title}\" isn't what is wrong with the result now. Nothing was changed. Look at it as it is now, and decide on that." };
         }
+        if (PullRequests.RepairOrder.AttemptsSpent(run))
+            return No("repair_attempts", "This repair has no further writer attempts reserved.");
         var writers = run.Roles.Where(r => r.Writes).Select(r => r.Id).ToList();
         if (writers.Count == 0) return No("nobody_writes", "Nobody in this run writes, so there's nobody to mend it.");
         // What LlamaTree found of where the failed checks come from, when it isolated them: told to whoever mends it.
@@ -1285,6 +1294,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
         if (run.TaskOf(taskId) is not { } t) return No("unknown_task", $"There's no task {taskId} in this run.");
         // For the go that was shown as failed or interrupted: asked twice, or late, it isn't done to the go after it.
         if (seen != null && NotAsShown(run, t, seen) is { } stale) return stale;
+        if (t.Kind is TaskKind.Implementation or TaskKind.Fix && PullRequests.RepairOrder.AttemptsSpent(run))
+            return No("repair_attempts", "This repair has no further writer attempts reserved.");
         if (t.Status != from) return No("not_" + from, $"\"{t.Title}\" isn't {from}, so there's nothing to give out again.");
         if (NotAsShown(run, t, seen) is { } unbound) return unbound;
         Set(t, WorkStatus.Ready, now);
@@ -1954,6 +1965,8 @@ internal sealed class EngineeringScheduler(Func<string>? newId = null, Func<stri
             return No(BudgetKeeping, "What was in hand when the budget was reached is still being stopped and kept. Nothing was changed: raise the budget once that is done, which takes a moment.");
         if (c.Tokens is < RunBudget.MinTokens or > RunBudget.MaxTokens) return No(BudgetNotRaised, $"A token budget is from {RunBudget.MinTokens} to {RunBudget.MaxTokens} tokens, or none.");
         if (c.Minutes is < RunBudget.MinMinutes or > RunBudget.MaxMinutes) return No(BudgetNotRaised, $"A time budget is from {RunBudget.MinMinutes} to {RunBudget.MaxMinutes} minutes, or none.");
+        if (run.Repair is { Allowance: var slice } && (c.Tokens == null || c.Minutes == null || c.Tokens > slice.Tokens || c.Minutes > slice.Minutes))
+            return No(BudgetNotRaised, "A linked repair cannot raise its budget beyond the time and tokens reserved for it.");
         var (tokens, minutes) = (run.Limits.TokenBudget, run.Limits.BudgetMinutes);
         (run.Limits.TokenBudget, run.Limits.BudgetMinutes) = (c.Tokens, c.Minutes);
         if (RunBudget.Reached(run, now) is { } still)

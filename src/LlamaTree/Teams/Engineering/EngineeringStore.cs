@@ -60,6 +60,45 @@ internal sealed partial class EngineeringStore(string dataFolder)
         JsonFile.Write(path, JsonSerializer.Serialize(run, EngineeringRun.Json));
     }
 
+    // A saved approval can be reused only by the journal entry with that exact fingerprint.
+    // Saving it first leaves at worst an inert file if reservation fails or the host is lost.
+    private string OrderPath(string parent, string intent) => Guid.TryParseExact(intent, "N", out _)
+        ? Path.Combine(Folder(parent), "repairs", intent + ".json") : throw new ArgumentException("Unknown repair id.");
+
+    internal void KeepOrder(PullRequests.RepairOrder order)
+    {
+        var path = OrderPath(order.Intent.ParentRunId, order.Intent.IntentId);
+        MakeFolder(Path.GetDirectoryName(path)!);
+        JsonFile.Write(path, JsonSerializer.Serialize(order, EngineeringRun.Json));
+    }
+
+    internal PullRequests.RepairOrder OrderOf(PullRequests.RepairIntent intent)
+    {
+        var order = JsonFile.Read<PullRequests.RepairOrder>(OrderPath(intent.ParentRunId, intent.IntentId), EngineeringRun.Json);
+        if (order == null || order.Intent.Fingerprint != (intent with { Outcome = PullRequests.RepairOutcome.Reserved, Superseded = null }).Fingerprint ||
+            !order.Matches(intent)) throw new ArgumentException("The saved repair approval is missing or different. Nothing was started.");
+        return order;
+    }
+
+    // A lease can expire during a disk write. Install a new child only if no run already owns the name.
+    internal void CreateRepair(EngineeringRun run)
+    {
+        var path = PathOf(run.RunId);
+        if (File.Exists(JsonFile.BackupPath(path))) throw new ArgumentException("The reserved child already has a saved copy.");
+        MakeFolder(Path.GetDirectoryName(path)!);
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, run, EngineeringRun.Json);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(temp, path);
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+
     /// <summary>As <see cref="Save"/>, for a coordinator.</summary>
     public Task SaveAsync(EngineeringRun run)
     {
