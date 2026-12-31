@@ -574,7 +574,8 @@ public partial class EngineeringApplicationSessionTests
         Assert.True(report.Go == null && host.Vouched(report.Go) == null);
         NothingLeft(host, report);
 
-        // Asked again after a go that went whole: the second driver is not run either, and the go stays as it was.
+        // Asked again after a go that went whole: the second driver is not run either, and whoever asked is not answered "ok" for a driver that never ran. The
+        // session says it was asked twice, by the same word, and the go is no longer vouched for: who drove it is not something its asker knows.
         var whole = await PrepareAsync(host, await RequestAsync());
         await whole.BuildAsync();
         await whole.StartAsync();
@@ -584,7 +585,12 @@ public partial class EngineeringApplicationSessionTests
         await whole.StopAsync();
         var kept = whole.Collect();
         Assert.False(second);
-        Assert.True(kept.Outcome == AppSessionOutcome.Ok && host.Vouched(kept.Go) != null, kept.Why + kept.BuildOutput);
+        Assert.Equal((AppSessionOutcome.Refused, AppSessionReason.AlreadyDriven), (kept.Outcome, kept.Reason));
+        Assert.True(kept.Go == null && host.Vouched(kept.Go) == null);
+
+        // Asked once more of a session that was put away: nothing is run and nothing it reported changes.
+        var put = await RunAsync(host, await RequestAsync(), (_, _) => Task.CompletedTask);
+        Assert.True(put.Outcome == AppSessionOutcome.Ok && host.Vouched(put.Go) != null, put.Why + put.BuildOutput);
         NothingLeft(host, kept);
     }
 }

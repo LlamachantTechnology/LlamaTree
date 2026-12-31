@@ -507,4 +507,35 @@ public partial class EngineeringApplicationSessionTests
         Assert.Equal((AppSessionOutcome.BuildFailed, AppSessionReason.BuildExit), (report.Outcome, report.Reason));
         Assert.Contains("package.json", report.Why + report.BuildOutput);
     }
+
+    // ---------------------------------------------------------------- a listing changes nothing that the next listing reads
+
+    // What a folder shows of the folders in it (when each was last written) is brought up to date by the system when something that had such a folder open lets go of
+    // it, and listing a folder opens every folder in it. So a listing that put those times in what it holds changed what the next listing held: the same folder,
+    // untouched, was "changed" the second time it was looked at, and a session was refused for it.
+    [WindowsFact]
+    public void Listing_a_folder_above_changes_nothing_of_what_the_next_listing_holds()
+    {
+        var modules = Path.Combine(temp.Path, "listed", "node_modules");
+        var inner = Path.Combine(modules, "left-pad", "lib");
+        Directory.CreateDirectory(inner);
+        File.WriteAllText(Path.Combine(inner, "index.js"), "module.exports = 1;");
+        // Each folder shown, to the one above it, as written long ago; then something is written in each, with nobody having had the folder itself open since.
+        foreach (var folder in new[] { inner, Path.GetDirectoryName(inner)! }) Directory.SetLastWriteTimeUtc(folder, new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        File.WriteAllText(Path.Combine(inner, "more.js"), "module.exports = 2;");
+        File.WriteAllText(Path.Combine(modules, "left-pad", "package.json"), "{}");
+        var first = AppSession.HeldAbove(modules);
+        // A handle on each folder opened and closed, as any look into it does.
+        foreach (var folder in new[] { inner, Path.GetDirectoryName(inner)! }) _ = Directory.EnumerateFileSystemEntries(folder).Count();
+        var second = AppSession.HeldAbove(modules);
+        Assert.StartsWith("listing:", first);
+        Assert.Equal(first, second);
+        Assert.Equal(second, AppSession.HeldAbove(modules));
+        // What it still sees: a file added, a file that grew, a file written again at another time, a folder added.
+        void Seen(Action change) { var before = AppSession.HeldAbove(modules); change(); Assert.NotEqual(before, AppSession.HeldAbove(modules)); }
+        Seen(() => File.WriteAllText(Path.Combine(inner, "planted.js"), "x"));
+        Seen(() => File.AppendAllText(Path.Combine(inner, "index.js"), "//"));
+        Seen(() => File.SetLastWriteTimeUtc(Path.Combine(inner, "index.js"), new DateTime(2002, 2, 2, 0, 0, 0, DateTimeKind.Utc)));
+        Seen(() => Directory.CreateDirectory(Path.Combine(modules, "another")));
+    }
 }
