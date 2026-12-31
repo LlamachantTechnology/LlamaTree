@@ -566,6 +566,26 @@ public class EngineeringJournalEighthReviewTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void A_first_reading_that_the_persons_pause_ended_has_its_count_kept_and_one_that_a_stop_ended_has_not()
+    {
+        using var temp = new TempFolder();
+        var journal = Open(temp);
+        var (reader, counter) = (Reader(journal), EngineeringJournal.CounterName(Key));
+        // The person pauses the watch during its first reading: no count is kept yet, and what the reading asked is counted.
+        Ok(Set(journal, Link, WatchState.Paused, PrPolicy.PublishRepairs, "Paused by the person."));
+        Refused(JournalCode.PausedByPerson, journal.Cursor(counter, 1, "v2 3 0 - -", reader));
+        Refused(JournalCode.Invalid, journal.Cursor(counter, 1, "three", reader, count: true));
+        Refused(JournalCode.PausedByPerson, journal.Cursor("pages", 1, "v2 3 0 - -", reader, count: true));
+        Ok(journal.Cursor(counter, 1, "v2 3 0 - -", reader, count: true));
+        Assert.Equal("v2 3 0 - -", Assert.Single(journal.Read().State.Cursors, c => c.Link == Key).Value);
+        // Stopped by the person with no count kept (which is also what an ended watch is): none is begun.
+        Ok(Set(journal, Other, WatchState.Watching, PrPolicy.Observe));
+        Ok(Set(journal, Other, WatchState.Stopped, PrPolicy.Observe, "Not this one."));
+        Refused(JournalCode.StoppedByPerson, journal.Cursor(EngineeringJournal.CounterName(OtherKey), 1, "v2 3 0 - -", reader with { Watch = OtherKey }, count: true));
+        Assert.DoesNotContain(journal.Read().State.Cursors, c => c.Link == OtherKey);
+    }
+
+    [Fact]
     public void A_watch_that_is_held_from_its_first_keep_has_no_count_begun_for_it()
     {
         using var temp = new TempFolder();
