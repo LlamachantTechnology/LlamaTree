@@ -679,6 +679,8 @@ public class EngineeringApplicationArtifactsTests
         // And a store that was told no run, or a place where the work is done, does nothing.
         Assert.Equal(AppRefused.NotAllowed, No(new AppArtifacts(place.FolderOf(Run), " ", [place.Repo]).List(" ")));
         Assert.Equal(AppRefused.Misplaced, No(new AppArtifacts(Path.Combine(place.Repo, "inside"), Run, [place.Repo]).Keep(Console("a line"))));
+        Assert.Equal(AppRefused.Misplaced, No(new AppArtifacts(Path.Combine(place.Repo, "inside"), Run, [place.Repo]).AllowCapture(Person)));
+        Assert.Equal(AppRefused.Misplaced, No(new AppArtifacts(Path.Combine(place.Repo, "inside"), Run, [place.Repo]).Recover()));
         Assert.False(Directory.Exists(Path.Combine(place.Repo, "inside")));
     }
 

@@ -224,6 +224,8 @@ internal static class RecordParts
                 + $"- Mode {S(policy["mode"])}; up to {S(policy["mendingsAllowed"])} goes at mending, {S(policy["planChangesAllowed"])} changes of plan, {S(policy["taskMinutes"])} minutes a task, {S(policy["atOnce"])} at once.\n");
             foreach (var c in policy["constraints"]?.AsArray() ?? []) text.Append($"- Constraint: {S(c)}\n");
         }
+        // What the application tests came to: written from the record's own part and from nothing else, so the text and the JSON say the same.
+        if (record[AppEvidenceRecord.Member] is JsonArray evidence) AppEvidenceRecord.Text(text, evidence);
         if (record["missingEvidence"] is JsonArray missing)
         {
             text.Append("\n## What this record can't say\n\n");

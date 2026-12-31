@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using LlamaTree.Teams.Engineering.ApplicationTests;
 
 namespace LlamaTree.Teams.Engineering;
 
@@ -332,6 +333,10 @@ internal static partial class RecordRedaction
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)).ToList();
 
         var copy = (JsonObject)record.DeepClone();
+        // What the application tests came to is read by shape and written again before anything else looks at it: a member that is none of that
+        // part's (a path, an address) is dropped, a word that is none of those there are is "unknown", and every text in it goes through the pass
+        // (AppEvidenceRecord.Protected).
+        if (copy[AppEvidenceRecord.Member] is { } evidence) copy[AppEvidenceRecord.Member] = AppEvidenceRecord.Protected(evidence, machine);
         var count = new Count();
         Walk(null, null, "", copy);
         JsonNode? Walk(string? holder, string? key, string path, JsonNode? node)
