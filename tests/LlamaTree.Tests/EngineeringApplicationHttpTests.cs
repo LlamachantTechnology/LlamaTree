@@ -823,7 +823,7 @@ public class EngineeringApplicationHttpTests
         Assert.Equal(("{who}", "{who}"), (signin.Compared[0].Observed, mine.Compared.Single(c => c.Id == "json.id").Observed));
         var written = JsonNode.Parse(kept)!;
         Assert.Equal(2, written["exchanges"]!.AsArray().Count);
-        Assert.Equal(["step", "method", "route", "given", "result", "tries", "durationMs", "status", "bytes", "why", "inspection", "compared"], written["exchanges"]![0]!.AsObject().Select(p => p.Key));
+        Assert.Equal(["step", "method", "route", "given", "result", "tries", "durationMs", "status", "bytes", "why", "inspection", "comparedLeftOut", "compared"], written["exchanges"]![0]!.AsObject().Select(p => p.Key));
         Assert.DoesNotContain("\"body\"", written["exchanges"]![1]!.ToJsonString());
     }
 

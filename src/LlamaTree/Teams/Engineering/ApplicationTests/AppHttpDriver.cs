@@ -20,10 +20,13 @@ namespace LlamaTree.Teams.Engineering.ApplicationTests;
 /// <param name="MaxResponseBytes">
 /// The most of a reply's body that is read. Reading stops there, while it is read: a longer body is never held.
 /// By default 262144 bytes, which is what a record keeps of one thing seen (<see cref="AppEvidence.MaxValue"/>
-/// characters): a reply that is read whole can then be kept whole even as one value, since a value is written in
-/// a record in no more characters than it had bytes (but for a number written with an exponent, which is written
-/// out). More may be read where a host says so, up to <see cref="MostResponseBytes"/>; what is read and can't be
-/// kept is then said as that.
+/// characters): a reply that is read whole can then as a rule be kept whole even as one value, since a letter is
+/// written in a record in no more characters than it had bytes. Not always: a line end, a tab or another control
+/// character that a reply writes in two bytes ("\n") is six characters in a record ("\u000A"), so a value full of
+/// them is up to three times as long there as it was read, and a number written with an exponent is written out.
+/// A text that is then longer than a record keeps is kept as its beginning and is always looked at; a list or an
+/// object is said as read and too large to keep (<see cref="AppHttpWhy.TooLargeToKeep"/>), as it is where a host
+/// has more read, up to <see cref="MostResponseBytes"/>.
 /// </param>
 /// <param name="MaxHeaderKilobytes">The most of a reply's headers that is read, in kilobytes.</param>
 /// <param name="ObservationRetries">How many more times a request that only looks (<see cref="AppAction.Changes"/> false) is asked when no whole reply came. 0: never again. A request that may change something is never asked twice, whatever this says.</param>
@@ -336,7 +339,7 @@ internal sealed record AppHttpExchange(string Step, string Method, string Route,
 
     public JsonObject ToJson() => new()
     {
-        ["step"] = Step, ["method"] = Method, ["route"] = Route, ["given"] = Given, ["result"] = Result, ["tries"] = Tries, ["durationMs"] = DurationMs, ["status"] = Status, ["bytes"] = Bytes, ["why"] = Why, ["inspection"] = Inspection,
+        ["step"] = Step, ["method"] = Method, ["route"] = Route, ["given"] = Given, ["result"] = Result, ["tries"] = Tries, ["durationMs"] = DurationMs, ["status"] = Status, ["bytes"] = Bytes, ["why"] = Why, ["inspection"] = Inspection, ["comparedLeftOut"] = LeftOut,
         ["compared"] = new JsonArray([.. Compared.Select(c => (JsonNode)new JsonObject { ["id"] = c.Id, ["outcome"] = c.Outcome, ["expected"] = c.Expected, ["observed"] = c.Observed, ["absent"] = c.Absent, ["reason"] = c.Reason, ["rule"] = c.Rule, ["why"] = c.Why })]),
     };
 }
@@ -405,11 +408,17 @@ internal sealed record AppHttpDelivery(AppPinned Pinned, string Completion, IRea
     /// <summary>
     /// What is kept beside the go for whoever looks into it: each request with its method, route, time and what was
     /// compared, where the driver went and what it closed. Private by default: it holds no body of a request or of
-    /// a reply, and every value in it is as it is shown (masked, bounded, with nothing left to act).
+    /// a reply, and every value in it is as it is shown (masked, bounded, with nothing left to act). Written out
+    /// (<c>ToJsonString()</c>, as UTF-8) it is <see cref="MaxTraceBytes"/> bytes at most, whatever the go was: half
+    /// of what an artifact service keeps of a trace, since that puts it through a pass of its own, which can make
+    /// a text longer. Where a go has more to say than that, every request is named first with what it came to,
+    /// then every thing compared with how it came out, in the order of doing and as far as there is room (each
+    /// request says how many of its own are not there: "comparedLeftOut"), and then the values, in the order of
+    /// doing, until the room ends: from there on each says <see cref="NoRoom"/>. Nothing of that touches the evidence.
     /// </summary>
     public JsonObject ToJson() => new()
     {
-        ["scenario"] = Pinned.Spec.Id, ["scenarioVersion"] = Pinned.Spec.Version, ["completion"] = Completion, ["why"] = Why, ["unknownOutcome"] = Unknown, ["again"] = Again, ["target"] = Target, ["closed"] = Closed,
+        ["scenario"] = Pinned.Spec.Id, ["scenarioVersion"] = Pinned.Spec.Version, ["completion"] = Completion, ["why"] = Why, ["unknownOutcome"] = Unknown, ["again"] = Again, ["target"] = Target, ["closed"] = Closed, ["exchangesLeftOut"] = LeftOut,
         ["exchanges"] = new JsonArray([.. Exchanges.Select(e => (JsonNode)e.ToJson())]),
     };
 }
@@ -430,8 +439,10 @@ internal sealed record AppHttpDelivery(AppPinned Pinned, string Completion, IRea
 /// (<see cref="AppHttpTransport.Problem"/>), whatever it is, a relative one included; and a scenario with a step or
 /// something expected that the evidence record can't name (<see cref="FactRules.Name"/>: at most 200 letters,
 /// digits, ".", "_" and "-"; a field's path may be 400 long in a scenario), since no go of it could be written
-/// down; and a scenario with a step that keeps something of its reply and expects no status of it, since whether
-/// such a step was answered is read from its status.</para>
+/// down; a scenario that expects more things than a record of a go lists (<see cref="FactObject.MaxItems"/>),
+/// for the same reason, and then nothing is listed as not looked at either; and a scenario with a step that keeps
+/// something of its reply and expects no status of it, since whether such a step was answered is read from its
+/// status.</para>
 /// <para>How a go goes. The steps are done in the approved order. A reply that is not what the scenario expects is
 /// a failed comparison, and the go goes on: a go that went to its end is what a failure counts from. A status in
 /// the 2xx and a body that reads as JSON show nothing by themselves: only what the scenario declares is compared,
@@ -476,8 +487,16 @@ internal sealed record AppHttpDelivery(AppPinned Pinned, string Completion, IRea
 /// everywhere in that go's record: as a whole value whatever its length, and as a part of another text where it
 /// is at least four characters long ("Bearer …" under a name that says nothing). The masks are those of
 /// <see cref="AppSecrets.View"/>, one view for the go, so one text has one number. What a step kept is written as
-/// its name ("{id}") where it is kept and where it is compared with, and anywhere else where it is at least
-/// eight characters long. The evidence is not masked (see <see cref="AppHttpDelivery"/>).</para>
+/// its name ("{id}") where it is kept and where it is compared with, and inside any other text where it is from
+/// eight to <see cref="AppPaths.MaxCaptured"/> characters long: what is longer can stand in no path and is no
+/// id, and is not looked for. The evidence is not masked (see <see cref="AppHttpDelivery"/>).</para>
+/// <para>Writing a go down is bounded like the go. A value is looked through only as far as it is shown (400
+/// characters, 1000 for what a step was given), and a text to be hidden is looked for from its first 64
+/// characters, so the work grows with what was read and not with its square. All of it is counted, and has a
+/// time: past <c>MostWork</c> characters of work or five seconds, and past a small allowance once the driver was
+/// told to stop, every value not yet written says <see cref="AppHttpDelivery.NoTime"/> instead, the requests and
+/// how each thing came out are still listed, and the driver ends. A value that a step kept is held whole for the
+/// later steps and is never longer than a reply that is read (<see cref="AppHttpPolicy.MaxResponseBytes"/>).</para>
 /// </remarks>
 internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = null)
 {
@@ -505,13 +524,18 @@ internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = nu
             await go.RunAsync(ct);
             whole = true;
         }
-        finally { delivery = go.Delivered(whole); }
+        finally { delivery = go.Delivered(whole, ct); }
     }
 
     /// <summary>One go, with everything it keeps while it runs.</summary>
     private sealed class Go(AppPinned pinned, AppHttpPolicy policy, AppBound bound)
     {
-        private const int MaxShown = 400, MaxGiven = 1000, LeastPart = 4, LeastKeptPart = 8;
+        private const int MaxShown = 400, MaxGiven = 1000, LeastPart = 4, LeastKeptPart = 8, MostKeptPart = AppPaths.MaxCaptured;
+
+        /// <summary>How far a text to be hidden is read before it is compared whole, and how much work writing a go down may be: in all, and once the driver was told to stop.</summary>
+        private const int FormRead = 64;
+        private const long MostWork = 64L * 1024 * 1024, StopWork = 2L * 1024 * 1024;
+        private static readonly TimeSpan MostTime = TimeSpan.FromSeconds(5);
 
         /// <summary>One thing compared, with where it stands for the masking by name and, where it is what a step kept, under which name.</summary>
         private sealed record Part(AppExpected Expected, AppHttpSeen Seen, string[] Under, string? ByName);
@@ -536,23 +560,29 @@ internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = nu
         private AppSpec Spec => pinned.Spec;
         private TimeSpan Left => TimeSpan.FromSeconds(Spec.TimeoutSeconds) - watch.Elapsed;
 
-        public AppHttpDelivery Delivered(bool whole)
+        public AppHttpDelivery Delivered(bool whole, CancellationToken ct)
         {
-            IReadOnlyList<AppHttpExchange> trace;
-            try { trace = Trace(); }
-            catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or FormatException or FactRefused) { (trace, whole) = ([], false); }
+            const string Failed = "The driver itself failed: what it reported can't be relied on.";
             string? where;
             try { where = bound.Origin is { IsAbsoluteUri: true } origin ? origin.GetLeftPart(UriPartial.Authority) : null; }
             catch (InvalidOperationException) { where = null; }
+            IReadOnlyList<AppHttpExchange> trace;
+            var leftOut = 0;
+            // What stands beside the requests in what is kept, counted with them; the longer of the two things that may be said of the go.
+            var head = 1024 + Cost(Spec.Id) + Math.Max(Cost(why ?? flaw), Cost(Failed)) + Cost(unknown) + Cost(where);
+            try { (trace, leftOut) = Trace(AppHttpDelivery.MaxTraceBytes - head, ct); }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or FormatException or FactRefused) { (trace, leftOut, whole) = ([], made.Count, false); }
             return new(pinned, whole ? completion ?? (flaw == null ? AppCompletion.Complete : AppCompletion.Incomplete) : AppCompletion.Unreliable, [.. assertions], trace, unknown,
-                whole ? why ?? flaw : "The driver itself failed: what it reported can't be relied on.", where, opened ? AppCleanup.Complete : AppCleanup.NotRun);
+                whole ? why ?? flaw : Failed, where, opened ? AppCleanup.Complete : AppCleanup.NotRun) { LeftOut = leftOut };
         }
 
-        /// <summary>What the scenario expects, as far as that can be said of it.</summary>
+        private IReadOnlyList<AppExpected>? declared;
+
+        /// <summary>What the scenario expects, as far as that can be said of it. Worked out once.</summary>
         private IReadOnlyList<AppExpected> Declared()
         {
-            try { return AppActions.Expected(Spec); }
-            catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or FormatException or KeyNotFoundException) { return []; }
+            try { return declared ??= AppActions.Expected(Spec); }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or FormatException or KeyNotFoundException) { return declared = []; }
         }
 
         /// <summary>Why this scenario is not one this driver is given, in words; null when it is.</summary>
@@ -562,6 +592,9 @@ internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = nu
             : !Spec.Pinned ? "The scenario is not pinned and approved: nothing says what it runs with, so it is not driven."
             : Spec.DriverVersion != Version || pinned.Driver.Version != Version ? $"The scenario was approved for another version of the HTTP driver than this one ({Version.ToString(CultureInfo.InvariantCulture)})."
             : AppActions.Problem(Spec) is { } refused ? "The scenario is not one its driver can be given: " + AppText.Shown(refused.Why, MaxGiven)
+            // A record of a go lists so many things and no more: one of more is refused whole when it is read, so such a go would be evidence of nothing.
+            : Declared().Count > FactObject.MaxItems
+                ? $"The scenario expects {Declared().Count.ToString(CultureInfo.InvariantCulture)} things, and a record of a go lists {FactObject.MaxItems.ToString(CultureInfo.InvariantCulture)} at most: no go of it could be written down and read again, so nothing was sent."
             // The two below are defence in depth, and with the rules as they are nothing reaches them: the scenario's own rules (AppActions.Problem,
             // above, which approval goes by too) refuse a name a record can't write and a step that keeps a value with no status, and a scenario
             // changed after it was approved is refused there as that. They stay so that what the driver promises (every delivery can be written
@@ -569,8 +602,8 @@ internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = nu
             : Declared().FirstOrDefault(x => !FactRules.Name(x.Step) || !FactRules.Name(x.Id)) is { } unnamed
                 ? $"The evidence record can't name what the scenario expects as {AppText.Shown(unnamed.Step + "/" + unnamed.Id, 500)} "
                     + $"({(unnamed.Step.Length + 0).ToString(CultureInfo.InvariantCulture)} and {unnamed.Id.Length.ToString(CultureInfo.InvariantCulture)} characters): a step and each thing expected of it are named in at most 200 letters, digits, \".\", \"_\" and \"-\". No go of this scenario could be written down, so nothing was sent."
-            : Spec.Steps.FirstOrDefault(s => Declared().Any(x => x.Step == s.Id && x.Id.StartsWith("capture.", StringComparison.Ordinal)) && !Declared().Any(x => x.Step == s.Id && x.Id == "status")) is { } silent
-                ? $"The step {AppText.Shown(silent.Id, 200)} keeps something of its reply and expects no status of it: whether it was answered is read from its status, so a step that keeps something says which status it expects. Nothing was sent."
+            : Declared().FirstOrDefault(x => x.Id.StartsWith("capture.", StringComparison.Ordinal) && !Declared().Any(y => y.Step == x.Step && y.Id == "status")) is { Step: var silent }
+                ? $"The step {AppText.Shown(silent, 200)} keeps something of its reply and expects no status of it: whether it was answered is read from its status, so a step that keeps something says which status it expects. Nothing was sent."
             : AppHttpTransport.Problem(bound.Origin);
 
         private void End(string how, string because)
@@ -585,10 +618,12 @@ internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = nu
             {
                 // Nothing is tried. What it expects, as far as that can be said and written down, was not looked at.
                 End(AppCompletion.Unavailable, unfit);
-                foreach (var x in Declared().Where(x => FactRules.Name(x.Step) && FactRules.Name(x.Id))) Report(x, AppHttpSeen.NotObserved());
+                // (Not where they are more than a record lists: a list of them would make what is delivered unreadable, which is what was refused.)
+                if (Declared().Count <= FactObject.MaxItems)
+                    foreach (var x in Declared().Where(x => FactRules.Name(x.Step) && FactRules.Name(x.Id))) Report(x, AppHttpSeen.NotObserved());
                 return;
             }
-            expected = AppActions.Expected(Spec);
+            expected = Declared();
             // A record's file has a size, and a go's evidence is one file: what the scenario expects is in it whatever is seen, with the names of each thing and the record's own head.
             room = FactObject.MaxBytes - 64 * 1024 - expected.Sum(x => Written(x.Expected) + 1024L);
             var actions = AppActions.Of(AppDriverName.Http)!.Actions;
@@ -775,6 +810,89 @@ internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = nu
 
         // ---------------------------------------------------------------- what is shown
 
+        /// <summary>The work of writing a go down, counted in characters gone through, and its time: it has an end whatever was read, and a near one once the driver was told to stop.</summary>
+        private sealed class Effort(CancellationToken ct)
+        {
+            private readonly Stopwatch clock = Stopwatch.StartNew();
+            private long work;
+
+            /// <summary>Whether no more is to be done. Once it is so it stays so.</summary>
+            public bool Spent { get; private set; }
+
+            /// <summary>Counts <paramref name="characters"/> of work that is about to be done; false when it is not to be done.</summary>
+            public bool Spend(long characters)
+            {
+                work += characters;
+                if (work > (ct.IsCancellationRequested ? StopWork : MostWork) || clock.Elapsed > MostTime) Spent = true;
+                return !Spent;
+            }
+        }
+
+        /// <summary>
+        /// The texts that are replaced wherever they stand, each with what is written in its place, kept by their
+        /// first <see cref="FormRead"/> characters so that what stands at one place of a text is found by reading
+        /// that far and no further, however many they are. Only one that begins so is compared whole.
+        /// </summary>
+        private sealed class Forms
+        {
+            private readonly Dictionary<(int Node, char Next), int> steps = [];
+            private readonly List<List<(string Form, string With)>?> ends = [null];
+            private readonly HashSet<string> known = new(StringComparer.Ordinal);
+
+            public bool None => known.Count == 0;
+
+            /// <summary>The first that is said of a text holds: a later one of the same text is not taken.</summary>
+            public void Add(string form, string with)
+            {
+                if (form.Length == 0 || !known.Add(form)) return;
+                var node = 0;
+                for (var i = 0; i < form.Length && i < FormRead; i++)
+                {
+                    if (!steps.TryGetValue((node, form[i]), out var next))
+                    {
+                        steps[(node, form[i])] = next = ends.Count;
+                        ends.Add(null);
+                    }
+                    node = next;
+                }
+                (ends[node] ??= []).Add((form, with));
+            }
+
+            /// <summary>After the last <see cref="Add"/>: the longest first wherever several end at one place.</summary>
+            public void Ready()
+            {
+                foreach (var here in ends) here?.Sort((a, b) => b.Form.Length.CompareTo(a.Form.Length));
+            }
+
+            /// <summary>The longest of them that stands in <paramref name="text"/> at <paramref name="at"/>, with what is written for it; a length of 0 where none does.</summary>
+            public (int Length, string With) At(string text, int at, Effort effort)
+            {
+                (int Length, string With) best = (0, "");
+                var (node, read) = (0, 0);
+                for (; at + read < text.Length && read < FormRead; read++)
+                {
+                    if (!steps.TryGetValue((node, text[at + read]), out var next)) break;
+                    node = next;
+                    if (ends[node] is not { } here) continue;
+                    var so = read + 1;   // that many characters of each of them stand here
+                    foreach (var (form, with) in here)
+                    {
+                        if (form.Length <= best.Length) break;
+                        if (form.Length > text.Length - at) continue;
+                        if (form.Length > so)
+                        {
+                            if (!effort.Spend(form.Length / 64 + 1)) return (0, "");
+                            if (string.CompareOrdinal(text, at + so, form, so, form.Length - so) != 0) continue;
+                        }
+                        best = (form.Length, with);
+                        break;
+                    }
+                }
+                effort.Spend(read + 1);
+                return best;
+            }
+        }
+
         private static string Bound(string shown, int max)
         {
             if (shown.Length <= max) return shown;
@@ -826,12 +944,18 @@ internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = nu
         /// <summary>A text as it stands inside JSON that is shown: escaped as JSON escapes it, and with what is not seen written out.</summary>
         private static string Inside(string text) => AppText.Json(Canonical.Text(JsonValue.Create(text)))![1..^1];
 
-        /// <summary><paramref name="text"/> with every one of <paramref name="forms"/> replaced, in one reading from left to right: a mask that stands already, and what was put in, are not read again.</summary>
-        private static string Replaced(string text, IReadOnlyList<(string Form, string With)> forms)
+        /// <summary>
+        /// <paramref name="text"/> as far as it is shown (<paramref name="max"/> characters, and then how long all of
+        /// it is: what is shown and the rest as it stood), with every one of <paramref name="forms"/> replaced in it,
+        /// in one reading from left to right: a mask that stands already, and what was put in, are not read again.
+        /// What lies past what is shown is not read at all. Null where the work was not to be done.
+        /// </summary>
+        private static string? Shown(string text, Forms forms, int max, Effort effort)
         {
-            if (forms.Count == 0 || text.Length == 0) return text;
-            var result = new StringBuilder(text.Length);
-            for (var i = 0; i < text.Length;)
+            if (forms.None) return Bound(text, max);
+            var result = new StringBuilder(Math.Min(text.Length, max + 64));
+            var i = 0;
+            while (i < text.Length && result.Length <= max)
             {
                 if (text[i] == '(' && AMask.Match(text, i) is { Success: true } mask)
                 {
@@ -839,74 +963,166 @@ internal sealed class AppHttpDriver(AppPinned pinned, AppHttpPolicy? policy = nu
                     i += mask.Length;
                     continue;
                 }
-                var hit = false;
-                foreach (var (form, with) in forms)
-                    if (string.CompareOrdinal(text, i, form, 0, form.Length) == 0 && i + form.Length <= text.Length)
-                    {
-                        result.Append(with);
-                        i += form.Length;
-                        hit = true;
-                        break;
-                    }
-                if (!hit) result.Append(text[i++]);
+                var (length, with) = forms.At(text, i, effort);
+                if (effort.Spent) return null;
+                if (length > 0)
+                {
+                    result.Append(with);
+                    i += length;
+                }
+                else result.Append(text[i++]);
             }
-            return result.ToString();
+            if (i >= text.Length) return Bound(result.ToString(), max);
+            var end = char.IsHighSurrogate(result[max - 1]) ? max - 1 : max;
+            return $"{result.ToString(0, end)}… ({(result.Length + (long)(text.Length - i)).ToString(CultureInfo.InvariantCulture)} characters)";
+        }
+
+        /// <summary>No less than <paramref name="text"/> is in bytes where what is kept beside a go is written out: a character outside plain ASCII, a quote and what else is written as an escape are counted as six.</summary>
+        private static long Cost(string? text)
+        {
+            if (text == null) return 4;
+            long cost = 2;
+            foreach (var c in text) cost += c is >= ' ' and < (char)127 and not ('"' or '\\' or '&' or '\'' or '+' or '<' or '>' or '`') ? 1 : 6;
+            return cost;
         }
 
         /// <summary>
-        /// Every request of the go as it is kept beside it. First every text the store masks anywhere in the go is
+        /// Every request of the go as it is kept beside it, within <paramref name="room"/> bytes as it is written
+        /// out, and how many requests found no room at all. First every text the store masks anywhere in the go is
         /// found; then everything is shown in one view, masked by name as the store masks, and by value wherever
-        /// one of those texts stands again, also as a part of another text.
+        /// one of those texts stands again, also as a part of another text. The work is counted
+        /// (<see cref="Effort"/>): where it is not to be done, for its amount, its time or because the driver was
+        /// told to stop, a value says so in its place, and no value is ever shown that was not looked through
+        /// against every text that is hidden.
         /// </summary>
-        private List<AppHttpExchange> Trace()
+        private (List<AppHttpExchange> Exchanges, int LeftOut) Trace(long room, CancellationToken ct)
         {
+            var effort = new Effort(ct);
             var secret = new HashSet<string>(StringComparer.Ordinal);
             foreach (var m in made)
             {
+                if (!effort.Spend(m.Given.Length)) break;
                 try { Find(JsonNode.Parse(m.Given), secret); }
                 catch (JsonException) { }
                 foreach (var p in m.Parts)
+                {
+                    if (!effort.Spend((long)p.Expected.Expected.Length + p.Seen.Actual.Length)) break;
                     try
                     {
                         Find(Standing(Where(p.Expected), p.Expected.Expected), secret);
                         Find(Standing(p.Under, p.Seen.Actual), secret);
                     }
                     catch (JsonException) { }
+                }
+                if (effort.Spent) break;
             }
             var view = new AppSecrets.View();
-            var forms = new List<(string Form, string With)>();
-            foreach (var text in secret.OrderBy(s => s, StringComparer.Ordinal))
+            var forms = new Forms();
+            if (!effort.Spent)
             {
-                var mask = view.Mask(text);
-                // Any length where it is the whole of a value; as a part of another text only where it is long enough to be no accident.
-                forms.Add(("\"" + Inside(text) + "\"", "\"" + mask + "\""));
-                if (text.Length < LeastPart) continue;
-                forms.Add((Inside(text), mask));
-                forms.Add((text, mask));
+                foreach (var text in secret.OrderBy(s => s, StringComparer.Ordinal))
+                {
+                    if (!effort.Spend(text.Length)) break;
+                    var mask = view.Mask(text);
+                    // Any length where it is the whole of a value; as a part of another text only where it is long enough to be no accident.
+                    forms.Add("\"" + Inside(text) + "\"", "\"" + mask + "\"");
+                    if (text.Length < LeastPart) continue;
+                    forms.Add(Inside(text), mask);
+                    forms.Add(text, mask);
+                }
+                foreach (var (name, whole) in captured.OrderBy(c => c.Key, StringComparer.Ordinal))
+                {
+                    // What is longer than anything that can stand in a path is no id: it is its name where it is kept and compared with, and is not looked for elsewhere.
+                    if (whole.Length > MostKeptPart * 6 + 2) continue;
+                    var text = whole.StartsWith('"') ? JsonNode.Parse(whole)!.GetValue<string>() : whole;
+                    if (text.Length is < LeastKeptPart or > MostKeptPart) continue;
+                    forms.Add(Inside(text), "{" + name + "}");
+                    forms.Add(text, "{" + name + "}");
+                }
+                forms.Ready();
             }
-            foreach (var (name, whole) in captured.OrderBy(c => c.Key, StringComparer.Ordinal))
-            {
-                var text = whole.StartsWith('"') ? JsonNode.Parse(whole)!.GetValue<string>() : whole;
-                if (text.Length < LeastKeptPart) continue;
-                forms.Add((Inside(text), "{" + name + "}"));
-                forms.Add((text, "{" + name + "}"));
-            }
-            forms = [.. forms.Where(f => f.Form.Length > 0).DistinctBy(f => f.Form).OrderByDescending(f => f.Form.Length)];
+
+            // Nothing below shows a value once the work is not to be done: the texts to hide may then not all be known.
+            string Replaced(string text, int max) => effort.Spent ? AppHttpDelivery.NoTime : Shown(text, forms, max, effort) ?? AppHttpDelivery.NoTime;
 
             string Value(string[] under, string value, int max)
             {
+                if (!effort.Spend(value.Length)) return AppHttpDelivery.NoTime;
                 try
                 {
                     var shown = view.Shown(Canonical.Text(Standing(under, value))) ?? "";
                     var before = string.Concat(under.Select(name => "{" + AppText.Json(Canonical.Text(JsonValue.Create(AppSecrets.View.Literal(name)))) + ":"));
-                    return shown.StartsWith(before, StringComparison.Ordinal) && shown.Length >= before.Length + under.Length ? Bound(Replaced(shown[before.Length..^under.Length], forms), max) : view.Mask(value);
+                    return shown.StartsWith(before, StringComparison.Ordinal) && shown.Length >= before.Length + under.Length ? Replaced(shown[before.Length..^under.Length], max) : view.Mask(value);
                 }
                 catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException or FormatException or FactRefused) { return view.Mask(value); }
             }
 
-            return [.. made.Select(m => new AppHttpExchange(m.Step, m.Method, Bound(Replaced(m.Route, forms), MaxGiven), Bound(Replaced(view.Shown(m.Given) ?? "", forms), MaxGiven), m.Result, m.Tries, m.Ms, m.Status, m.Bytes, m.Why, m.Inspection,
-                [.. m.Parts.Select(p => new AppHttpCompared(p.Expected.Id, p.Seen.Outcome, Value(Where(p.Expected), p.Expected.Expected, MaxShown),
-                    p.ByName != null ? "{" + p.ByName + "}" : Value(p.Under, p.Seen.Actual, MaxShown), p.Seen.Absent, p.Seen.Why, p.Seen.Reason, p.Seen.Rule))]))];
+            // The room is given out in three rounds, each in the order of doing: every request with what it came to; every thing compared with how it came out; then the values.
+            var noRoom = Cost(AppHttpDelivery.NoRoom);
+            var listed = 0;
+            for (; listed < made.Count; listed++)
+            {
+                var bare = 256 + Cost(made[listed].Step) + Cost(made[listed].Method) + Cost(made[listed].Result) + 2 * noRoom;
+                if (bare > room) break;
+                room -= bare;
+            }
+            var counts = new int[listed];
+            for (var (k, full) = (0, false); k < listed && !full; k++)
+                foreach (var p in made[k].Parts)
+                {
+                    var bare = 96 + Cost(p.Expected.Id) + Cost(p.Seen.Outcome) + Cost(p.Seen.Reason) + Cost(p.Seen.Rule) + 2 * noRoom;
+                    if (bare > room)
+                    {
+                        full = true;
+                        break;
+                    }
+                    room -= bare;
+                    counts[k]++;
+                }
+            var dry = false;
+            string Room(Func<string> shown)
+            {
+                if (dry) return AppHttpDelivery.NoRoom;
+                var text = shown();
+                if (Cost(text) - noRoom > room)
+                {
+                    dry = true;
+                    return AppHttpDelivery.NoRoom;
+                }
+                room -= Cost(text) - noRoom;
+                return text;
+            }
+            string? Said(string? because)
+            {
+                if (because == null) return null;
+                if (!dry && Cost(because = Bound(because, MaxGiven)) - 4 <= room)
+                {
+                    room -= Cost(because) - 4;
+                    return because;
+                }
+                dry = true;
+                if (noRoom - 4 > room) return null;
+                room -= noRoom - 4;
+                return AppHttpDelivery.NoRoom;
+            }
+
+            var exchanges = new List<AppHttpExchange>(listed);
+            for (var k = 0; k < listed; k++)
+            {
+                var m = made[k];
+                var route = Room(() => Replaced(m.Route, MaxGiven));
+                var given = Room(() => effort.Spend(m.Given.Length) ? Replaced(view.Shown(m.Given) ?? "", MaxGiven) : AppHttpDelivery.NoTime);
+                var because = Said(m.Why);
+                var compared = new List<AppHttpCompared>(counts[k]);
+                foreach (var p in m.Parts.Take(counts[k]))
+                {
+                    var expected = Room(() => Value(Where(p.Expected), p.Expected.Expected, MaxShown));
+                    var observed = Room(() => p.ByName != null ? "{" + p.ByName + "}" : Value(p.Under, p.Seen.Actual, MaxShown));
+                    compared.Add(new AppHttpCompared(p.Expected.Id, p.Seen.Outcome, expected, observed, p.Seen.Absent, Said(p.Seen.Why), p.Seen.Reason, p.Seen.Rule));
+                }
+                exchanges.Add(new AppHttpExchange(m.Step, m.Method, route, given, m.Result, m.Tries, m.Ms, m.Status, m.Bytes, because, m.Inspection, compared) { LeftOut = m.Parts.Count - counts[k] });
+            }
+            return (exchanges, made.Count - listed);
         }
     }
 

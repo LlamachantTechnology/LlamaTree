@@ -58,6 +58,40 @@ public class EngineeringApplicationHttpTraceTests
         Assert.All(Enumerable.Range(0, 12), g => Assert.Equal(Held, Of(go, $"g{g}/json.note").Outcome));
         Assert.Equal(NotObserved, Of(go, "last/status").Outcome);
         Assert.Equal(14, go.Exchanges.Count);
+        // Beside the go every request is listed with how each thing came out. The values were more than is gone through after being told to stop, and say so.
+        Assert.Equal(26, go.Exchanges.Sum(e => e.Compared.Count));
+        Assert.Equal((Held, AppHttpDelivery.NoTime), (Compared(go, "g11", "json.note").Outcome, Compared(go, "g11", "json.note").Observed));
+        Assert.DoesNotContain("aaaa", go.ToJson().ToJsonString());
+    }
+
+    [Fact]
+    public async Task Long_texts_that_are_masked_are_found_inside_other_texts_each_as_itself_and_a_text_that_only_begins_like_one_is_shown()
+    {
+        // Three keys of 300 characters that begin alike for 100, each under a name that says a secret; and beside them texts that hold one of them, and one that holds only such a beginning.
+        var begin = string.Concat(Enumerable.Range(0, 100).Select(i => (char)('a' + i % 26)));
+        string Key(char c) => begin + new string(c, 200);
+        var pinned = Pinned("booking.keys", Get("look", "/keys", 200, new JsonObject
+        {
+            ["apiKey"] = AText(), ["token"] = AText(), ["password"] = AText(), ["first"] = AText(), ["third"] = AText(), ["like"] = AText(), ["both"] = AText(),
+        }));
+        await using var app = new LoopbackApp(_ => Answer.Json(200, new JsonObject
+        {
+            ["apiKey"] = Key('x'), ["token"] = Key('y'), ["password"] = Key('z'),
+            ["first"] = "the first is " + Key('x') + ".", ["third"] = "the third is " + Key('z') + ".", ["like"] = "no key: " + begin + new string('w', 200) + ".", ["both"] = Key('y') + Key('x'),
+        }.ToJsonString()));
+
+        var go = await DriveAsync(pinned, app.Origin);
+
+        Assert.Equal((AppCompletion.Complete, 8), (go.Completion, go.Assertions.Count(a => a.Outcome == Held)));
+        string Mask(string field) => Compared(go, "look", "json." + field).Observed.Trim('"');
+        Assert.All(new[] { "apiKey", "token", "password" }, field => Assert.StartsWith("(not shown #", Mask(field)));
+        Assert.Equal(3, new[] { Mask("apiKey"), Mask("token"), Mask("password") }.Distinct().Count());
+        Assert.Equal(($"\"the first is {Mask("apiKey")}.\"", $"\"the third is {Mask("password")}.\"", $"\"{Mask("token")}{Mask("apiKey")}\""),
+            (Compared(go, "look", "json.first").Observed, Compared(go, "look", "json.third").Observed, Compared(go, "look", "json.both").Observed));
+        // What only begins like a key is none, and is shown as any text is: its beginning, and how long it is.
+        Assert.StartsWith("\"no key: " + begin + "wwww", Compared(go, "look", "json.like").Observed);
+        var kept = go.ToJson().ToJsonString();
+        Assert.All("xyz", c => Assert.DoesNotContain(new string(c, 8), kept));
     }
 
     [Fact]
@@ -183,7 +217,8 @@ public class EngineeringApplicationHttpTraceTests
 
         Assert.Equal((AppCompletion.Complete, 705, 705), (go.Completion, go.Assertions.Count, go.Assertions.Count(a => a.Outcome == Held)));
         Assert.True(TraceBytes(go) <= AppHttpDelivery.MaxTraceBytes, $"{TraceBytes(go)} bytes");
-        Assert.True(AfterThePass(go) <= AppArtifactLimits.MaxTraceBytes, $"{AfterThePass(go)} bytes after the pass");
+        var after = AfterThePass(go);
+        Assert.True(after <= AppArtifactLimits.MaxTraceBytes, $"{after} bytes after the pass");
         // Every request and every thing compared is still named, with how it came out; values are left out from where the room ended, and say so.
         Assert.Equal((5, 0, 705, 0), (go.Exchanges.Count, go.LeftOut, go.Exchanges.Sum(e => e.Compared.Count), go.Exchanges.Sum(e => e.LeftOut)));
         Assert.All(go.Exchanges.SelectMany(e => e.Compared), c => Assert.Equal(Held, c.Outcome));
@@ -207,7 +242,8 @@ public class EngineeringApplicationHttpTraceTests
 
         Assert.Equal((AppCompletion.Complete, 2000, 2000), (go.Completion, go.Assertions.Count, go.Assertions.Count(a => a.Outcome == Held)));
         Assert.True(TraceBytes(go) <= AppHttpDelivery.MaxTraceBytes, $"{TraceBytes(go)} bytes");
-        Assert.True(AfterThePass(go) <= AppArtifactLimits.MaxTraceBytes, $"{AfterThePass(go)} bytes after the pass");
+        var after = AfterThePass(go);
+        Assert.True(after <= AppArtifactLimits.MaxTraceBytes, $"{after} bytes after the pass");
         // Every request is there. The things compared are there in the order of doing as far as there is room, and each request says how many of its own are not.
         Assert.Equal((100, 0, 2000), (go.Exchanges.Count, go.LeftOut, go.Exchanges.Sum(e => e.Compared.Count + e.LeftOut)));
         Assert.True(go.Exchanges.Sum(e => e.LeftOut) > 0 && go.Exchanges[0].LeftOut == 0 && go.Exchanges[0].Compared.Count == 20);
