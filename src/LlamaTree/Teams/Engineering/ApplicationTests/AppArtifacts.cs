@@ -115,6 +115,14 @@ internal static class AppArtifactRefused
     public const string RawNotExported = "raw_not_exported";
     /// <summary>A record a proof rests on is removed only with its run.</summary>
     public const string RequiredRecord = "required_record";
+    /// <summary>The folder of what is kept is there, and its list is not. (A shape: nothing answers it yet.)</summary>
+    public const string IndexMissing = "index_missing";
+    /// <summary>The list is an earlier one than the caller's journal says there is. (A shape: nothing answers it yet.)</summary>
+    public const string RolledBack = "rolled_back";
+    /// <summary>Something this store did not put there stands among what is kept under the id that was made. (A shape: nothing answers it yet.)</summary>
+    public const string IdTaken = "id_taken";
+    /// <summary>A trace is kept beside its go's evidence record: the go has none. (A shape: nothing answers it yet.)</summary>
+    public const string NoEvidence = "no_evidence";
 }
 
 /// <summary>
@@ -150,6 +158,8 @@ internal sealed record AppArtifactLimits
     public const int StagingMinutes = 60;
     /// <summary>The most entries of one folder that clearing away looks at in one go.</summary>
     public const int MaxSwept = 10000;
+    /// <summary>How many times keeping is tried again under a new id where the id made was taken by something else. (A shape: nothing tries again yet.)</summary>
+    public const int IdTries = 3;
 
     public static readonly AppArtifactLimits Default = new();
 
@@ -226,7 +236,37 @@ internal sealed record AppArtifactGone(DateTime At, string Why);
 /// <param name="WholeBytes">For what is not complete: how many bytes were handed over, or how many its taker said there were.</param>
 /// <param name="WholeDigest">For a text cut here: the digest of all of it as it was after the pass, of which what is kept is the beginning. Null where it was cut before it came, and where it was longer than is looked through (<see cref="AppArtifactLimits.LookedTimes"/>).</param>
 internal sealed record AppArtifact(string Id, string Kind, string MediaType, long Bytes, string Digest, string Redaction, DateTime Created, DateTime? Expires, string Invocation, string Scenario,
-    bool Required, bool Complete, long? WholeBytes, string? WholeDigest, AppArtifactLabels Labels, AppArtifactGone? Gone = null);
+    bool Required, bool Complete, long? WholeBytes, string? WholeDigest, AppArtifactLabels Labels, AppArtifactGone? Gone = null)
+{
+    /// <summary>For what is not complete: how many bytes were handed over. (A shape: nothing sets it yet.)</summary>
+    public long? OfferedBytes { get; init; }
+
+    /// <summary>For an evidence record: what it said did not hold, one name to a line. (A shape: nothing sets it yet.)</summary>
+    public string? Said { get; init; }
+
+    /// <summary><see cref="Said"/> as a list; null where nothing is said.</summary>
+    public IReadOnlyList<string>? SaidNames => string.IsNullOrEmpty(Said) ? null : Said.Split('\n');
+}
+
+/// <summary>Which list of what is kept the caller last knew. (A shape: nothing makes or goes by one yet.)</summary>
+internal sealed record AppAnchor(long Generation, string Digest);
+
+/// <summary>What there is to hand to the judge for one go.</summary>
+internal static class AppDeliveredState
+{
+    public const string None = "none";
+    public const string Evidence = "evidence";
+    public const string Unreadable = "unreadable";
+}
+
+/// <summary>What <see cref="AppArtifacts.Observation"/> answers. (A shape: it is what was answered before, in a wrapper.)</summary>
+internal sealed record AppDelivered(string State, AppObservation? Observation);
+
+/// <summary>What this run's store keeps under an id a record names. (A shape: nothing is compared yet.)</summary>
+internal sealed record AppResolved(AppArtifactState Kept, IReadOnlyList<string> Differs)
+{
+    public bool Agrees => Differs.Count == 0;
+}
 
 /// <summary>Something handed over to be kept.</summary>
 /// <param name="Kind">An <see cref="AppArtifactKind"/>.</param>
@@ -296,6 +336,9 @@ internal static class AppProofState
 internal sealed record AppProof(string Invocation, string State, string? Code, string? Why, IReadOnlyList<AppArtifactState> Records, IReadOnlyList<AppArtifactState> Attachments)
 {
     public bool Stands => State == AppProofState.Stands;
+
+    /// <summary>For a proof that is invalid: what the go's evidence record said did not hold. (A shape: nothing sets it yet.)</summary>
+    public IReadOnlyList<string>? Said { get; init; }
 }
 
 /// <summary>That the person allowed pictures to be taken for a run, where and when.</summary>
@@ -398,6 +441,17 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
 
     /// <summary>The run this store is of.</summary>
     public string Run => run ?? "";
+
+    /// <summary>The list this store last read or wrote. (A shape: there is none yet.)</summary>
+    public AppAnchor? Anchor => null;
+
+    /// <summary>Says which list the caller's journal knows. (A shape: nothing goes by it yet.)</summary>
+    public AppArtifacts Expect(AppAnchor anchor) => this;
+
+    /// <summary>What there is to hand to the judge for the go. (A shape: what was answered before, called evidence where it is and unreadable where not.)</summary>
+    public AppOutcome<AppDelivered> Observation(string ofRun, string invocation, string scenario) =>
+        Observed(ofRun, invocation, scenario) is { Value: { } read } ? new AppOutcome<AppDelivered>(new AppDelivered(read.Evidence != null ? AppDeliveredState.Evidence : AppDeliveredState.Unreadable, read))
+            : AppOutcome<AppDelivered>.No(Observed(ofRun, invocation, scenario).Code!, Observed(ofRun, invocation, scenario).Why!);
 
     private string Root => Path.Combine(runFolder, FolderName);
     private string IndexPath => Path.Combine(Root, IndexFile);
@@ -941,7 +995,7 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
     /// for). Where the go's proof does not stand, what is given is a delivery that can't be read, with why: the
     /// judge then goes by nothing of that go, and no pass rests on it. Busy is no answer, and is said as that.
     /// </summary>
-    public AppOutcome<AppObservation> Observation(string ofRun, string invocation, string scenario) => Safely(() =>
+    private AppOutcome<AppObservation> Observed(string ofRun, string invocation, string scenario) => Safely(() =>
     {
         var asked = Proof(ofRun, invocation);
         if (asked.Value is not { } proof) return No<AppObservation>(asked.Code!, asked.Why!);

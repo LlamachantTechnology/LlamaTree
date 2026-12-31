@@ -10,7 +10,11 @@ namespace LlamaTree.Teams.Engineering.ApplicationTests;
 /// <param name="Presence">An <see cref="AppPresence"/>, as it was found when the record was made.</param>
 /// <param name="Went">When it was removed, where it was.</param>
 internal sealed record AppEvidenceAttachment(string Id, string Kind, string MediaType, long Bytes, string Digest, string Redaction, string Presence, bool Required, bool Complete, long? WholeBytes, string? Went,
-    string? Title, string? Url, string? FileName, string? Sample);
+    string? Title, string? Url, string? FileName, string? Sample)
+{
+    /// <summary>For what is not complete: how many bytes were handed over. (A shape: nothing sets it yet.)</summary>
+    public long? OfferedBytes { get; init; }
+}
 
 /// <summary>One thing a scenario expects, as a record says it: its name, what comparing came to, and what was expected and seen as they are shown.</summary>
 /// <param name="Outcome">An <see cref="AppCompare"/>.</param>
@@ -192,7 +196,9 @@ internal static class AppEvidenceRecord
     /// something this run does not keep, and one whose digest is another than what is kept, are refused, and
     /// nothing is read, opened or fetched for any of them.
     /// </summary>
-    public static AppOutcome<AppArtifactState> Resolve(AppArtifacts store, AppEvidenceAttachment named) => store.Look(new AppArtifactRef(store.Run, named.Id, named.Digest));
+    /// <remarks>(The scenario and the go the record says it is of are shapes: nothing is compared with them yet.)</remarks>
+    public static AppOutcome<AppResolved> Resolve(AppArtifacts store, AppEvidenceSummary scenario, AppEvidenceGo go, AppEvidenceAttachment named) =>
+        store.Look(new AppArtifactRef(store.Run, named.Id, named.Digest)) is var looked && looked.Value is { } kept ? new AppOutcome<AppResolved>(new AppResolved(kept, [])) : AppOutcome<AppResolved>.No(looked.Code!, looked.Why!);
 
     private static readonly JsonSerializerOptions Spans = new();
 

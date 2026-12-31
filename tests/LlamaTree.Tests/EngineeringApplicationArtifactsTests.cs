@@ -57,7 +57,8 @@ public class EngineeringApplicationArtifactsTests
         // And it is given to nobody: not by the person's own export either.
         Assert.Equal(AppArtifactRefused.RawNotExported, No(store.Export(Person, Ref(kept))));
         var read = Kept(store.Observation(Run, Go, Scenario));
-        Assert.Equal($"\"{Issued}\"", read.Evidence!.Assertions.Single(a => a.Step + "/" + a.Id == Code).Actual);
+        Assert.Equal(AppDeliveredState.Evidence, read.State);
+        Assert.Equal($"\"{Issued}\"", read.Observation!.Evidence!.Assertions.Single(a => a.Step + "/" + a.Id == Code).Actual);
     }
 
     [Fact]
@@ -173,6 +174,7 @@ public class EngineeringApplicationArtifactsTests
     {
         using var place = new Place();
         var store = place.Store();
+        Keep(store, Evidence());
         var kept = Keep(store, Trace(TraceOf($"the application answered: token {Issued} expired for {HomePath}")));
         Assert.Equal((AppRedaction.Redacted, AppArtifactKind.Json, true, (DateTime?)null), (kept.Redaction, kept.MediaType, kept.Required, kept.Expires));
         var text = Text(Kept(store.Read(Ref(kept))).Bytes);
@@ -412,7 +414,7 @@ public class EngineeringApplicationArtifactsTests
         var text = "é" + string.Concat(Enumerable.Repeat("éa", 60));
         var kept = Keep(store, Console(text));
         Assert.False(kept.Complete);
-        Assert.Equal((long)Utf8(text).Length, kept.WholeBytes);
+        Assert.Equal(((long?)Utf8(text).Length, (long?)Utf8(text).Length), (kept.WholeBytes, kept.OfferedBytes));
         Assert.Equal("sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Utf8(text))), kept.WholeDigest);
         var bytes = Kept(store.Read(Ref(kept))).Bytes;
         Assert.InRange(bytes.Length, 62, 64);
@@ -420,12 +422,19 @@ public class EngineeringApplicationArtifactsTests
         Assert.StartsWith(Text(bytes), text);
         // One longer than is looked through at all: cut, its length said, and nothing said of what the rest came to.
         var long_ = Keep(store, Console(string.Concat(Enumerable.Repeat("a line of words\n", 200)), "go-7"));
-        Assert.Equal((false, (long?)3200, (string?)null), (long_.Complete, long_.WholeBytes, long_.WholeDigest));
+        Assert.Equal((false, (long?)null, (long?)3200, (string?)null), (long_.Complete, long_.WholeBytes, long_.OfferedBytes, long_.WholeDigest));
         // One that came cut already says so, with how long its taker said all of it was; one that is whole says nothing of the kind.
         var cut = Keep(store, Console("the first lines only") with { CutFrom = 5000 });
-        Assert.Equal((false, (long?)5000, (string?)null), (cut.Complete, cut.WholeBytes, cut.WholeDigest));
+        Assert.Equal((false, (long?)null, (long?)5000, (string?)null), (cut.Complete, cut.WholeBytes, cut.OfferedBytes, cut.WholeDigest));
         var whole = Keep(store, Crash("all of it", "go-6"));
-        Assert.Equal((true, (long?)null, (string?)null), (whole.Complete, whole.WholeBytes, whole.WholeDigest));
+        Assert.Equal((true, (long?)null, (long?)null, (string?)null), (whole.Complete, whole.WholeBytes, whole.OfferedBytes, whole.WholeDigest));
+        // How long all of it was is measured as what is kept is: after the pass. What was handed over is said apart.
+        var secret = $"password={Password}\n" + string.Concat(Enumerable.Repeat("a line of words\n", 8));
+        var passed = Utf8(AppArtifactText.Redact(secret, machine: Machine).Text);
+        var shorter = Keep(store, Console(secret, "go-8"));
+        Assert.NotEqual(passed.Length, Utf8(secret).Length);
+        Assert.Equal((false, (long?)passed.Length, (long?)Utf8(secret).Length, "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(passed))), (shorter.Complete, shorter.WholeBytes, shorter.OfferedBytes, shorter.WholeDigest));
+        Assert.StartsWith(Text(Kept(store.Read(Ref(shorter))).Bytes), Text(passed));
         Assert.Equal(AppArtifactRefused.Invalid, No(store.Keep(Console("longer than it is said to have been", "go-2") with { CutFrom = 3 })));
         // A record and a picture are never kept cut: too long is refused.
         var limits = Small with { EvidenceBytes = 100, TraceBytes = 50, ScreenshotBytes = 60 };
@@ -718,7 +727,9 @@ public class EngineeringApplicationArtifactsTests
         var proof = Kept(store.Proof(Run, Go));
         Assert.Equal((AppProofState.Invalid, AppArtifactRefused.Altered, false), (proof.State, proof.Code, proof.Stands));
         Assert.Equal(AppArtifactRefused.Altered, No(store.Read(Ref(evidence))));
-        var observed = Kept(store.Observation(Run, Go, Scenario));
+        var delivered = Kept(store.Observation(Run, Go, Scenario));
+        Assert.Equal(AppDeliveredState.Unreadable, delivered.State);
+        var observed = delivered.Observation!;
         Assert.Null(observed.Evidence);
         Assert.Equal((Go, Scenario), (observed.Invocation, observed.Scenario));
         Assert.NotEqual(AppFact.Passed, Only(Judge(pinned, Candidate(), store)).State);
@@ -729,19 +740,20 @@ public class EngineeringApplicationArtifactsTests
         Assert.True(Kept(store.Proof(Run, Go)).Stands);
         File.AppendAllText(place.KeptFile(trace.Id), " ");
         Assert.Equal((AppProofState.Invalid, AppArtifactRefused.Altered), (Kept(store.Proof(Run, Go)).State, Kept(store.Proof(Run, Go)).Code));
-        Assert.Null(Kept(store.Observation(Run, Go, Scenario)).Evidence);
+        Assert.Null(Kept(store.Observation(Run, Go, Scenario)).Observation!.Evidence);
 
         // Removed: lost, and said as that. A go nothing was ever kept for has no proof at all.
         File.Delete(path);
         Assert.Equal((AppProofState.Invalid, AppArtifactRefused.Missing), (Kept(store.Proof(Run, Go)).State, Kept(store.Proof(Run, Go)).Code));
         Assert.Equal(AppArtifactRefused.Missing, No(store.Read(Ref(evidence))));
         Assert.Equal(AppProofState.NotKept, Kept(store.Proof(Run, "go-never")).State);
-        Assert.Null(Kept(store.Observation(Run, "go-never", Scenario)).Evidence);
+        // Nothing was kept for it: that is no delivery at all, and is not handed on as one that can't be read.
+        Assert.Equal(new AppDelivered(AppDeliveredState.None, null), Kept(store.Observation(Run, "go-never", Scenario)));
     }
 
     /// <summary>What the scenario comes to when the judge is given exactly what the store gives for the go.</summary>
     private static AppJudgment Judge(AppPinned pinned, AppTarget target, AppArtifacts store, params string[] goes) =>
-        Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], target.Hosting(pinned, goes.Length == 0 ? [Go] : goes), [.. (goes.Length == 0 ? [Go] : goes).Select(go => Kept(store.Observation(Run, go, Scenario)))]));
+        Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], target.Hosting(pinned, goes.Length == 0 ? [Go] : goes), Delivered(store, goes.Length == 0 ? [Go] : goes)));
 
     [Fact]
     public void What_is_optional_and_missing_expired_or_removed_is_said_and_the_proof_stands()
@@ -789,7 +801,7 @@ public class EngineeringApplicationArtifactsTests
         proof = Kept(store.Proof(Run, Go));
         Assert.True(proof.Stands);
         Assert.Equal([AppPresence.Expired, AppPresence.Expired, AppPresence.Deleted], proof.Attachments.Select(a => a.Presence));
-        Assert.NotNull(Kept(store.Observation(Run, Go, Scenario)).Evidence);
+        Assert.NotNull(Kept(store.Observation(Run, Go, Scenario)).Observation!.Evidence);
     }
 
     // ---------------------------------------------------------------- the list is the host's
@@ -814,7 +826,8 @@ public class EngineeringApplicationArtifactsTests
         File.WriteAllText(place.Index(), list.ToJsonString());
         Assert.Equal(AppArtifactRefused.IndexAltered, No(store.Read(Ref(kept))));
         Assert.Equal((AppProofState.Invalid, AppArtifactRefused.IndexAltered), (Kept(store.Proof(Run, Go)).State, Kept(store.Proof(Run, Go)).Code));
-        Assert.Null(Kept(store.Observation(Run, Go, Scenario)).Evidence);
+        var unread = Kept(store.Observation(Run, Go, Scenario));
+        Assert.Equal((AppDeliveredState.Unreadable, null), (unread.State, unread.Observation!.Evidence));
         Assert.Equal(AppArtifactRefused.IndexAltered, No(store.Keep(Console("a line"))));
         Assert.Equal(AppArtifactRefused.IndexAltered, No(store.Recover()));
         Assert.True(File.Exists(place.KeptFile(kept.Id)), "Clearing away removed something while the list could not be gone by.");
@@ -824,8 +837,9 @@ public class EngineeringApplicationArtifactsTests
         File.WriteAllText(place.Index(), list.ToJsonString());
         Assert.Equal(AppArtifactRefused.IndexAltered, No(store.List(Run)));
         Assert.Equal(AppArtifactRefused.IndexAltered, No(place.Store(key: [.. key.Reverse()]).List(Run)));
+        // (A list taken away is not "nothing kept": the folder is never without one.)
         File.Delete(place.Index());
-        Assert.Equal(AppProofState.NotKept, Kept(store.Proof(Run, Go)).State);
+        Assert.Equal((AppProofState.Invalid, AppArtifactRefused.IndexMissing), (Kept(store.Proof(Run, Go)).State, Kept(store.Proof(Run, Go)).Code));
         // The limit, said as it is: with no key the same change is not seen, since nothing holds the list to anything.
         File.WriteAllText(place.Index(), list.ToJsonString());
         Assert.True(Kept(place.Store().Proof(Run, Go)).Stands);

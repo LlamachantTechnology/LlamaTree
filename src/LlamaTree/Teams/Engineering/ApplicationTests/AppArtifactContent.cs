@@ -221,6 +221,15 @@ internal static partial class AppArtifactText
     private static readonly Regex AMask = new(@"\(not shown #[0-9]+, (?:empty|1 character|[0-9]+ characters)(?:, has blanks)?\)", Linear);
     private const string MaskBegins = "(not shown";
 
+    /// <summary>What stands, as one line, where a block between "-----BEGIN" and "-----END" was. (A shape: nothing writes it yet.)</summary>
+    public const string LeftOutBlock = "(a block left out: a key or a certificate, from its first line to its last)";
+
+    /// <summary>How many lines after "-----BEGIN" are left out where no "-----END" comes. (A shape.)</summary>
+    public const int MaxBlockLines = 400;
+
+    /// <summary>A kept text with what would act where it is printed written out. (A shape: the text as it is.)</summary>
+    public static string Neutral(string text) => text;
+
     /// <summary>A text as it is after the pass, with how many places were marked in it and how many lines were left out whole.</summary>
     internal sealed record Passed(string Text, int Places, int LinesLeftOut);
 

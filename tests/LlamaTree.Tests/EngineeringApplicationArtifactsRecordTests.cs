@@ -74,7 +74,7 @@ public class EngineeringApplicationArtifactsRecordTests
             Crash = Kept(Store.Keep(AppKeeping.Crash($"Unhandled exception at {HomePath}\\app.dll: Cookie: sid={CookieValue}")));
         }
 
-        public AppScenarioResult Judged() => Only(Ask(new AppJudgeRequest(true, [new AppAsked(Pinned)], Candidate().Hosting(Pinned, Go), [Kept(Store.Observation(Run, Go, Scenario))])));
+        public AppScenarioResult Judged() => Only(Ask(new AppJudgeRequest(true, [new AppAsked(Pinned)], Candidate().Hosting(Pinned, Go), Delivered(Store, Go))));
 
         public AppEvidenceSummary Summary(AppScenarioResult? judged = null) => AppEvidenceRecord.Of(judged ?? Judged(), Candidate(), Pinned.Spec, Store, machine: Machine);
 
@@ -135,6 +135,100 @@ public class EngineeringApplicationArtifactsRecordTests
         Assert.Equal(AppRefused.NotAllowed, No(told.Store.Export(AppSpecs.Writer, Ref(told.Printed))));
         // Nothing seeded is anywhere in the store but in the one raw record.
         Assert.Equal([told.Place.KeptFile(told.Evidence.Id)], Files(told.Place.Root()).Where(f => f.Text.Contains(Marker) || f.Text.Contains(Account)).Select(f => f.Path));
+    }
+
+    public static TheoryData<string, string> OwnSecrets() => new()
+    {
+        { "Zx9!kQ2p", "kQ2p" },
+        { "q\"7\\w!x", "w!x" },
+        { "<p&1", "p&1" },
+    };
+
+    [Theory]
+    [MemberData(nameof(OwnSecrets))]
+    public void A_secret_the_scenario_itself_sends_is_in_neither_the_JSON_nor_the_text_of_the_record_down_to_the_shortest_that_is_looked_for(string secret, string part)
+    {
+        using var place = new Place();
+        var pinned = Pinned(s =>
+        {
+            s["intent"] = AppIntent.Feature;
+            s["steps"]![0]!["body"]!["password"] = secret;
+        });
+        Assert.Contains(secret, AppArtifactText.Secrets(pinned.Spec));
+        Assert.Equal(4, AppArtifactText.ShortestSecret);
+        var store = place.Store();
+        // The application repeats what it was sent, alone and inside a JSON text of its own: the scenario fails on it, and the judge says what was seen.
+        var said = System.Text.Json.JsonSerializer.Serialize("login failed for " + secret + " in " + System.Text.Json.JsonSerializer.Serialize(new { given = secret }));
+        Kept(store.Keep(new AppArtifactOffer(AppArtifactKind.Evidence, Go, Scenario, EvidenceBytes(Go, pinned, (Code, said))) { Spec = pinned.Spec }));
+        var judged = Judged(store, pinned, Go);
+        Assert.Equal(AppFact.Failed, judged.State);
+        var record = RecordParts.Evidence([AppEvidenceRecord.Of(judged, Candidate(), pinned.Spec, store, machine: Machine)]);
+        Agree(record);
+        var seen = (string?)record[0]!["goes"]![0]!["things"]!.AsArray().Single(t => (string)t!["name"]! == Code)!["seen"];
+        Assert.Contains("login failed for", seen);
+        foreach (var written in new[] { record.ToJsonString(), Written(record), AppEvidenceRecord.Protected(record, Machine).ToJsonString(), seen! })
+            Assert.False(written.Contains(part, StringComparison.Ordinal), $"The scenario\u0027s own secret stands in the record: {written}");
+    }
+
+    [Fact]
+    public void A_pair_inside_a_JSON_text_that_the_application_answered_is_taken_out_of_the_record()
+    {
+        using var place = new Place();
+        var store = place.Store();
+        var inner = System.Text.Json.JsonSerializer.Serialize(new { user = "bob", password = "SEEDEDinner", note = "kept" });
+        Kept(store.Keep(AppKeeping.Evidence(Go, (Code, System.Text.Json.JsonSerializer.Serialize(new { body = inner })))));
+        var judged = Judged(store, Feature, Go);
+        var record = RecordParts.Evidence([AppEvidenceRecord.Of(judged, Candidate(), Feature.Spec, store, machine: Machine)]);
+        Agree(record);
+        foreach (var written in new[] { record.ToJsonString(), Written(record) })
+        {
+            Assert.DoesNotContain(Marker, written);
+            Assert.Contains("bob", written);
+        }
+    }
+
+    [Fact]
+    public void What_a_record_names_is_answered_as_the_store_s_own_entry_and_a_claim_that_differs_is_said_to()
+    {
+        using var told = new Told();
+        var summary = told.Summary();
+        var go = summary.Goes[0];
+        var (evidence, printed) = (go.Attachments.Single(a => a.Kind == AppArtifactKind.Evidence), go.Attachments.Single(a => a.Kind == AppArtifactKind.Console));
+        var honest = Kept(AppEvidenceRecord.Resolve(told.Store, summary, go, evidence));
+        Assert.True(honest.Agrees);
+        Assert.Equal((told.Evidence.Id, AppArtifactKind.Evidence, AppRedaction.Raw, AppPresence.Present), (honest.Kept.Artifact.Id, honest.Kept.Artifact.Kind, honest.Kept.Artifact.Redaction, honest.Kept.Presence));
+        // A record from elsewhere names the raw evidence record of this run as a printed text that went through the pass, of another go at another scenario.
+        var claim = evidence with { Kind = AppArtifactKind.Console, MediaType = AppArtifactKind.Text, Redaction = AppRedaction.Redacted, Required = false, Bytes = 3 };
+        var differing = Kept(AppEvidenceRecord.Resolve(told.Store, summary with { Scenario = "booking.other" }, go with { Invocation = "go-9" }, claim));
+        Assert.False(differing.Agrees);
+        Assert.Equal(new[] { "bytes", "invocation", "kind", "redaction", "required", "scenario" }, differing.Differs.Order(StringComparer.Ordinal));
+        // What is answered is what the store keeps, whatever the record called it: it is raw, a record, of this go.
+        Assert.Equal((AppArtifactKind.Evidence, AppRedaction.Raw, true, Go, Scenario), (differing.Kept.Artifact.Kind, differing.Kept.Artifact.Redaction, differing.Kept.Artifact.Required, differing.Kept.Artifact.Invocation, differing.Kept.Artifact.Scenario));
+        Assert.Equal(["invocation"], Kept(AppEvidenceRecord.Resolve(told.Store, summary, go with { Invocation = "go-9" }, printed)).Differs);
+        Assert.Equal(["redaction"], Kept(AppEvidenceRecord.Resolve(told.Store, summary, go, evidence with { Redaction = AppRedaction.Redacted })).Differs);
+    }
+
+    [Fact]
+    public void A_text_that_was_cut_says_in_the_record_how_much_was_handed_over_and_how_long_it_was_after_the_pass()
+    {
+        using var place = new Place();
+        var store = place.Store(limits: new AppArtifactLimits { ConsoleBytes = 64 });
+        Kept(store.Keep(AppKeeping.Evidence()));
+        var text = $"password={Password}\n" + string.Concat(Enumerable.Repeat("a line of words\n", 8));
+        var cut = Kept(store.Keep(AppKeeping.Console(text)));
+        var came = Kept(store.Keep(AppKeeping.Crash("the first lines only") with { CutFrom = 5000 }));
+        var summary = AppEvidenceRecord.Of(Judged(store, Feature, Go), Candidate(), Feature.Spec, store, machine: Machine);
+        var named = summary.Goes[0].Attachments;
+        Assert.Equal((false, cut.WholeBytes, (long?)Utf8(text).Length), named.Where(a => a.Id == cut.Id).Select(a => (a.Complete, a.WholeBytes, a.OfferedBytes)).Single());
+        Assert.Equal((false, (long?)null, (long?)5000), named.Where(a => a.Id == came.Id).Select(a => (a.Complete, a.WholeBytes, a.OfferedBytes)).Single());
+        Assert.NotEqual(cut.WholeBytes, cut.OfferedBytes);
+        var part = RecordParts.Evidence([summary]);
+        Agree(part);
+        Assert.Contains("\"offeredBytes\":5000", part.ToJsonString());
+        Assert.Contains("`5000` bytes handed over", Written(part));
+        // Read back from the JSON, it says the same.
+        Assert.Equal(named.Select(a => (a.Id, a.WholeBytes, a.OfferedBytes)), AppEvidenceRecord.Read(part, protect: false)[0].Goes[0].Attachments.Select(a => (a.Id, a.WholeBytes, a.OfferedBytes)));
+        Assert.Equal(named.Select(a => (a.Id, a.WholeBytes, a.OfferedBytes)), AppEvidenceRecord.Read(part, machine: Machine)[0].Goes[0].Attachments.Select(a => (a.Id, a.WholeBytes, a.OfferedBytes)));
     }
 
     [Fact]
@@ -298,10 +392,10 @@ public class EngineeringApplicationArtifactsRecordTests
         var odd = named[^1];
         Assert.Equal((AppEvidenceRecord.Unknown, AppEvidenceRecord.Unknown, AppEvidenceRecord.Unknown, AppEvidenceRecord.Unknown, AppEvidenceRecord.Unknown), (odd.Kind, odd.MediaType, odd.Redaction, odd.Presence, odd.Went));
         // What it names is looked for in this run's own store, by the id, and nowhere else.
-        Assert.All(named.Skip(5).Take(4), a => Assert.Equal(AppArtifactRefused.NotAnId, No(AppEvidenceRecord.Resolve(told.Store, a))));
-        Assert.Equal(AppArtifactRefused.NotThisRuns, No(AppEvidenceRecord.Resolve(told.Store, named[^2])));
-        Assert.Equal(AppPresence.Present, Kept(AppEvidenceRecord.Resolve(told.Store, named[2])).Presence);
-        Assert.Equal(AppArtifactRefused.Altered, No(AppEvidenceRecord.Resolve(told.Store, named[2] with { Digest = other.Digest })));
+        Assert.All(named.Skip(5).Take(4), a => Assert.Equal(AppArtifactRefused.NotAnId, No(AppEvidenceRecord.Resolve(told.Store, read[0], read[0].Goes[0], a))));
+        Assert.Equal(AppArtifactRefused.NotThisRuns, No(AppEvidenceRecord.Resolve(told.Store, read[0], read[0].Goes[0], named[^2])));
+        Assert.Equal(AppPresence.Present, Kept(AppEvidenceRecord.Resolve(told.Store, read[0], read[0].Goes[0], named[2])).Kept.Presence);
+        Assert.Equal(AppArtifactRefused.Altered, No(AppEvidenceRecord.Resolve(told.Store, read[0], read[0].Goes[0], named[2] with { Digest = other.Digest })));
         Assert.Equal("somebody's", File.ReadAllText(secret));
         // For a person it is text and nothing that acts: every value is in a code span, and what it says is what the protected JSON says.
         Agree(shown);
@@ -401,7 +495,7 @@ public class EngineeringApplicationArtifactsRecordTests
                 Assert.Equal(kept.Select(k => (k.Id, k.Created, k.Expires, k.Bytes, k.Digest, k.Labels)), again.Select(a => (a.Artifact.Id, a.Artifact.Created, a.Artifact.Expires, a.Artifact.Bytes, a.Artifact.Digest, a.Artifact.Labels)));
                 Assert.Equal([AppPresence.Present, AppPresence.Present, AppPresence.Expired], again.Select(a => a.Presence));
                 var pinned = Feature;
-                var judged = Only(Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], Candidate().Hosting(pinned, Go), [Kept(store.Observation(Run, Go, Scenario))])));
+                var judged = Only(Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], Candidate().Hosting(pinned, Go), Delivered(store, Go))));
                 var part = RecordParts.Evidence([AppEvidenceRecord.Of(judged, Candidate(), pinned.Spec, store, machine: Machine)]);
                 Agree(part);
                 var index = File.ReadAllText(place.Index());

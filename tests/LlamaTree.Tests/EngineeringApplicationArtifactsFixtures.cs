@@ -17,6 +17,15 @@ namespace LlamaTree.Tests;
 /// </summary>
 internal static class AppKeeping
 {
+    /// <summary>A test that needs a file of gigabytes with a hole in it: skipped, with the reason said, where the volume makes none.</summary>
+    public sealed class HollowFactAttribute : FactAttribute
+    {
+        public HollowFactAttribute()
+        {
+            if (NoHollow.Value is { } why) Skip = why;
+        }
+    }
+
     public const string Go = "go-1", Marker = "SEEDED", MachineUser = "seeded-account";
 
     /// <summary>The scenario as it is pinned for the tests of keeping: of a new feature, which holding on the result alone passes.</summary>
@@ -51,6 +60,8 @@ internal static class AppKeeping
         public string Root(string run = Run) => Path.Combine(FolderOf(run), AppArtifacts.FolderName);
         public string KeptFile(string id, string run = Run) => Path.Combine(Root(run), AppArtifacts.KeptFolder, id + AppArtifacts.KeptEnding);
         public string Index(string run = Run) => Path.Combine(Root(run), AppArtifacts.IndexFile);
+
+        public string StagingFile(AppStaged staged, string run = Run) => Path.Combine(Root(run), AppArtifacts.StagingFolder, AppArtifacts.StagedName(staged));
 
         public AppArtifacts Store(string run = Run, byte[]? key = null, AppArtifactLimits? limits = null, JournalFiles? files = null) =>
             new(FolderOf(run), run, [Repo], Clock, files, key, limits, Machine);
@@ -120,9 +131,89 @@ internal static class AppKeeping
 
     public static readonly byte[] PngHead = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
-    /// <summary>A PNG as one is built: its first bytes, a header, its data and its end, with <paramref name="more"/> chunks before the data and <paramref name="tail"/> after the end.</summary>
-    public static byte[] Png(uint width = 4, uint height = 3, byte[]? tail = null, int fill = 16, params byte[][] more) =>
-        [.. PngHead, .. Header(width, height), .. more.SelectMany(m => m), .. Chunk("IDAT", [0x78, 0x9C, .. Enumerable.Range(0, fill).Select(i => (byte)(i * 7))]), .. Chunk("IEND", []), .. tail ?? []];
+    /// <summary>The rows of a picture as a PNG holds them before they are packed: each a filter byte (none) and its bytes.</summary>
+    public static byte[] Packed(long row, long rows, System.IO.Compression.CompressionLevel level = System.IO.Compression.CompressionLevel.Optimal, byte filter = 0, int more = 0)
+    {
+        using var packed = new MemoryStream();
+        using (var pack = new System.IO.Compression.ZLibStream(packed, level, leaveOpen: true))
+        {
+            var line = new byte[row + 1];
+            for (var x = 1; x < line.Length; x++) line[x] = (byte)(x * 7);
+            line[0] = filter;
+            for (var y = 0L; y < rows; y++) pack.Write(line);
+            pack.Write(new byte[more]);
+        }
+        return packed.ToArray();
+    }
+
+    /// <summary>
+    /// A PNG as one is built: its first bytes, a header, its data and its end, with <paramref name="more"/> chunks
+    /// before the data and <paramref name="tail"/> after the end. The data is a real picture's (rows of colour, three
+    /// bytes a point, packed), so that it unpacks to what the header says. With <paramref name="fill"/> the picture
+    /// is made taller and stored unpacked, so that the file is about that many bytes. A header that says a size no
+    /// picture is kept with gets data that is none: such a one is refused by its header.
+    /// </summary>
+    public static byte[] Png(uint width = 4, uint height = 3, byte[]? tail = null, int fill = 16, params byte[][] more)
+    {
+        byte[] data;
+        if (width == 0 || height == 0 || width > 16384 || height > 16384 || (long)width * height > 16384L * 4096) data = [0x78, 0x9C, 1, 2, 3, 4];
+        else
+        {
+            if (fill > 16) height = Math.Max(height, (uint)((fill + width * 3) / (width * 3 + 1)));
+            data = Packed(width * 3, height, fill > 16 ? System.IO.Compression.CompressionLevel.NoCompression : System.IO.Compression.CompressionLevel.Optimal);
+        }
+        return [.. PngHead, .. Header(width, height), .. more.SelectMany(m => m), .. Chunk("IDAT", data), .. Chunk("IEND", []), .. tail ?? []];
+    }
+
+    /// <summary>A PNG of the header and the chunks given, exactly: for pictures that are not as a PNG is.</summary>
+    public static byte[] PngOf(byte[] header, params byte[][] chunks) => [.. PngHead, .. header, .. chunks.SelectMany(c => c), .. Chunk("IEND", [])];
+
+    /// <summary>The host's key, as the tests have one.</summary>
+    public static readonly byte[] Key = [.. Enumerable.Range(1, 32).Select(i => (byte)i)];
+
+    /// <summary>What there is to hand to the judge for the goes, as the store answers for each: nothing for a go it has no delivery of.</summary>
+    public static IReadOnlyList<AppObservation> Delivered(AppArtifacts store, params string[] goes) =>
+        [.. goes.Select(go => Kept(store.Observation(Run, go, Scenario))).Where(d => d.State != AppDeliveredState.None).Select(d => d.Observation!)];
+
+    /// <summary>What the scenario comes to when the judge is given exactly what the store gives for the goes the host started.</summary>
+    public static AppScenarioResult Judged(AppArtifacts store, AppPinned pinned, params string[] goes) =>
+        Only(Ask(new AppJudgeRequest(true, [new AppAsked(pinned)], Candidate().Hosting(pinned, goes), Delivered(store, goes))));
+
+    /// <summary>
+    /// Makes <paramref name="path"/> a file of <paramref name="length"/> bytes that takes no room to speak of (a file
+    /// with a hole in it); null where that was done, and why not where the volume can't.
+    /// </summary>
+    public static string? Hollow(string path, long length)
+    {
+        try
+        {
+            using (File.Create(path)) { }
+            if (OperatingSystem.IsWindows() && Shell("fsutil.exe", "sparse", "setflag", path) != 0) return "This volume makes no file with a hole in it (fsutil sparse setflag was refused), and a test does not write gigabytes.";
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None);
+            file.SetLength(length);
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or System.ComponentModel.Win32Exception) { return "This volume makes no file of that length with a hole in it: " + ex.Message; }
+    }
+
+    /// <summary>Why no large file with a hole in it can be made where the tests keep their files; null where one can.</summary>
+    public static readonly Lazy<string?> NoHollow = new(() =>
+    {
+        using var temp = new TempFolder();
+        return Hollow(Path.Combine(temp.Path, "hollow.dat"), 3L * 1024 * 1024 * 1024);
+    });
+
+    /// <summary>A file store that counts what is read whole, by the name of the file.</summary>
+    public sealed class ReadCounting : JournalFiles
+    {
+        public List<string> Read_ { get; } = [];
+
+        public override byte[]? Read(string path)
+        {
+            lock (Read_) Read_.Add(Path.GetFileName(path));
+            return base.Read(path);
+        }
+    }
 
     private static int Shell(string file, params string[] arguments)
     {
