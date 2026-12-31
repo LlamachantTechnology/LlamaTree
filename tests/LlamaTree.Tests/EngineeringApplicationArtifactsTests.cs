@@ -110,7 +110,13 @@ public class EngineeringApplicationArtifactsTests
     {
         using var place = new Place();
         var store = place.Store();
-        var kept = Keep(store, Console(Printed));
+        // Every seeded secret: what an application prints, and after it every shape of the table of what the pass finds, one after another in the one text. (The key whose last line never comes is last: it takes what follows it with it.)
+        var table = EngineeringApplicationArtifactsPassTests.Found().Select(row => (What: (string)row[0], Text: (string)row[1], Gone: (string[])row[2])).OrderBy(row => row.What.Contains("never comes") ? 1 : 0).ToList();
+        Assert.InRange(table.Count, 25, 1000);
+        var kept = Keep(store, Console(Printed + "\n" + string.Join("\n", table.Select(row => row.Text))));
+        var all = Text(Kept(store.Read(Ref(kept))).Bytes);
+        foreach (var (what, _, gone) in table)
+            foreach (var needle in gone) Assert.False(all.Contains(needle, StringComparison.Ordinal), $"{what}: \"{needle}\" stands in what was printed.");
         Assert.Equal((AppRedaction.Redacted, AppArtifactKind.Text, false, true), (kept.Redaction, kept.MediaType, kept.Required, kept.Complete));
         Assert.Equal(Start + TimeSpan.FromDays(AppArtifactLimits.ConsoleDays), kept.Expires);
         var text = Text(Kept(store.Read(Ref(kept))).Bytes);
@@ -390,6 +396,26 @@ public class EngineeringApplicationArtifactsTests
         Keep(store, Evidence("go-3"));
         Assert.Equal(AppArtifactRefused.QuotaRun, No(store.Keep(Evidence("go-4"))));
         Assert.Equal([evidence.Id, trace.Id], Kept(store.Proof(Run, Go)).Records.Select(r => r.Artifact.Id));
+
+        // And the other way round: the records first, as many as a run may have and more bytes than everything optional may be together or one go's may be, and what is optional still has all of its own room, for the run and for each go.
+        using var second = new Place();
+        var limits = Small with { OptionalBytes = 3000, GoOptionalBytes = 1000 };
+        var records = second.Store(limits: limits);
+        Kept(records.AllowCapture(Person));
+        var held = new[] { "r-1", "r-2", "r-3", "r-4" }.Select(go => Keep(records, Evidence(go))).ToList();
+        Assert.True(held.Sum(r => r.Bytes) > limits.OptionalBytes && held[0].Bytes > limits.GoOptionalBytes, "The records are too small to show anything.");
+        Assert.Equal(AppArtifactRefused.QuotaRun, No(records.Keep(Evidence("r-5"))));
+        // A go with a record has its four things beside it, and the fifth is refused as the go's.
+        Keep(records, Console("first", "r-1"));
+        Keep(records, Console("second", "r-1"));
+        Keep(records, Crash("it fell over", "r-1"));
+        Keep(records, Shot(Png(1, 1), "r-1"));
+        Assert.Equal(AppArtifactRefused.QuotaInvocation, No(records.Keep(Shot(Png(2, 2), "r-1"))));
+        // The run has its six, and the seventh is refused as the run's.
+        Keep(records, Console("first", "r-2"));
+        Keep(records, Console("second", "r-2"));
+        Assert.Equal(AppArtifactRefused.QuotaRun, No(records.Keep(Console("first", "r-3"))));
+        Assert.Equal(10, Kept(records.List(Run)).Count);
     }
 
     [Fact]
@@ -676,6 +702,13 @@ public class EngineeringApplicationArtifactsTests
         Assert.Equal(AppArtifactRefused.NotThisRuns, No(b.Proof(Run, Go)));
         Assert.Equal(AppArtifactRefused.NotThisRuns, No(b.Observation(Run, Go, Scenario)));
         Assert.Equal(AppProofState.NotKept, Kept(b.Proof("run2", Go)).State);
+        // Run one's own store, asked for the id it holds, with the right digest, as a reference of run two: the run that is named has to be the store's, whatever the store holds under the id.
+        Assert.Equal(AppArtifactRefused.NotThisRuns, No(a.Read(new AppArtifactRef("run2", kept.Id, kept.Digest))));
+        Assert.Equal(AppArtifactRefused.NotThisRuns, No(a.Read(new AppArtifactRef("run2", kept.Id))));
+        Assert.Equal(AppArtifactRefused.NotThisRuns, No(a.Look(new AppArtifactRef("run2", kept.Id, kept.Digest))));
+        Assert.Equal(AppArtifactRefused.NotThisRuns, No(a.Export(Person, new AppArtifactRef("run2", kept.Id, kept.Digest))));
+        Assert.Equal(AppArtifactRefused.NotThisRuns, No(a.Delete(Person, new AppArtifactRef("run2", kept.Id, kept.Digest))));
+        Assert.Equal(kept.Id, Kept(a.Read(Ref(kept))).Artifact.Id);
         // A store told it is run two's, made over run one's folder: the folder says whose it is.
         var over = new AppArtifacts(place.FolderOf(Run), "run2", [place.Repo], place.Clock, machine: Machine);
         Assert.Equal(AppArtifactRefused.NotThisRuns, No(over.Read(new AppArtifactRef("run2", kept.Id))));
@@ -709,7 +742,7 @@ public class EngineeringApplicationArtifactsTests
     // ---------------------------------------------------------------- a proof, and what it rests on
 
     [Fact]
-    public void A_record_altered_by_one_byte_or_removed_makes_the_go_s_proof_invalid_and_the_judge_goes_by_nothing_of_it()
+    public void A_record_altered_by_one_byte_or_removed_makes_the_go_s_proof_invalid_and_no_evidence_of_it_is_handed_to_the_judge()
     {
         using var place = new Place();
         var store = place.Store();
@@ -923,7 +956,7 @@ public class EngineeringApplicationArtifactsTests
     }
 
     [Fact]
-    public void A_file_something_else_holds_is_answered_as_busy_and_nothing_is_thrown()
+    public void The_list_or_a_kept_file_that_something_else_holds_is_answered_as_busy_and_nothing_is_thrown()
     {
         using var place = new Place();
         var store = place.Store();

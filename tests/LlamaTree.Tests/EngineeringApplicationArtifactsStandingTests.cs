@@ -255,30 +255,44 @@ public class EngineeringApplicationArtifactsStandingTests
         var store = place.Store(key: Key);
         Assert.Null(store.Anchor);
         var seen = new List<AppAnchor>();
-        void Wrote(long generation)
+        void Wrote(long generation, AppAnchor? answered)
         {
             var anchor = store.Anchor!;
+            // The call's own answer holds the list as it left it.
+            Assert.Equal(anchor, answered);
             Assert.Equal((generation, "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(place.Index())))), (anchor.Generation, anchor.Digest));
             Assert.DoesNotContain(anchor, seen);
             seen.Add(anchor);
         }
-        Kept(store.AllowCapture(Person));
-        Wrote(1);
-        Keep(store, Evidence());
-        Wrote(2);
-        Keep(store, Trace(TraceOf()));
-        Wrote(3);
+        Wrote(1, Kept(store.AllowCapture(Person)));
+        var evidence = Keep(store, Evidence());
+        Wrote(2, evidence.Anchor);
+        Wrote(3, Kept(store.Finalize(Kept(store.Stage(Trace(TraceOf()))))).Anchor);
         var printed = Keep(store, Console("a line"));
-        Wrote(4);
-        Kept(store.Delete(Person, Ref(printed)));
-        Wrote(5);
-        Kept(store.AllowCapture(Person, allowed: false));
-        Wrote(6);
-        // Staging, reading and a clearing away that finds nothing write no list.
+        Wrote(4, printed.Anchor);
+        Wrote(5, Kept(store.Delete(Person, Ref(printed))).Anchor);
+        Wrote(6, Kept(store.AllowCapture(Person, allowed: false)));
+        // Staging, reading and a clearing away that finds nothing write no list; a call that had nothing to write answers the list as it found it.
         Kept(store.Stage(Console("staged only", "go-2")));
         Kept(store.List(Run));
-        Kept(store.Recover());
+        Assert.Equal(seen[^1], Kept(store.Recover()).Anchor);
+        Assert.Equal(seen[^1], Keep(store, Evidence()).Anchor);
+        Assert.Equal(seen[^1], Kept(store.Delete(Person, Ref(printed))).Anchor);
         Assert.Equal(seen[^1], store.Anchor);
+        // The anchor is the call's, and no part of the entry: what is read has none, and is the same entry.
+        var read = Kept(store.List(Run))[0].Artifact;
+        Assert.Null(read.Anchor);
+        Assert.Equal(evidence, read);
+        Assert.Equal(evidence.GetHashCode(), read.GetHashCode());
+        Assert.NotEqual(evidence, read with { Bytes = read.Bytes + 1 });
+        // A clearing away that writes the list answers the list it wrote; one with no folder has none to answer.
+        place.Clock.Pass(TimeSpan.FromDays(400));
+        var other = Keep(store, Console("another line", "go-3"));
+        Wrote(7, other.Anchor);
+        place.Clock.Pass(TimeSpan.FromDays(400));
+        Wrote(8, Kept(store.Recover()).Anchor);
+        Directory.CreateDirectory(place.FolderOf("run-empty"));
+        Assert.Null(Kept(place.Store("run-empty").Recover()).Anchor);
         // A store made anew reads the same anchor from the list; and one told an earlier anchor goes by the later list, which is then what it expects.
         var fresh = place.Store(key: Key);
         Kept(fresh.List(Run));
@@ -289,6 +303,148 @@ public class EngineeringApplicationArtifactsStandingTests
         Assert.Equal(seen[^1], later.Anchor);
         // An anchor is never taken back to an earlier one.
         Assert.Equal(seen[^1], later.Expect(seen[0]).Anchor);
+    }
+
+    /// <summary>Files that write down every list that is put in place: how many times it was written, and what it came to.</summary>
+    private sealed class Lists : JournalFiles
+    {
+        public System.Collections.Concurrent.ConcurrentDictionary<long, string> Written { get; } = new();
+
+        public override void Replace(string temp, string path, string? backup)
+        {
+            if (Path.GetFileName(path) == AppArtifacts.IndexFile)
+            {
+                var bytes = File.ReadAllBytes(temp);
+                Written[(long)JsonNode.Parse(bytes)!["generation"]!] = "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+            }
+            base.Replace(temp, path, backup);
+        }
+    }
+
+    [Fact]
+    public async Task Two_threads_of_one_store_are_each_answered_the_anchor_of_their_own_write_and_never_the_other_s()
+    {
+        using var place = new Place();
+        var files = new Lists();
+        var store = place.Store(key: Key, files: files);
+        Kept(store.AllowCapture(Person));
+        const int Each = 40;
+        var answers = new System.Collections.Concurrent.ConcurrentBag<(string Id, AppAnchor? Anchor, AppAnchor? Seen)>();
+        Task Writer(int n) => Task.Run(() =>
+        {
+            for (var i = 0; i < Each; i++)
+            {
+                var kept = Kept(Patiently(() => store.Keep(Console($"writer {n} line {i}", $"go-{n}-{i}"))));
+                // What the store as a whole last read or wrote, a moment later: the other thread may have written since.
+                answers.Add((kept.Id, kept.Anchor, store.Anchor));
+            }
+        });
+        // A third thread only reads, with the same store: it is never told of a list put back, since none was.
+        var done = false;
+        var refusals = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var reader = Task.Run(() =>
+        {
+            while (!Volatile.Read(ref done))
+                if (store.List(Run) is { Value: null, Code: not AppRefused.Busy } refused) refusals.Enqueue(refused.Code + ": " + refused.Why);
+        });
+        await Task.WhenAll(Writer(1), Writer(2));
+        Volatile.Write(ref done, true);
+        await reader;
+        Assert.Empty(refusals);
+
+        var listed = Kept(store.List(Run));
+        Assert.Equal(2 * Each, listed.Count);
+        var answered = answers.ToDictionary(a => a.Id, a => a.Anchor);
+        for (var place_ = 0; place_ < listed.Count; place_++)
+        {
+            // The list was written once when pictures were allowed, and then once for each thing kept, in the order the list holds them: each call is answered the list of its own write, as it was written.
+            var anchor = answered[listed[place_].Artifact.Id];
+            Assert.NotNull(anchor);
+            Assert.Equal(place_ + 2, anchor!.Generation);
+            Assert.Equal(files.Written[anchor.Generation], anchor.Digest);
+        }
+        Assert.Equal(2 * Each, answered.Values.Distinct().Count());
+        Assert.Equal(store.Anchor, answered[listed[^1].Artifact.Id]);
+        // (What the store as a whole knew a moment after each call is never an earlier list than the call's own.)
+        Assert.All(answers, a => Assert.True(a.Seen!.Generation >= a.Anchor!.Generation));
+    }
+
+    public static TheoryData<string, string> Fills() => new()
+    {
+        { "quotes and letters of other alphabets", "é\"ü\" «ß» \\ " },
+        { "markup", "<b>&amp;</b>'+' " },
+        { "short secrets", "pw=x " },
+        { "lines in the shape of a credential", "AKIAIOSFODNN7EXAMPLE\n" },
+        { "marks that turn the reading and are not seen", "a\u202Eb\u200B\u2028\u001B[31m" },
+        { "what the driver writes where it has no room", AppHttpDelivery.NoRoom + " " },
+    };
+
+    /// <summary>A trace in the shape the HTTP driver delivers, filled until it is as large as that driver ever makes one.</summary>
+    private static JsonObject Largest(string fill)
+    {
+        string Value(int length) => string.Concat(Enumerable.Repeat(fill, length / fill.Length + 1))[..length];
+        JsonObject Exchange(int n) => new()
+        {
+            ["step"] = "step-" + n, ["method"] = "POST", ["route"] = "/bookings/{id}", ["given"] = Value(600), ["result"] = "answered", ["tries"] = 1, ["durationMs"] = 12, ["status"] = 201, ["bytes"] = 4096, ["why"] = Value(300), ["inspection"] = false, ["comparedLeftOut"] = 0,
+            ["compared"] = new JsonArray([.. Enumerable.Range(0, 4).Select(c => (JsonNode)new JsonObject { ["id"] = "json.thing" + c, ["outcome"] = "held", ["expected"] = Value(600), ["observed"] = Value(600), ["absent"] = false, ["reason"] = null, ["rule"] = "equals", ["why"] = Value(200) })]),
+        };
+        var trace = new JsonObject
+        {
+            ["scenario"] = Scenario, ["scenarioVersion"] = 1, ["completion"] = AppCompletion.Complete, ["why"] = Value(600), ["unknownOutcome"] = null, ["again"] = false, ["target"] = "http://127.0.0.1:5123", ["closed"] = AppCleanup.Complete, ["exchangesLeftOut"] = 0,
+            ["exchanges"] = new JsonArray(),
+        };
+        var exchanges = trace["exchanges"]!.AsArray();
+        var (head, one) = (Utf8(trace.ToJsonString()).Length, Utf8(Exchange(100).ToJsonString()).Length + 1);
+        for (var n = 0; head + (exchanges.Count + 1) * one <= AppHttpDelivery.MaxTraceBytes; n++) exchanges.Add(Exchange(100 + n % 800));
+        return trace;
+    }
+
+    [Theory]
+    [MemberData(nameof(Fills))]
+    public void The_largest_trace_the_HTTP_driver_delivers_is_kept_after_the_pass_whatever_is_in_it(string what, string fill)
+    {
+        using var place = new Place();
+        var store = place.Store();
+        Keep(store, Evidence());
+        var trace = Largest(fill);
+        var offered = Utf8(trace.ToJsonString());
+        // As large as that driver ever makes one, to within one exchange; and that is within what may be handed over.
+        Assert.InRange(offered.Length, AppHttpDelivery.MaxTraceBytes - 32 * 1024, AppHttpDelivery.MaxTraceBytes);
+        Assert.True(AppHttpDelivery.MaxTraceBytes <= AppArtifactLimits.MaxTraceBytes);
+        var kept = store.Keep(new AppArtifactOffer(AppArtifactKind.Trace, Go, Scenario, offered));
+        Assert.True(kept.Value != null, $"A trace of {offered.Length} bytes with {what} in it was refused: {kept.Code}: {kept.Why}");
+        Assert.Equal((AppRedaction.Redacted, true, true), (kept.Value!.Redaction, kept.Value.Required, kept.Value.Complete));
+        Assert.InRange(kept.Value.Bytes, 1, (long)AppArtifactLimits.MaxTraceBytes * AppArtifactLimits.TraceKeptTimes);
+        var bytes = Kept(store.Read(Ref(kept.Value))).Bytes;
+        // It is the same trace: one JSON object, every exchange there, with what is no text as it was.
+        var read = JsonNode.Parse(bytes)!;
+        Assert.Equal(trace["exchanges"]!.AsArray().Count, read["exchanges"]!.AsArray().Count);
+        Assert.Equal((Scenario, 201, "json.thing3"), ((string)read["scenario"]!, (int)read["exchanges"]!.AsArray()[^1]!["status"]!, (string)read["exchanges"]![0]!["compared"]![3]!["id"]!));
+        // Nothing in it acts where it is printed, and a secret in it is gone.
+        var text = Text(bytes);
+        Assert.DoesNotContain(text, c => c < ' ' || c is >= '\u007F' and <= '\u009F' || char.GetUnicodeCategory(c) is System.Globalization.UnicodeCategory.Format or System.Globalization.UnicodeCategory.LineSeparator);
+        Assert.DoesNotContain("pw=x", text);
+        Assert.DoesNotContain("AKIAIOSFODNN7EXAMPLE", text);
+        Assert.True(Kept(store.Proof(Run, Go)).Stands);
+    }
+
+    [Fact]
+    public void A_trace_is_held_to_its_size_as_it_is_handed_over_and_written_no_longer_for_how_it_is_written()
+    {
+        using var place = new Place();
+        var store = place.Store();
+        Keep(store, Evidence());
+        // Quotes and letters of other alphabets: written with as little escaping as JSON needs, it is no longer than it came.
+        var trace = TraceOf(string.Concat(Enumerable.Repeat("é\"ü\" ", 2000)));
+        var offered = Utf8(trace.ToJsonString());
+        var kept = Keep(store, new AppArtifactOffer(AppArtifactKind.Trace, Go, Scenario, offered));
+        Assert.InRange(kept.Bytes, 1, offered.Length);
+        Assert.Equal((string)trace["why"]!, (string)JsonNode.Parse(Kept(store.Read(Ref(kept))).Bytes)!["why"]!);
+        // One byte more than may be handed over is refused, and nothing of it is kept.
+        var most = new AppArtifactLimits { TraceBytes = offered.Length - 1 };
+        Assert.Equal(AppArtifactRefused.TooLarge, No(place.Store("run-small", limits: most).Keep(new AppArtifactOffer(AppArtifactKind.Trace, Go, Scenario, offered))));
+        Assert.Equal(AppEvidence.MaxFileBytes, AppArtifactLimits.MaxEvidenceBytes);
+        Assert.Equal(AppEvidence.MaxAssertions, AppEvidenceRecord.MaxThings);
     }
 
     public static TheoryData<string> PutBack() => ["to before the trace", "to before the go", "to when pictures were allowed", "to another list of the same count", "with its folder", "by removing the folder"];
@@ -520,8 +676,25 @@ public class EngineeringApplicationArtifactsStandingTests
         Assert.Equal(expected, No(store.Read(Ref(kept))));
         Assert.Equal(expected, No(store.Look(Ref(kept))));
         Assert.Equal(expected, No(store.List(Run)));
-        Assert.Equal(expected, No(store.Proof(Run, Go)));
-        Assert.Equal(expected, No(store.Observation(Run, Go, Scenario)));
+        if (expected == AppRefused.Busy)
+        {
+            Assert.Equal(expected, No(store.Proof(Run, Go)));
+            Assert.Equal(expected, No(store.Observation(Run, Go, Scenario)));
+        }
+        else
+        {
+            // What nobody foresaw is the proof being invalid, said as a value that no caller can take for anything else; and a delivery that can't be read, which said something failed.
+            var proof = Kept(store.Proof(Run, Go));
+            Assert.Equal((AppProofState.Invalid, AppRefused.Unreadable, false), (proof.State, proof.Code, proof.Stands));
+            Assert.Equal([AppObservation.SomethingFailed], proof.Said);
+            Assert.False(string.IsNullOrWhiteSpace(proof.Why));
+            var delivered = Kept(store.Observation(Run, Go, Scenario));
+            Assert.Equal((AppDeliveredState.Unreadable, null, Go, Scenario), (delivered.State, delivered.Observation!.Evidence, delivered.Observation.Invocation, delivered.Observation.Scenario));
+            Assert.Equal([AppObservation.SomethingFailed], delivered.Observation.Said);
+            Assert.NotEqual(AppFact.Passed, Only(Ask(new AppJudgeRequest(true, [new AppAsked(Feature)], Candidate().Hosting(Feature, Go), [delivered.Observation]))).State);
+            // Asked of another run than the store's, it is the caller's mistake and no proof of anything.
+            Assert.Equal(AppArtifactRefused.NotThisRuns, No(store.Proof("run2", Go)));
+        }
         Assert.Equal(expected, No(store.Export(Person, Ref(kept))));
         Assert.Equal(expected, No(store.Stage(Console("another"))));
         Assert.Equal(expected, No(store.Finalize(staged)));

@@ -232,6 +232,66 @@ public class EngineeringApplicationArtifactsRecordTests
     }
 
     [Fact]
+    public void Whatever_the_store_answers_for_a_go_the_record_says_it_plainly_and_leaves_no_scenario_and_no_go_out()
+    {
+        using var place = new Place();
+        var store = place.Store(key: Key);
+        Kept(store.Keep(AppKeeping.Evidence("go-1")));
+        Kept(store.Keep(AppKeeping.Evidence("go-2")));
+        Kept(store.Keep(AppKeeping.Evidence("go-3")));
+        var anchor = store.Anchor!;
+        // Judged while everything stood: three goes that passed.
+        var judged = Judged(store, Feature, "go-1", "go-2", "go-3");
+        Assert.Equal(3, judged.Attempts.Count);
+        AppEvidenceSummary Summary(AppArtifacts of) => AppEvidenceRecord.Of(judged, Candidate(), Feature.Spec, of, machine: Machine);
+        Assert.Equal((AppProofState.Stands, 3), (Summary(store).Proof, Summary(store).Goes.Count(g => g.Proof == AppProofState.Stands)));
+
+        // Then one go's record is lost: that go is invalid, with why; the others stand; the scenario's proof is invalid; nothing is left out.
+        var lost = Kept(store.Proof(Run, "go-2")).Records[0].Artifact;
+        File.Delete(place.KeptFile(lost.Id));
+        var one = Summary(place.Store(key: Key).Expect(anchor));
+        Assert.Equal((Scenario, AppProofState.Invalid), (one.Scenario, one.Proof));
+        Assert.Equal([("go-1", AppProofState.Stands), ("go-2", AppProofState.Invalid), ("go-3", AppProofState.Stands)], one.Goes.Select(g => (g.Invocation, g.Proof)));
+        Assert.Contains("lost", one.Goes[1].Why);
+        Assert.Equal(AppPresence.Missing, one.Goes[1].Attachments.Single().Presence);
+
+        // A go the store keeps nothing for (the judge counted it, and the list names nothing of it): "notKept" for the go, and the scenario's proof is invalid.
+        var withFourth = judged with { Attempts = [.. judged.Attempts, judged.Attempts[0] with { InvocationId = "go-4", EvidenceId = "evidence-go-4", Sequence = 99 }] };
+        var none = AppEvidenceRecord.Of(withFourth, Candidate(), Feature.Spec, place.Store(key: Key).Expect(anchor), machine: Machine);
+        Assert.Equal((AppProofState.NotKept, 0, AppProofState.Invalid), (none.Goes[^1].Proof, none.Goes[^1].Attachments.Count, none.Proof));
+        Assert.False(string.IsNullOrWhiteSpace(none.Goes[^1].Why));
+
+        // The list held by something else while the record is made: every go says "unknown" and why (busy: ask again), and so does the scenario. Nothing is called standing, invalid or not kept that was not looked at.
+        AppEvidenceSummary busy;
+        using (new FileStream(place.Index(), FileMode.Open, FileAccess.ReadWrite, FileShare.None)) busy = Summary(place.Store(key: Key).Expect(anchor));
+        Assert.Equal((Scenario, AppEvidenceRecord.Unknown, 3), (busy.Scenario, busy.Proof, busy.Goes.Count));
+        Assert.All(busy.Goes, g => Assert.Equal((AppEvidenceRecord.Unknown, true, 0), (g.Proof, g.Why!.Contains("try again", StringComparison.Ordinal), g.Attachments.Count)));
+
+        // The list put back to before the goes, and the store told what the journal knows: every go invalid, with why. Not told, it would have said "notKept", which is the same for the scenario: invalid.
+        File.WriteAllBytes(place.KeptFile(lost.Id), AppKeeping.EvidenceBytes("go-2"));
+        var early = Path.Combine(place.Outside, "early.json");
+        using (var empty = new Place())
+        {
+            Kept(empty.Store(key: Key).Stage(AppKeeping.Console("a line")));
+            File.Copy(empty.Index(), early);
+        }
+        File.Copy(early, place.Index(), overwrite: true);
+        var back = Summary(place.Store(key: Key).Expect(anchor));
+        Assert.Equal(AppProofState.Invalid, back.Proof);
+        Assert.All(back.Goes, g => Assert.Equal((AppProofState.Invalid, true), (g.Proof, g.Why!.Contains("put back", StringComparison.Ordinal))));
+        Assert.Equal(AppProofState.Invalid, Summary(place.Store(key: Key)).Proof);
+
+        // Each of them is written, in the JSON and in the text, with the scenario and every go in it.
+        foreach (var summary in new[] { one, none, busy, back })
+        {
+            var part = RecordParts.Evidence([summary]);
+            Agree(part);
+            Assert.Equal(summary.Goes.Select(g => g.Invocation), part[0]!["goes"]!.AsArray().Select(g => (string)g!["invocation"]!));
+            Assert.Contains("`\"" + summary.Proof + "\"`", Written(part));
+        }
+    }
+
+    [Fact]
     public void A_copy_made_to_share_says_the_same_in_its_text_and_its_JSON_and_holds_nothing_seeded()
     {
         using var told = new Told();

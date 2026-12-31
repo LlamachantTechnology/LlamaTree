@@ -141,6 +141,8 @@ internal sealed record AppArtifactLimits
     public const int MaxOffered = 16 * 1024 * 1024;
     /// <summary>How many times what a text's kind keeps is looked through of a text that is longer: what is beyond is not looked at, and the text is kept as cut.</summary>
     public const int LookedTimes = 4;
+    /// <summary>How many times what a trace may be when it is handed over, it may be as it is kept. (A shape: a trace is held to one size, after the pass.)</summary>
+    public const int TraceKeptTimes = 8;
     /// <summary>How many of each kind one go may have.</summary>
     public const int EvidenceEach = 1, TraceEach = 1, ConsoleEach = 2, ScreenshotEach = 4, CrashEach = 1;
     /// <summary>What one go may have beside its records, in all.</summary>
@@ -259,6 +261,9 @@ internal sealed record AppArtifact(string Id, string Kind, string MediaType, lon
 
     /// <summary><see cref="Said"/> as a list; null where nothing is said.</summary>
     public IReadOnlyList<string>? SaidNames => string.IsNullOrEmpty(Said) ? null : Said.Split('\n');
+
+    /// <summary>The list as the call that answered this left it. (A shape: nothing sets it yet.)</summary>
+    public AppAnchor? Anchor { get; init; }
 }
 
 /// <summary>
@@ -381,7 +386,11 @@ internal sealed record AppCaptureConsent(string Surface, DateTime At);
 /// <param name="Temporary">Lists written and never put in place: removed.</param>
 /// <param name="Expired">Optional things whose time was up: removed, their entries kept.</param>
 /// <param name="Skipped">What was found and left as it is: not the store's by its name, a folder, or more than is looked at in one go.</param>
-internal sealed record AppCleaned(int Staged, int Unreferenced, int Temporary, int Expired, int Skipped);
+internal sealed record AppCleaned(int Staged, int Unreferenced, int Temporary, int Expired, int Skipped)
+{
+    /// <summary>The list as this clearing away left it. (A shape: nothing sets it yet.)</summary>
+    public AppAnchor? Anchor { get; init; }
+}
 
 /// <summary>
 /// What is kept of one run's goes at its scenarios: each go's evidence record and trace, and beside them what is
@@ -1261,7 +1270,11 @@ internal sealed partial class AppArtifacts(string runFolder, string run, IEnumer
     /// back: what is kept already stays). Recorded in the list, with the control it was done from. That
     /// <paramref name="by"/> is the person is the caller's to see to: see the remarks of the class.
     /// </summary>
-    public AppOutcome<string> AllowCapture(AppActor by, bool allowed = true) => Safely(() =>
+    /// <summary>As it was, answering what the store as a whole last read or wrote. (A shape: the call's own anchor is not given yet.)</summary>
+    public AppOutcome<AppAnchor> AllowCapture(AppActor by, bool allowed = true) =>
+        Allowed(by, allowed) is { Value: null } refused ? AppOutcome<AppAnchor>.No(refused.Code!, refused.Why!) : new AppOutcome<AppAnchor>(Anchor!);
+
+    private AppOutcome<string> Allowed(AppActor by, bool allowed = true) => Safely(() =>
     {
         if (Person(by) is { } not) return AppOutcome<string>.No(not);
         return Under(() =>
