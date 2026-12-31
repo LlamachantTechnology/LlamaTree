@@ -1072,14 +1072,25 @@ public class EngineeringApplicationFactsTests
 
     // ---- whole here is exactly what is read back ----
 
-    /// <summary>Whether <paramref name="e"/>, written as it is kept, is read: false too where it can't be written at all.</summary>
+    /// <summary>
+    /// Whether <paramref name="e"/>, written as it is kept, is read back as what it is: false where it can't be
+    /// written at all, where it is refused, and where what is read says something else (an id, a name or a value
+    /// that comes back as another text). Compared member by member here, by nothing the record works out itself.
+    /// </summary>
     private static (bool Read, string? Why, string? Fingerprint) Kept(AppEvidence e)
     {
         string file;
         try { file = e.ToJson().ToJsonString(); }
         catch (Exception ex) { return (false, "not written: " + ex.GetType().Name, null); }
         var read = AppEvidence.Read(file);
-        return (read.Value != null, read.Problem + ": " + read.Why, read.Value?.Fingerprint);
+        if (read.Value is not { } r) return (false, read.Problem + ": " + read.Why, null);
+        static string Seen(AppAssertion a) => string.Join("\u0000", a.Step, a.Id, a.Ordinal, a.Outcome, a.Expected, a.Actual, a.Absent, a.Cut?.Characters, a.Cut?.Sha256);
+        var same = (r.EvidenceId, r.RunId, r.TaskId, r.AttemptId, r.InvocationId, r.Purpose, r.Commit, r.Tree, r.Base, r.Target, r.LandingId, r.Scenario, r.ScenarioVersion, r.Spec, r.Environment, r.Profile, r.ProfileVersion, r.Driver, r.DriverVersion, r.Observed, r.Completion, r.Cleanup)
+                == (e.EvidenceId, e.RunId, e.TaskId, e.AttemptId, e.InvocationId, e.Purpose, e.Commit, e.Tree, e.Base, e.Target, e.LandingId, e.Scenario, e.ScenarioVersion, e.Spec, e.Environment, e.Profile, e.ProfileVersion, e.Driver, e.DriverVersion, e.Observed, e.Completion, e.Cleanup)
+            && r.Assertions.Select(Seen).Order(StringComparer.Ordinal).SequenceEqual(e.Assertions.Select(Seen).Order(StringComparer.Ordinal))
+            && r.Artifacts.OrderBy(a => a.Id, StringComparer.Ordinal).SequenceEqual(e.Artifacts.OrderBy(a => a.Id, StringComparer.Ordinal))
+            && r.Says.Order(StringComparer.Ordinal).SequenceEqual(e.Says.Order(StringComparer.Ordinal));
+        return same ? (true, null, r.Fingerprint) : (false, "read back as something else", null);
     }
 
     private static string Deep(int levels, bool lists = true) => string.Concat(Enumerable.Repeat(lists ? "[" : "{\"a\":", levels)) + "1" + string.Concat(Enumerable.Repeat(lists ? "]" : "}", levels));
@@ -1088,7 +1099,9 @@ public class EngineeringApplicationFactsTests
     private static AppEvidence Generated(Random random, AppEvidence from)
     {
         T Pick<T>(params T[] of) => of[random.Next(of.Length)];
-        bool Rarely(int oneIn = 12) => random.Next(oneIn) == 0;
+        // One piece in three is made with little wrong in it, so that enough are whole for both answers to be tried.
+        var mood = random.Next(3) == 0 ? 1 : 25;
+        bool Rarely(int oneIn = 12) => random.Next(oneIn * mood) == 0;
         var commit = "5e4d3c2b1a0f9e8d7c6b5a493827160f5e4d3c2b";
         var digest = "sha256:" + new string('a', 64);
         string? Id(string good) => !Rarely() ? good : Pick<string?>("", " ", "\u00A0", "\u2003\u2003", "\u3000", "a b", "a\u00A0b", "\u00A0a", new string('x', 400), new string('x', 401), "\uD800", "a\uDC00b", "\u0085", "é", "a\tb", null, "\u200B", "x\u202Ey");
@@ -1111,18 +1124,18 @@ public class EngineeringApplicationFactsTests
         }
         var kept = Rarely(200) ? Pick(2000, 2001) : random.Next(0, 3);
         var artifacts = Enumerable.Range(0, kept).Select(i => Rarely(60) && kept < 100 ? null! : new ArtifactRef(Id("artifact-" + (Rarely() ? 0 : i))!, Rarely() ? Pick<string>("sha256:x", "", null!, digest.ToUpperInvariant()) : digest)).ToList();
-        var landing = Rarely(4);
+        var landing = random.Next(4) == 0;
         var e = new AppEvidence(Id("evidence-1")!, Id("run1")!, Id("t3")!, Id("a5")!, Id("invocation-1")!,
-            Rarely() ? Pick<string>("because", "", null!) : landing ? CheckPurpose.Landing : Pick(CheckPurpose.Candidate, CheckPurpose.Landing, CheckPurpose.Candidate),
+            Rarely() ? Pick<string>("because", "", null!) : landing ? CheckPurpose.Landing : CheckPurpose.Candidate,
             Rarely() ? Pick<string>("5e4d3c2b", "main", "", null!, commit.ToUpperInvariant()) : commit, Rarely() ? Pick<string>("x", null!) : commit, Rarely() ? Pick<string>("x", null!) : commit,
-            landing || Rarely() ? Pick<string?>(commit, commit, "main", null) : null, landing ? Id("landing-1") : Rarely() ? "landing-1" : null,
+            landing ? (Rarely() ? Pick<string?>("main", null) : commit) : Rarely() ? commit : null, landing ? Id("landing-1") : Rarely() ? "landing-1" : null,
             Name("booking.overlap")!, Rarely() ? Pick(0, -1, int.MaxValue) : 1, Rarely() ? Pick<string>("booking", null!) : digest, Rarely() ? Pick<string>("x", null!) : digest,
             Name("booking-api-v1")!, Rarely() ? 0 : 1, Name("http")!, Rarely() ? 0 : 2,
             Rarely(40) ? null! : new AppObserved(Rarely() ? Pick<string?>("x", null) : digest, Rarely() ? Pick<string?>("x", null) : digest),
             Rarely(60) ? null! : assertions, Rarely() ? Pick<string>("fine", "", null!) : Pick(AppCompletion.All.ToArray()), Rarely() ? Pick<string>("fine", null!) : Pick(AppCleanup.All.ToArray()),
             Rarely(60) ? null! : artifacts,
             Pick(new DateTime(2030, 1, 15, 8, 0, 0, DateTimeKind.Utc), new DateTime(2030, 1, 15, 8, 0, 0, DateTimeKind.Unspecified), new DateTime(2030, 1, 15, 8, 0, 0, DateTimeKind.Local), DateTime.MinValue, DateTime.MaxValue, new DateTime(638000000000000001, DateTimeKind.Utc)));
-        return Rarely(3) ? e with { Says = Pick<IReadOnlyList<string>>([AppSays.Absent], [AppSays.Absent], [], [null!], ["x"], [AppSays.Absent, AppSays.Absent], null!, ["\uD800"], ["absent", "x"]) } : e;
+        return random.Next(3) == 0 && mood > 1 ? e with { Says = [AppSays.Absent] } : Rarely(3) ? e with { Says = Pick<IReadOnlyList<string>>([AppSays.Absent], [AppSays.Absent], [], [null!], ["x"], [AppSays.Absent, AppSays.Absent], null!, ["\uD800"], ["absent", "x"]) } : e;
     }
 
     [Fact]
@@ -1172,6 +1185,10 @@ public class EngineeringApplicationFactsTests
             ("a run of it", e with { RunId = "\u2003\u3000" }, false),
             ("an id with it inside", e with { EvidenceId = "a\u00A0b" }, true),
             ("half a pair in an id", e with { InvocationId = "\uD800" }, false),
+            ("half a pair inside an id", e with { EvidenceId = "a\uDC00b" }, false),
+            ("a whole pair in an id", e with { EvidenceId = "a\U0001F600b" }, true),
+            ("what was seen in another spelling", Seen("1.0"), false),
+            ("what was seen with its names in another order", Seen("{\"b\":1,\"a\":2}"), false),
             ("half a pair in what was seen", Seen("\"\uD800\""), false),
             ("half a pair in what a driver says", e with { Says = ["\uDC00"] }, false),
             ("a word that is null", e with { Says = [null!] }, false),
@@ -1188,5 +1205,17 @@ public class EngineeringApplicationFactsTests
             Assert.True(problem == null == whole, $"{what}: {problem ?? "whole"}");
             Assert.True(Kept(evidence).Read == whole, $"{what}: written and read, {Kept(evidence).Why}");
         }
+    }
+
+    [Fact]
+    public void How_much_evidence_holds_is_something_a_driver_can_ask_before_it_starts()
+    {
+        // And a file with half a pair in an id, however it is spelled there, is not read either.
+        var half = FactFixtures.Text(FactFixtures.FailedEvidence).Replace("\"invocation-1\"", "\"invocation-\\ud800\"");
+        Assert.Contains("\\ud800", half);
+        Assert.Equal(FactProblem.Invalid, FactFixtures.RefusedFor(AppEvidence.Read(half)));
+
+        Assert.Equal((2000, 2000, 29, 262144, 4 * 1024 * 1024), (AppEvidence.MaxAssertions, AppEvidence.MaxArtifacts, AppEvidence.MaxValueDepth, AppEvidence.MaxValue, AppEvidence.MaxFileBytes));
+        Assert.Equal((FactObject.MaxItems, FactObject.MaxItems, FactObject.MaxBytes), (AppEvidence.MaxAssertions, AppEvidence.MaxArtifacts, AppEvidence.MaxFileBytes));
     }
 }

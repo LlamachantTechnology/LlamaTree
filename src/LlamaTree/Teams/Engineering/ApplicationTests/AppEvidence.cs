@@ -167,8 +167,11 @@ internal sealed record ArtifactRef(string Id, string Digest);
 /// (<see cref="FactProblem.NotJson"/>, with the number of bytes a file may be). It is counted as the file is
 /// written (<see cref="ToJson"/> and <c>ToJsonString()</c>), where a quote inside a text and every character
 /// outside ASCII are six characters: sixteen long things of plain characters go in, some five full of quotes, two
-/// of accented letters. Evidence made here says so in <see cref="Problem"/> before it is written, measured to the
-/// byte: one that is whole here is read back.</item>
+/// of accented letters. Evidence made here says so in <see cref="Problem"/> before it is written, which writes
+/// and reads it to say: one that is whole here is read back, and one that isn't would be refused.</item>
+/// <item>How much it holds can be asked before a go starts: <see cref="MaxAssertions"/> things seen and
+/// <see cref="MaxArtifacts"/> kept beside it, one thing seen of <see cref="MaxValue"/> characters and
+/// <see cref="MaxValueDepth"/> lists and objects inside one another, in a file of <see cref="MaxFileBytes"/> bytes.</item>
 /// <item>Anything quoted from it in why it was refused is written so that nothing in it acts: a line break as a
 /// space, and a character that isn't seen or turns the direction of text as its number.</item>
 /// </list>
@@ -201,10 +204,60 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
     /// canonical form: 256 KiB. Everything else in the record keeps <see cref="FactObject.MaxText"/>.
     /// </summary>
     public const int MaxValue = 256 * 1024;
+    /// <summary>The most things seen one piece of evidence holds, and the most things kept beside it: what any list of a record holds.</summary>
+    public const int MaxAssertions = FactObject.MaxItems, MaxArtifacts = FactObject.MaxItems;
+    /// <summary>
+    /// How deep one thing that was seen may be: the lists and objects inside one another, where a text or a number
+    /// alone is none and <c>[[1]]</c> is two. It is what is left of the depth a record is read to
+    /// (<see cref="FactObject.MaxDepth"/>) under the record, its list of things seen and the thing itself.
+    /// </summary>
+    public const int MaxValueDepth = FactObject.MaxDepth - 3;
+    /// <summary>The most the file of one piece of evidence may be, in bytes as it is written (<see cref="ToJson"/>, <c>ToJsonString()</c>).</summary>
+    public const int MaxFileBytes = FactObject.MaxBytes;
 
-    /// <summary>What keeps this from being whole evidence, in words; null when it is.</summary>
-    public string? Problem =>
-        !FactRules.Id(EvidenceId) || !FactRules.Id(RunId) || !FactRules.Id(TaskId) || !FactRules.Id(AttemptId) || !FactRules.Id(InvocationId) ? "The evidence, the run, the task, the go at the task and the driver's go are each named by an id."
+    /// <summary>
+    /// What keeps this from being whole evidence, in words; null when it is. It never throws, whatever the record
+    /// was made of (a member that is null, a text that ends in half a pair), and it is null exactly where this,
+    /// written as it is kept (<see cref="ToJson"/>, <c>ToJsonString()</c>), is read back by <see cref="Read"/> as
+    /// what it is (a value held here in another spelling than the canonical one would be read back as another text,
+    /// and is not whole):
+    /// after the rules of the record itself (<see cref="Rules"/>, the same ones a reading is held to), it is
+    /// written and read, so whatever a reading refuses (a value too deep, a name twice in what was seen, more
+    /// things than a list holds, a file too large, an id that is only white space) is refused here for the same
+    /// reason and in the same words, and the two can't come apart. Asking costs one writing and one reading.
+    /// </summary>
+    public string? Problem
+    {
+        get
+        {
+            try
+            {
+                if (Rules is { } rule) return rule;
+                var read = Strictly(ToJson().ToJsonString());
+                return read.Value == null ? AppText.Shown(read.Why ?? "It is not read back as it is written.", 2000)
+                    : read.Value.Fingerprint != Fingerprint ? "It is not read back as what it is: written and read, it says something else."
+                    : null;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                return $"It can't be written as a record ({ex.GetType().Name}): something in it is missing where a value belongs, or a text in it is not Unicode (half of a pair).";
+            }
+        }
+    }
+
+    /// <summary>Whether <paramref name="text"/> holds no half of a surrogate pair standing alone.</summary>
+    private static bool Paired(string text)
+    {
+        for (var i = 0; i < text.Length; i++)
+            if (char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1])) i++;
+            else if (char.IsSurrogate(text[i])) return false;
+        return true;
+    }
+
+    /// <summary>What the record itself has to be, read or made here: one set of rules for both. Of evidence made here it may throw, which <see cref="Problem"/> takes for not whole.</summary>
+    private string? Rules =>
+        new[] { EvidenceId, RunId, TaskId, AttemptId, InvocationId, LandingId }.Concat(Artifacts.Select(a => a.Id)).Any(id => id != null && !Paired(id)) ? "An id in it is not Unicode: it holds half of a pair, which no file keeps as it is."
+        : !FactRules.Id(EvidenceId) || !FactRules.Id(RunId) || !FactRules.Id(TaskId) || !FactRules.Id(AttemptId) || !FactRules.Id(InvocationId) ? "The evidence, the run, the task, the go at the task and the driver's go are each named by an id."
         : !CheckPurpose.All.Contains(Purpose) ? $"\"{AppText.Shown(Purpose, 80)}\" is not something a go is for."
         : !GitIds.Full(Commit) || !GitIds.Full(Tree) || !GitIds.Full(Base) || Target != null && !GitIds.Full(Target) ? "The commit, its tree, the base and the target are full object ids: a short name or a branch is not an identity."
         : Purpose == CheckPurpose.Landing != (LandingId != null) ? "Which landing it is of is said exactly for a go at what would land."
@@ -232,22 +285,7 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         : !AppCompletion.All.Contains(Completion) ? $"\"{AppText.Shown(Completion, 80)}\" is not a way a go ends."
         : !AppCleanup.All.Contains(Cleanup) ? $"\"{AppText.Shown(Cleanup, 80)}\" is not something that can be said of what was put away."
         : Artifacts.Any(a => !FactRules.Id(a.Id) || !Canonical.IsDigest(a.Digest)) || FactRules.Twice(Artifacts, a => a.Id) != null ? "Each thing kept beside it is named by an id, once, and the digest of its contents."
-        : TooLarge() ? $"It is more than a record's file may be as it is written ({FactObject.MaxBytes} bytes as UTF-8, where a quote inside a text and every character outside ASCII are written as six): too much was seen for one piece of evidence."
         : null;
-
-    /// <summary>
-    /// Whether this, written as <see cref="ToJson"/> writes it and <c>ToJsonString()</c> spells it, is more than a
-    /// record's file may be (<see cref="FactObject.MaxBytes"/>), so that it would be written and then not read. It
-    /// is measured as it is written, to the byte: a file spells a quote inside a text, and every character outside
-    /// ASCII, as six characters, which is up to six times what the canonical form counts. Asked last, of a record
-    /// that is otherwise whole; and only written out to be measured where it could be too large at all.
-    /// </summary>
-    private bool TooLarge()
-    {
-        // No character is written as more than six, and nothing but the texts counted here grows with what was seen.
-        var most = 20000L + Assertions.Sum(a => 300L + a.Step.Length + a.Id.Length + a.Expected.Length + a.Actual.Length) + Artifacts.Sum(a => 200L + a.Id.Length) + Says.Sum(w => 10L + w.Length);
-        return most * 6 > FactObject.MaxBytes && System.Text.Encoding.UTF8.GetByteCount(ToJson().ToJsonString()) > FactObject.MaxBytes;
-    }
 
     /// <summary>
     /// What the driver that wrote this can say, each an <see cref="AppSays"/>. A set. Empty for a driver that says
@@ -347,7 +385,7 @@ internal sealed record AppEvidence(string EvidenceId, string RunId, string TaskI
         o.Done();
         var evidence = new AppEvidence(id, run, task, attempt, invocation, purpose, commit, tree, @base, target, landing, scenario, scenarioVersion, spec, environment, profile, profileVersion, driver, driverVersion,
             observed, assertions, completion, cleanup, artifacts, at) { Says = says };
-        return evidence.Problem is { } problem ? throw o.NotWhole(problem) : evidence;
+        return evidence.Rules is { } problem ? throw o.NotWhole(problem) : evidence;
     });
 }
 
