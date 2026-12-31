@@ -1471,10 +1471,12 @@ internal sealed class EngineeringJournal
                         if (kept != null && CountOf(kept.Value) is { } had && counts < had)
                             return No(JournalCode.Late, $"The watch is counted as having asked {had} times; {counts} is fewer. A count never goes down while the watch is kept. Nothing was changed.", name);
                     }
-                    // Through the person's pause or stop, and through a hold: that count alone, where one is kept already. Nothing else of
-                    // the watch is written, under any name, and after the person ended the watch (which took its cursors) nothing is begun anew.
+                    // Through the person's pause or stop, and through a hold: that count alone. Nothing else of the watch is written, under
+                    // any name. Through a stop or a hold only where one is kept already: the person's ending of the watch is a stop that
+                    // took its cursors, and after it nothing is begun anew; a watch held from its first keep was never read for. (Through a
+                    // pause a first count is begun: a first reading that the person's pause ended has asked what it asked.)
                     if (Unfenced(s, how, declared, "Keeping a watched link's cursor") is { } fence
-                        && !(count && counter && kept != null && fence.Code is JournalCode.PausedByPerson or JournalCode.StoppedByPerson or JournalCode.PersonOnly)) return fence;
+                        && !(count && counter && (fence.Code == JournalCode.PausedByPerson || fence.Code is JournalCode.StoppedByPerson or JournalCode.PersonOnly && kept != null))) return fence;
                     if (kept == null && s.Cursors.Count(c => c.Link == declared) >= JournalState.MaxWatchCursors)
                         return No(JournalCode.Full, $"A watch has at most {JournalState.MaxWatchCursors} cursors. Nothing was changed.", name);
                 }
