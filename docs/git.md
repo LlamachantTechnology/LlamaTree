@@ -155,3 +155,15 @@ The ▾ beside the side panel button in the title bar turns **Git Changes** and 
 - The branch chip on each tile still shows the branch and its changes.
 - A tab you turn back on returns where it was.
 - The same ▾ lists what's open in the side panel, reopens a closed panel and resets the layout.
+
+## Publishing an engineering repair
+
+The [engineering preview](teams.md#pull-requests-and-running-applications) has its own GitHub controls. Link a trusted local project to an open PR. Forks are read-only. Review the exact repository, branch, head, base and changes before approving a write. A changed destination or moved target requires another review.
+
+- **Observe** reads checks and feedback. **Repair locally** lets you propose a child for a failing check. Enter the check name, exact allowed files, expected behavior, time and token limits. Fetching and testing the two revisions runs local commands. Starting the child uses agent capacity. It works from the pinned PR head and leaves staged and unstaged changes alone.
+- Inspect the child, run the combination checks and assess the independent review. A candidate can pass alone and fail on a newer base. Keep that result local. For manual publication choose **Publish approved repairs**, inspect the diff and approve that commit. Preparing a branch, sending it and opening a draft have separate approvals.
+- A one-hour grant allows bounded repair attempts and reviewed pushes within the named scope, account, checks and cumulative limit. It can spend agent capacity and trigger CI. It excludes replies and retries. Revoke or stop from the window. An existing reservation still counts after a restart.
+- Read the exact public reply before posting. A retry targets a failed workflow and can consume CI minutes. Review the cost allowance. A green retry alone cannot establish a repair.
+- A timeout can follow a successful update. Read back the recorded operation against GitHub. Keep the result unconfirmed until there is a receipt. Check fresh CI on the new head before calling the remote checks successful.
+
+Known watch limits are 20 unkept PRs for pausing and a history of 200 forgets. A forgotten watch can be kept again after that history rolls over. A clock jump over two minutes can invalidate a pause click. Thread attribution depends on the watcher holding the lease.

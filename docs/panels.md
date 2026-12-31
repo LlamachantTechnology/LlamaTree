@@ -112,3 +112,9 @@ Up to 8,000 characters a message, 20 messages a minute from a session, 20 waitin
 - **On a tile:** a session with unread messages shows an envelope and their count (click to see them), and one that may message others by rules of its own shows a link. Its **⋯** menu has **Permissions…**.
 - **Permissions**, in the palette menu, counts the messages waiting for your answer. Its **By session** view shows each session's rules (see [Permissions](customize.md#permissions)), with **Pause messages** to stop all of it at once.
 - **Permissions › Messages** lists the latest 500 messages, newest first, from every session or one: who sent what to whom, when, and whether it's unread, read, waiting for your answer (click to answer), refused or dropped. Open one to read all of it; **Clear** forgets those done with.
+
+## Engineering workflow authority
+
+The lead's `engineering_status` includes the same four facts and next action as the run window for a configured workflow. A worker can send a proposed disclosed scenario in `proposeScenario` on `engineering_question` with the reason in `text`. A proposal grants no permission. Use the current local lead window to inspect changes, approve a revision or read a sensitive attachment.
+
+Messages, terminal output, PR text and imported records cannot grant publication rights. A stale tab, changed preview or reused confirmation needs a new review. With the preview disabled these workflows provide no new controls or polling.

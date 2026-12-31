@@ -94,3 +94,34 @@ The new files are built from the commit the run is on, so run it on the release'
 The one-line installs check the same way: `install.ps1` runs the installer only when it matches its line in the signed `SHA256SUMS` and carries our Authenticode signature, and `install.sh` checks `SHA256SUMS.p7s` with `openssl` against Sectigo's root, which is in the script, before installing anything. On a Mac, whose own `openssl` (LibreSSL) can't check it, `install.sh` checks the signed checksums only when OpenSSL itself is installed, and always checks that the disk image and the app in it are signed by our Developer ID team and notarized (Gatekeeper doesn't look at what `curl` downloads). Neither installs a release without the two checksum files (1.3.0 and before). What they can't check is themselves: today every install command (this repository's README and docs, llamatree.dev's home page and docs, and the app's *Install LlamaTree on a server*, `Hosting/ServerInstall.cs`) fetches the scripts from `github.com/.../releases/latest/download/`, where anyone who can publish a release can replace a script and its checksums together. To close that, serve the scripts from somewhere a GitHub token can't write, such as llamatree.dev (its own repository and site), and point the install commands there.
 
 The app pins the certificate by what survives renewing it: the organisation (*Llamachant Technology Ltd*), its registration number and country as the EV certificate names them, and the authority's root (*Sectigo Public Code Signing Root R46*, by its key; see `Updates/Publisher.cs`). The notices are checked the same way. Renewing the certificate with Sectigo needs nothing more. Moving to another authority, or to a certificate without the registration details, needs a release that accepts the new certificate first, signed with the old one, since copies only install what the copy they have accepts. The install scripts in `tools/install` pin the same things, so change them with it.
+
+## Engineering workflow validation
+
+Keep the preview disabled in your usual profile. Use a fresh checkout and a separate data folder. Follow the normal dependency setup above, then run the [offline acceptance commands](../tests/evaluation/engineering-workflows.md). The test runner needs Git, the .NET SDK, a local package cache, loopback and the ability to identify the process listening on a port. Use PowerShell 7 on Linux or macOS for the test-report checks.
+
+After publishing, check a clean output folder with `node tests/evaluation/workflow-package.cjs <publish-folder>`. The check starts the command-line entry point twice with an isolated profile, checks the initial refusal, enables the preview in that profile and reads `--engineering-drivers`. It checks the packaged web assets without launching an application under test. For a framework-dependent package, install the matching runtime first.
+
+The built-in HTTP adapter shares the application's .NET runtime. There is no additional driver package, third-party notice, browser download or helper executable. Inspect the normal dependency pins and notices when packaging. Budget space for application copies, build output and retained evidence. Use a new temporary folder for each publish. Stop owned processes before removing test profiles. The release process sets the app version.
+
+### What the build establishes
+
+The existing build matrix covers Windows x64, Linux x64, Apple silicon and Intel macOS. The offline GitHub simulation and API jobs check an executed sentinel test in each TRX. JavaScript uses TAP counts. Empty, failed, skipped or incomplete results fail these gates. Only aggregate counts are uploaded by the new test jobs, for 14 days. Check each job's OS and source revision separately.
+
+The Chromium smoke uses the hosted image's preinstalled Chrome. It must report a version, start with a disposable profile and execute the workflow controls in a real DOM. No download or browser driver is included in LlamaTree. The smoke gives no evidence of driving a candidate application's booking page.
+
+For interactive Windows startup validation, dispatch **Build** on a reviewed main commit. Match the Windows package and manual kit to the same run. On a disconnected disposable Windows workstation, inspect the package and script, sign in and unlock the desktop. From the kit run the following command.
+
+```powershell
+./tools/validate-engineering-windows.ps1 -Package '<unpacked Windows folder>' -Interactive
+```
+
+Record the revision, OS, startup result and operator observation. A hosted build, a prepared kit and a skipped test cannot confirm interactive startup. Never give a PR runner access to that workstation. Native application automation and a provisioned candidate browser driver both await separate owner decisions.
+
+### Platform evidence
+
+| Source | Windows | Linux | Intel macOS | Apple silicon macOS |
+| --- | --- | --- | --- | --- |
+| Historical [build 52657746951](https://github.com/LlamachantTechnology/LlamaTree/actions/runs/52657746951) at the plan baseline | Passed | Passed | Failed | Failed |
+| Local acceptance before packaging | 244 passed, zero skipped | Unrun | Unrun | Unrun |
+
+The historical failures remain unclassified. Compare each baseline job's failing test or build step with the same job on the new revision before attributing a regression. Record the new matrix results separately. Running the portable build on Windows supplies compilation evidence only.

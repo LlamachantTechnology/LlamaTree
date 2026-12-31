@@ -1,6 +1,6 @@
 # Privacy and network
 
-LlamaTree runs on your machine and has no account. Your code, prompts and conversations stay between you and the agents you run, exactly as they would in any terminal. This page lists everything LlamaTree itself connects to.
+LlamaTree runs on your machine and has no account. You choose what to publish. Review outgoing content before authorizing a GitHub action. This page lists everything LlamaTree itself connects to.
 
 ## What LlamaTree connects to
 
@@ -14,7 +14,7 @@ LlamaTree runs on your machine and has no account. Your code, prompts and conver
 | Get plugins and Get themes, only while you have them open | GitHub releases of LlamaTree-Plugins and LlamaTree-Themes | Anonymous downloads of their catalogs, and of a plugin you install (checked against the catalog's SHA-256). Nothing is checked in the background. |
 | Pull request chip | GitHub or Azure DevOps, for a branch's own remote | The credential Git Credential Manager already holds for that remote, over HTTPS, to that service only. It never opens a sign-in window. Cached for 3 minutes. |
 
-Fetch, pull and push are ordinary Git commands you run. **Suggest** runs your own Claude Code, Codex or Grok with the diff (Antigravity or OpenCode only when none of those is installed, and only once you say yes). Grok, Antigravity and OpenCode keep each run, the diff included, in their own conversation history. See [Git and diffs](git.md#suggest).
+Outside the [optional engineering workflows](#optional-engineering-workflows), fetch, pull and push are ordinary Git commands you run. **Suggest** runs your own Claude Code, Codex or Grok with the diff (Antigravity or OpenCode only when none of those is installed, and only once you say yes). Grok, Antigravity and OpenCode keep each run, the diff included, in their own conversation history. See [Git and diffs](git.md#suggest).
 
 The update check can be turned off: click the version number at the top right and untick *Check for updates automatically*. *Show tips and offers*, in the same menu, turns tips and offers off; news still shows.
 
@@ -51,3 +51,11 @@ llamatree.dev sets no cookies and has no analytics. To show the latest version, 
 ## Questions
 
 Email [support@llamachant.com](mailto:support@llamachant.com). The source is all on [GitHub](https://github.com/LlamachantTechnology/LlamaTree), if you'd rather check for yourself.
+
+## Optional engineering workflows
+
+Enabling a project option alone sends nothing. A confirmed watch reads GitHub periodically. Reads include repository and PR identities, branches, checks and feedback. Git uses the configured remote. The host uses the stored account for authorized requests. A push publishes commit contents and history. A draft or reply publishes its reviewed text. A retry or push can trigger paid CI. A bounded grant can initiate reviewed pushes without a separate click for each one.
+
+Application checks run a local build and service. The HTTP driver contacts the service on loopback. The build, candidate and ordinary test commands can have wider access. A temporary copy provides no sandbox. Avoid live accounts, private data and credentials. Restrict network access separately.
+
+The data folder keeps project options, approved scenarios, journal entries, process records, evidence and traces. Optional attachments have limits of 8 MiB per invocation and 256 MiB per run. Optional console and crash records have a 30-day retention policy, screenshots 14 days where supported. Required evidence has a separate 1 GiB run limit. Expired optional files can disappear while the result remains. Missing required evidence can invalidate it. Inspect attachments locally and review redacted copies before sharing. Stop work and preserve unresolved receipts before cleanup.

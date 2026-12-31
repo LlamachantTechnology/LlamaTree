@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; connect-src 'none'">
+<title>Engineering workflow controls</title>
+<body>
+<script src="../../src/LlamaTree/wwwroot/engineering-workflows.js"></script>
+<script>
+'use strict';
+const h = (name, attributes, ...children) => {
+  const element = document.createElement(name);
+  for (const [key, value] of Object.entries(attributes || {})) {
+    if (key.startsWith('on')) element.addEventListener(key.slice(2), value);
+    else if (value !== false && value != null) element.setAttribute(key, value);
+  }
+  element.append(...children.flat(Infinity));
+  return element;
+};
+const host = async type => {
+  if (type === 'engineering.options') return { applications: true, pullRequests: true };
+  if (type === 'engineering.pr.plan') return { action: 'reply', id: 'preview', shown: { body: 'Read <b>as text</b>' } };
+  throw new Error('Unexpected host call');
+};
+const session = { id: 'local' };
+if (EngineeringWorkflows.mount(h, host, false, session)) throw new Error('Preview off');
+const workflow = EngineeringWorkflows.mount(h, host, true, session, { runId: 'test', version: 1 });
+document.body.append(workflow.node);
+function click(name) {
+  const found = [...document.querySelectorAll('button')].filter(el => el.textContent === name);
+  if (found.length !== 1 || !found[0].getClientRects().length) throw new Error(name);
+  found[0].click();
+}
+click('Project options and checks');
+queueMicrotask(() => {
+  for (const block of document.querySelectorAll('details')) block.open = true;
+  click('Review public reply');
+  queueMicrotask(() => {
+    if (!document.body.innerText.includes('Read <b>as text</b>') || document.querySelector('b') ||
+        document.activeElement.textContent !== 'Post this reply' || !document.querySelector('label input'))
+      throw new Error('Missing plain text, label or keyboard focus');
+    click('Discard preview');
+    if (document.body.innerText.includes('Post this reply')) throw new Error('Stale approval');
+    document.body.dataset.workflowResult = 'passed';
+  });
+});
+</script>
+</body>
+</html>

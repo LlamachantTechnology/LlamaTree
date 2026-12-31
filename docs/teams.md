@@ -111,9 +111,9 @@ An **engineering run** is another way for a team of AIs to work, for a task that
 
 **Turning it on.** Put a file named `engineering.json` in LlamaTree's data folder (see [Troubleshooting](troubleshooting.md#moving-or-resetting-your-data)) holding `{ "preview": true }`, and restart LlamaTree: the runs' tools are listed for the AIs only by a LlamaTree that started with the preview on. Try it first in a separate profile and a repository you can throw away.
 
-**Turning it off.** Delete `engineering.json`, or change it to `{ "preview": false }`. The switch is read each time it is used, so this needs no restart: from then on a start is refused ("Engineering runs are a preview that's off for this profile"), and **Start a run…** leaves the session's menu the next time the window is told about runs, at the latest when LlamaTree restarts. Starting a run is all it turns off:
+**Turning it off.** Delete `engineering.json`, or change it to `{ "preview": false }`. The switch is read each time it is used, so this needs no restart: from then on a start is refused ("Engineering runs are a preview that's off for this profile"), and **Start a run…** leaves the session's menu the next time the window is told about runs, at the latest when LlamaTree restarts. It also blocks new workflow actions and application launch approvals. Stop any existing work and revoke grants before turning it off. See [project options](#pull-requests-and-running-applications).
 
-- **Runs that are already there go on as they were**, to their end and after a restart too: tasks are given out, checks run, the lead's and the workers' tools answer, and you can decide, take the result, stop a run, write its record and clear up after it.
+- **Existing ordinary runs continue**, to their end and after a restart too: tasks are given out, checks run, the lead's and the workers' tools answer, and you can decide, take the result, stop a run, write its record and clear up after it.
 - **Which tools the AIs are shown is fixed when LlamaTree starts**, since an AI reads its list of tools once. A LlamaTree that started with the preview on goes on listing the `engineering_` tools after you turn it off; one that started with it off doesn't list them. Listed or not, a call to one is answered as usual: for a session in a run, with that run; for any other, that it isn't in one.
 - **`"maxSessions"`** is also read when LlamaTree starts.
 
@@ -664,3 +664,21 @@ LlamaTree --engineering-replay <record.json> --repo <folder> --run
 ```
 
 **What its authors have not run.** Engineering runs were written and tested on Windows. Nothing of them was run on Linux or macOS, their Python paths were not run, and nothing in the window (the start dialog, the run's dialog, the Run panel) was tried in a real window.
+
+## Pull requests and running applications
+
+With the preview on, open **Start a run…** or **Manage this run…** in a local lead session. Choose **Project options and checks**. Save **GitHub pull requests** and **Running application tests** independently for this trusted repository. Both start off. Saving an option grants no permission to publish.
+
+### Check the actual application
+
+1. Install a reviewed catalog at `app-profiles/catalog.json` under the LlamaTree data folder, outside the checkout. Profiles name the build and launch executables and their digests, arguments, compatible drivers, fixtures and versions. Keep the files it references beside the catalog. The [booking fixture](../tests/fixtures/booking/) and [HTTP test](../tests/LlamaTree.Tests/EngineeringApplicationHttpSampleTests.cs) show the contract and the executable lookup. Keep the grader outside the writer's scope. A fresh install supplies no approved project command.
+2. In **Running application**, choose the profile and fixture, enter an interval, relative endpoint, expected response and stored count, then preview the launch and expectations. Use **Multiple or withheld scenarios** for a list with `scenario`, `new` and `withheld` fields. Withheld IDs begin with `held.`. Review the full list, which replaces the form.
+3. Approve the preview, start the run and answer each launch prompt in the window. A build and a process can run project code as you. Use only reviewed applications on a suitable machine. The HTTP check uses a fresh local service and an independent read of its state. A correct response with an extra row still fails. A required check without usable evidence blocks the normal offer.
+4. Inspect the target, starting result, observed process, expected and actual assertions, cleanup and attachments. For a proposed change, read the reason, differences and affected checks before approving. A worker can propose a disclosed revision. The person approves the current version separately. Check the new version again.
+5. Untick **Running application tests** and save to refuse new launches. Stop any running work separately. Old evidence stays in history. For a fresh comparison, approve the local profile in a new run and compare commits, versions and observations with the historical record. A replay cannot restore the original authority.
+
+### Follow a pull request
+
+Enter a GitHub URL at start and confirm the link in the run, or use **Look up link** in the running window. Compare the repository, number, branches and both commits. **Link and observe** uses your account for reads. Refresh to see observation age, current CI attempts and review state. Check [publication and retry controls](git.md#publishing-an-engineering-repair) before changing policy. Monitoring can be paused without discarding the result.
+
+The board, lead status and record separate project checks, application behavior, GitHub state and the publication decision. A passed local check cannot establish current hosted CI. After reopening, refresh any missing observation. If you see **Publication not confirmed**, use the read-back control before considering another action.

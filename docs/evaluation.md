@@ -161,3 +161,9 @@ dotnet test tests/LlamaTree.Tests --filter "FullyQualifiedName~EngineeringEvalua
 ```
 
 The last runs two tests. One reads the reports kept in `tests/evaluation/reports/` (written by Node 24.18.0, with the machine's name and folder taken out) and needs no Node. The other runs the script with the Node on this machine and reads what it wrote; it is skipped, saying so, where Node isn't installed. Both hold the reader to the same verdicts: the first report is a failed step with three tests, one of them failed and known by name, whatever the runner's exit code; the second passes on its own, and held against the first it shows the lost case by name.
+
+## Engineering workflow acceptance
+
+Use the [offline trial and control matrix](../tests/evaluation/engineering-workflows.md) to reproduce the GitHub simulation and loopback application checks. Keep scripted workers, real service observations, hosted platform results and any later live agent trial in separate rows. Record the exact source commit, OS and architecture, profile, driver, observed commit, exclusions and redaction state.
+
+A preview of an imported run is historical. It cannot provide a take command, execute the imported driver, restore publication rights or issue a write. Replay with `--run` can execute ordinary project commands, so inspect them first. To compare an application result, use a separately trusted local profile and fresh invocation. Preserve the old record and explain differences in expected values, observed values and target.

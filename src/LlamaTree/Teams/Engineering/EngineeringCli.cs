@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using LlamaTree.Teams.Engineering.ApplicationTests;
 
 namespace LlamaTree.Teams.Engineering;
 
@@ -10,16 +11,18 @@ namespace LlamaTree.Teams.Engineering;
 /// </summary>
 internal static class EngineeringCli
 {
-    public const string Replay = "--engineering-replay", Share = "--engineering-share", Demo = "--engineering-demo";
+    public const string Replay = "--engineering-replay", Share = "--engineering-share", Demo = "--engineering-demo", Drivers = "--engineering-drivers";
 
     /// <summary>How each ends: as asked; with a difference or less than a full comparison; unable to (what was asked for is missing or wrong); or refused because the preview is off.</summary>
     public const int Done = 0, Differs = 1, Cannot = 2, Off = 3;
 
     public const string OffText = "Engineering runs are a preview that's off for this profile. To turn it on, put a file named engineering.json holding { \"preview\": true } in LlamaTree's data folder";
 
-    public static bool Is(string[] args) => args.Length > 0 && args[0] is Replay or Share or Demo;
+    public static bool Is(string[] args) => args.Length > 0 && args[0] is Replay or Share or Demo or Drivers;
 
     public const string Usage = """
+        LlamaTree --engineering-drivers
+            Lists the application drivers built into this installation. Starts no application or check.
         LlamaTree --engineering-demo [--dotnet] [--keep]
             Plays a demonstration of an engineering run with scripted sessions and real Git, in a repository made for
             it under the temporary folder, and deletes it afterwards (--keep: leaves it to look at). No AI is started.
@@ -45,6 +48,12 @@ internal static class EngineeringCli
         string? Value(string name) => Array.IndexOf(args, name) is >= 0 and var at && at + 1 < args.Length ? args[at + 1] : null;
         switch (args)
         {
+            case [Drivers]:
+                foreach (var (id, name) in new[] { (AppDriverName.Http, "HTTP"), (AppDriverName.Browser, "Browser"), (AppDriverName.Desktop, "Native desktop") })
+                    output.WriteLine(ApplicationChecks.Installed.TryGetValue(id, out var version)
+                        ? $"{name} v{version} installed. Running it requires a trusted local profile and launch approval."
+                        : $"{name} unavailable. This build has no adapter for it.");
+                return Done;
             case [Replay, { Length: > 0 } record, ..] when !record.StartsWith("--", StringComparison.Ordinal) && Value("--repo") is { Length: > 0 } repo:
             {
                 var report = await EngineeringReplay.ReplayAsync(record, repo, args.Contains("--run"), ct);

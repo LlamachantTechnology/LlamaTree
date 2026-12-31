@@ -311,8 +311,11 @@ internal sealed class ApplicationChecks
         finally { journal.Release(lease); }
     }
 
+    internal static IReadOnlyDictionary<string, int> Installed { get; } =
+        new Dictionary<string, int> { [AppDriverName.Http] = AppHttpDriver.Version };
+
     private static IReadOnlyList<AppRequirement> Available(List<AppPinned> pins) =>
-        AppRequirement.Of(pins.Select(p => p.Spec), new Dictionary<string, int> { [AppDriverName.Http] = AppHttpDriver.Version });
+        AppRequirement.Of(pins.Select(p => p.Spec), Installed);
 
     private async Task<AppTarget> Baseline(EngineeringRun original, AppTrusted trusted, List<AppPinned> pins, CancellationToken ct)
     {

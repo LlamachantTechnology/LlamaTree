@@ -145,3 +145,16 @@ Everything is in `%APPDATA%\LlamaTree` on Windows, `~/.config/LlamaTree` on Linu
 - **macOS:** quit LlamaTree and move it from Applications (or `~/Applications`) to the Trash.
 
 Your sessions and settings stay in the data folder above, in case you come back. Delete it to remove them too.
+
+## Stopping and recovering an engineering workflow
+
+| Symptom | Recovery |
+| --- | --- |
+| GitHub data is missing or credentials fail | Pause the watch, revoke any grant and turn off GitHub pull requests for the project. Keep its history. Check the account before resuming. |
+| Publication not confirmed | Stop further dispatch. Inspect the operation and actual remote state with the owner. Use read-back when safe. Avoid a second send, rewriting a branch or deleting public replies. |
+| Launch refused or old approval | Check the local profile, fixture and driver versions. Refresh and approve the exact launch again. Reopen if another window changed the scenario. |
+| Application driver or cleanup fails | Disable application tests and stop owned work. Reconcile pending invocations after restart. Leave an unknown listener or reused process ID alone. A required unavailable case stays unresolved. |
+| A result appears incorrect | Suspend publication and any affected Verified claim. Preserve original evidence and require a fresh decision against the corrected policy. |
+| Persistence or rollback problem | Stop writes. Keep current and backup files separately. Use a clean profile for an older executable and test restoration on a copy. Never give an older writer the only copy of newer state. |
+
+For a complete rollback, stop the workflows first, clear the two project options, then turn the engineering preview off. Confirm any already dispatched action separately. Disabling a feature cannot undo an external write.
