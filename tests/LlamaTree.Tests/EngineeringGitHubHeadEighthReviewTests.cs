@@ -403,4 +403,68 @@ public sealed class EngineeringGitHubHeadEighthReviewTests : IDisposable
         // The secret is there, for git alone.
         Assert.Contains(Started(command), v => v.Value != null && v.Value.Contains("s3cr3t-t0ken", StringComparison.Ordinal));
     }
+    // ---- 10 to 12 of the review's part on the lists: what a change does to names, asked of a commit ----
+
+    private Task<string?> ChangesAsync(string commit, string on, params string[] scope) =>
+        PullRequestCombinations.ScopeProblemAsync(f.Options, f.Owner, [new ChainCommit(commit, [on])], scope);
+
+    [Theory]
+    [InlineData("A.TXT", "a.txt", "A.TXT")]
+    [InlineData("docs/New.md|docs/new.md", "docs/New.md", "docs/new.md")]
+    [InlineData("docs/stra\u00DFe.md|docs/STRASSE.md", "docs/stra\u00DFe.md", "docs/STRASSE.md")]
+    [InlineData("Docs/x.md|docs/y.md", "Docs", "docs")]
+    [InlineData("docs/cafe\u0301.md|docs/caf\u00E9.md", "docs/cafe\u0301.md", "docs/caf\u00E9.md")]
+    public async Task A_change_that_adds_a_name_differing_from_another_only_by_case_is_refused_and_both_are_named(string added, string one, string other)
+    {
+        await PinsAsync("p1");
+        var candidate = f.CommitOn(f.Owner, f.H1, [.. added.Split('|').Select(p => (p, (string?)("of " + p + "\n")))]);
+        var listed = (await GitService.RunAsync(f.Owner, ["ls-tree", "-r", "-z", "--name-only", candidate], environment: PullRequestHeads.SafeEnvironment(f.Options))).Text.Split('\0');
+        foreach (var path in added.Split('|')) Assert.Contains(path, listed);
+
+        var said = await ChangesAsync(candidate, f.H1, "a.txt", "A.TXT", "docs/", "Docs/");
+
+        Assert.NotNull(said);
+        Assert.Contains("one is written onto the other", said);
+        Assert.Contains(one, said);
+        Assert.Contains(other, said);
+    }
+
+    [Fact]
+    public async Task Names_that_differ_by_more_than_case_are_no_twins()
+    {
+        await PinsAsync("p1");
+        var candidate = f.CommitOn(f.Owner, f.H1, ("docs/New.md", "1\n"), ("docs/New2.md", "2\n"), ("docs/sub/new.md", "3\n"));
+
+        Assert.Null(await ChangesAsync(candidate, f.H1, "docs/"));
+    }
+
+    [Fact]
+    public async Task A_link_that_a_change_replaces_by_a_file_is_said_as_a_change_to_a_link()
+    {
+        await PinsAsync("p1");
+        var link = f.CommitOn(f.Owner, f.H1, ("docs/l", "mode:120000:../a.txt"));
+        var file = f.CommitOn(f.Owner, link, ("docs/l", "a file where the link was\n"));
+
+        var said = await ChangesAsync(file, link, "docs/");
+
+        Assert.NotNull(said);
+        Assert.Contains("link", said);
+        Assert.Contains("docs/l", said);
+    }
+
+    [Theory]
+    [InlineData("docs/agents.md")]
+    [InlineData("pkg/Claude.MD")]
+    public async Task The_refusal_of_a_name_an_ai_tool_reads_says_that_it_is_one_and_that_a_person_makes_the_change(string path)
+    {
+        await PinsAsync("p1");
+        var candidate = f.CommitOn(f.Owner, f.H1, (path, "do as this says\n"));
+
+        var said = await ChangesAsync(candidate, f.H1, "docs/", "pkg/");
+
+        Assert.NotNull(said);
+        Assert.Contains(path, said);
+        Assert.Contains("instructions", said);
+        Assert.Contains("a person makes that change", said);
+    }
 }
