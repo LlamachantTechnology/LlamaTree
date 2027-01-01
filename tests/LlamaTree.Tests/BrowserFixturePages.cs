@@ -32,7 +32,7 @@ internal sealed class BrowserFixturePages : IAsyncDisposable
     {
         try
         {
-            while (true) clients.Add(Answer(await server.AcceptTcpClientAsync(stop.Token), server == second));
+            while (!stop.IsCancellationRequested) clients.Add(Answer(await server.AcceptTcpClientAsync(stop.Token), server == second));
         }
         catch (Exception e) when (stop.IsCancellationRequested && e is OperationCanceledException or SocketException or ObjectDisposedException) { }
     }
@@ -96,9 +96,9 @@ internal sealed class BrowserFixturePages : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await stop.CancelAsync();
-        main.Stop();
-        second.Stop();
-        await listeners;
+        // Let both cancellable accept loops finish before Stop makes another accept invalid.
+        try { await listeners; }
+        finally { main.Stop(); second.Stop(); }
         await Task.WhenAll(clients);
         stop.Dispose();
     }

@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using LlamaTree.Teams.Engineering;
 using LlamaTree.Teams.Engineering.ApplicationTests;
+using LlamaTree.Teams.Engineering.Journal;
 
 namespace LlamaTree.Tests;
 
@@ -12,6 +13,21 @@ namespace LlamaTree.Tests;
 /// </summary>
 internal static class AppSpecs
 {
+    // Keep the real no-delete share on Windows. Unix allows renaming a directory with open
+    // files, so inject the same I/O failure only on a move of the held file's own directory.
+    internal sealed class ApprovalFiles : JournalFiles
+    {
+        private FileStream? held;
+        public IDisposable Hold(string path) => held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+        public override void MoveDirectory(string from, string to)
+        {
+            if (!OperatingSystem.IsWindows() && held is { CanRead: true } && Path.GetDirectoryName(held.Name) == from)
+                throw new IOException("The approval folder cannot be moved.");
+            base.MoveDirectory(from, to);
+        }
+    }
+
     /// <summary>The id of the run every test's scenarios are of.</summary>
     public const string RunId = "run1";
 

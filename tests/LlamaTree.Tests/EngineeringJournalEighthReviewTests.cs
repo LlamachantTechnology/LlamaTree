@@ -62,8 +62,13 @@ public class EngineeringJournalEighthReviewTests(ITestOutputHelper output)
     private static JournalState Filled(JournalState start, int target)
     {
         start = start with { Revision = start.Revision + 1, Actions = [] };
-        var one = Size(start with { Actions = [Fill(0)] }) - Size(start);
-        var filled = start with { Actions = [.. Enumerable.Range(0, (target - Size(start) - 400) / one).Select(i => Fill(i))] };
+        // The separator and indentation between two entries cost different bytes from the
+        // first entry in an empty array. Measure that increment with this platform's newlines.
+        var first = Size(start with { Actions = [Fill(0)] });
+        var one = first - Size(start);
+        var next = Size(start with { Actions = [Fill(0), Fill(1)] }) - first;
+        var count = 1 + (target - first - 400) / next;
+        var filled = start with { Actions = [.. Enumerable.Range(0, count).Select(i => Fill(i))] };
         Assert.InRange(Size(filled), target - 400 - one - 200, target - 200);
         return filled;
     }

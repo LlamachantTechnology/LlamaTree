@@ -1049,7 +1049,7 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
         {
             _files.MakeFolder(temp);
             _files.Write(Path.Combine(temp, OfFile), Word());
-            Directory.Move(temp, Root);
+            _files.MoveDirectory(temp, Root);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && Directory.Exists(Root)) { }   // another store made it first
         finally
@@ -1677,7 +1677,7 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
         foreach (var (name, content) in written) _files.Write(Path.Combine(temp, name), new UTF8Encoding(false).GetBytes(content.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })));
         Directory.CreateDirectory(Path.GetDirectoryName(folder)!);
         // Given its own name in one step, and only if nothing has it: what is kept is never written over.
-        try { Directory.Move(temp, folder); }
+        try { _files.MoveDirectory(temp, folder); }
         catch
         {
             Remove(temp);
@@ -1915,7 +1915,7 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
         try
         {
             Directory.CreateDirectory(ScenarioFolder(id));
-            Directory.Move(Path.Combine(ProposalFolder(p.Id), ApprovedFolder), VersionFolder(id, kept.Spec.Version));
+            _files.MoveDirectory(Path.Combine(ProposalFolder(p.Id), ApprovedFolder), VersionFolder(id, kept.Spec.Version));
         }
         catch (IOException) when (Directory.Exists(VersionFolder(id, kept.Spec.Version)))
         {
@@ -2056,7 +2056,7 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
                         {
                             Directory.CreateDirectory(ScenarioFolder(held.Id));
                             Mark(kept, record);
-                            Directory.Move(folder, VersionFolder(held.Id, version));
+                            _files.MoveDirectory(folder, VersionFolder(held.Id, version));
                             restored.Add(kept);
                             break;
                         }
@@ -2119,7 +2119,7 @@ internal sealed class AppScenarioStore(string runFolder, string run, string coll
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(to)!);
-            if (Directory.Exists(folder)) Directory.Move(folder, to);
+            if (Directory.Exists(folder)) _files.MoveDirectory(folder, to);
             else File.Move(folder, to);
             return to;
         }

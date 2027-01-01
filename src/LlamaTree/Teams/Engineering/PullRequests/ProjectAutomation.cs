@@ -93,11 +93,12 @@ internal sealed class ProjectAutomation
     private readonly IAutomationHost host;
     private readonly TimeProvider time;
     private readonly byte[] key;
-    private readonly JournalFiles files = new();
+    private readonly JournalFiles files;
 
     public ProjectAutomation(string dataFolder, EngineeringJournal journal, PrLink link, byte[] installationKey,
-        IAutomationHost host, TimeProvider? time = null)
+        IAutomationHost host, TimeProvider? time = null, JournalFiles? files = null)
     {
+        this.files = files ?? new JournalFiles();
         if (installationKey.Length < 32 || link.Problem != null || link.NodeId == null)
             throw new ArgumentException("An installation and an explicitly linked pull request are required.");
         (this.dataFolder, this.journal, this.link, this.host, this.time) = (dataFolder, journal, link, host, time ?? TimeProvider.System);
@@ -112,7 +113,16 @@ internal sealed class ProjectAutomation
     private IDisposable Lock()
     {
         files.MakeFolder(journal.Folder);
-        return files.Lock(path + ".lock") ?? throw new IOException("Another window is changing this grant.");
+        // A cancelled worker also takes this lock to record its exit. Give that writer the same
+        // bounded turn as a journal writer, using real elapsed time even with a fixed policy clock.
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (true)
+        {
+            if (files.Lock(path + ".lock") is { } held) return held;
+            if (System.Diagnostics.Stopwatch.GetElapsedTime(started) >= TimeSpan.FromSeconds(5))
+                throw new IOException("Another window is changing this grant.");
+            Thread.Sleep(15);
+        }
     }
 
     private Saved Read()

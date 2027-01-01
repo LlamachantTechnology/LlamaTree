@@ -204,8 +204,9 @@ internal sealed partial class AppSessionProcess : IDisposable
     /// </remarks>
     /// <param name="started">Told what the process is started with, as it is handed to the system (a test asks).</param>
     /// <param name="desktop">A private Windows desktop for a GUI application, never for build commands.</param>
+    /// <param name="build">Keep the Unix group leader alive through the builder's exit so it can stop leftover children in its own group.</param>
     public static AppSessionProcess? Start(AppCommand command, string folder, IReadOnlyDictionary<string, string> environment, int keepHead, int keepTail, out string? problem, out string? reason,
-        Action<IReadOnlyDictionary<string, string>>? started = null, AppPrivateDesktop? desktop = null)
+        Action<IReadOnlyDictionary<string, string>>? started = null, AppPrivateDesktop? desktop = null, bool build = false)
     {
         (problem, reason) = (null, null);
         var found = command.Executable;
@@ -229,7 +230,18 @@ internal sealed partial class AppSessionProcess : IDisposable
                 return null;
             }
             psi.FileName = launcher.Executable;
-            foreach (var a in launcher.Before.Append(found)) psi.ArgumentList.Add(a);
+            foreach (var a in launcher.Before) psi.ArgumentList.Add(a);
+            if (build)
+            {
+                // setsid (or the Perl equivalent) starts this supervisor in a new session. Its own group
+                // cannot have been recycled. Signal group 0 from inside it, before the leader exits. Never
+                // interpolate a program or argument into the script, and leave the builder's signals alone.
+                psi.ArgumentList.Add("/bin/sh");
+                psi.ArgumentList.Add("-c");
+                psi.ArgumentList.Add(""" "$@"; result=$?; trap '' TERM; kill -TERM 0 || exit 125; exit "$result" """);
+                psi.ArgumentList.Add("llamatree-build");
+            }
+            psi.ArgumentList.Add(found);
         }
         foreach (var a in command.Arguments) psi.ArgumentList.Add(a);
         CheckRunner.Start(psi, environment);

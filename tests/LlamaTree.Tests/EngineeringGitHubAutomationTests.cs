@@ -184,6 +184,32 @@ public sealed class EngineeringGitHubAutomationTests : IDisposable, IAutomationH
         Assert.Equal((1, 1), (children, pushes));
     }
 
+    private sealed class ContendedGrant : JournalFiles
+    {
+        public int Misses { get; private set; }
+        public override IDisposable? Lock(string path)
+        {
+            if (Misses != 0) return base.Lock(path);
+            // A second window still holds the file on the first attempt, then releases it.
+            using var other = new JournalFiles().Lock(path);
+            Assert.NotNull(other);
+            Misses++;
+            return base.Lock(path);
+        }
+    }
+
+    [Fact]
+    public void Stop_waits_for_a_window_finishing_its_policy_write()
+    {
+        Authorize(Grant());
+        var files = new ContendedGrant();
+        var window = new ProjectAutomation(temp.Path, journal, link, key, this, clock, files);
+        window.Stop(Acting(JournalActs.EndWatch, JournalActs.Ending(link.Fingerprint, false), clock));
+        Assert.Equal(1, files.Misses);
+        Assert.Equal("stopped", Window().Status().State);
+        Assert.Equal((0, 0, 0), (children, reviews, pushes));
+    }
+
     [Fact]
     public async Task Two_windows_reserve_once_and_persistent_stop_cancels_only_owned_work()
     {

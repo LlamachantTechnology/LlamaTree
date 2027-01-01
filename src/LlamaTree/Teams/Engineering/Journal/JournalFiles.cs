@@ -127,6 +127,7 @@ internal class JournalFiles
 
     /// <summary>The one step each of these is on the system, for a test to refuse.</summary>
     protected virtual void ReplaceFile(string temp, string path, string backup) => File.Replace(temp, path, backup, ignoreMetadataErrors: true);
+    public virtual void MoveDirectory(string from, string to) => Directory.Move(from, to);
     protected virtual void MoveFile(string from, string to) => File.Move(from, to, overwrite: true);
     protected virtual void CopyFile(string from, string to) => File.Copy(from, to, overwrite: true);
 

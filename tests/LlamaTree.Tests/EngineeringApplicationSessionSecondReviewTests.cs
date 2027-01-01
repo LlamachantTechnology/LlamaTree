@@ -420,7 +420,8 @@ public partial class EngineeringApplicationSessionTests
         Directory.CreateDirectory(Path.GetDirectoryName(kept)!);
         File.WriteAllText(kept, "a session's, which may be running");
         var another = OperatingSystem.IsWindows() ? 4 : 1;   // a process that is there and is not this one
-        host.Store.Write(new AppSessionRecord(id, "go-d1", null, root, AppSessionRecorded.Prepared, another, 1, null, null, null, null, null, [name], DateTime.UtcNow));
+        var record = new AppSessionRecord(id, "go-d1", null, root, AppSessionRecorded.Prepared, another, 1, null, null, null, null, null, [name], DateTime.UtcNow);
+        host.Store.Write(record);
 
         async Task<AppSessionRecovered> LookAsync(string? state) =>
             (await new AppSessions(Sessions, HostData) { HostState = state == null ? null : (_, _) => state }.RecoverAsync()).Single(r => r.SessionId == id);
@@ -432,18 +433,50 @@ public partial class EngineeringApplicationSessionTests
         Assert.True(File.Exists(kept));
         Assert.Contains(host.Store.Records(), r => r.SessionId == id);
         Assert.Equal(new[] { name, "session:" + id }.Order(StringComparer.Ordinal), host.Store.Quarantined().Select(q => q.Resource).Order(StringComparer.Ordinal));
-        // On Windows that is what the system says of a process this account may not look into (the system's own, number 4): asked for real, with nothing put in its place.
-        if (OperatingSystem.IsWindows())
+        // A hosted Windows runner may be allowed to read the System process. Exercise the real
+        // process lookup and access-denied handling regardless of the account's privileges.
+        var denied = new AppSessions(Sessions, HostData)
         {
-            var real = await LookAsync(null);
-            said.WriteLine($"{real.Action}: {real.Why}");
-            Assert.Equal(AppRecovery.Quarantined, real.Action);
-            Assert.True(File.Exists(kept));
-        }
+            HostState = (_, started) => AppHostState.Of(Environment.ProcessId, started, _ => throw new UnauthorizedAccessException()),
+        };
+        var result = Assert.Single(await denied.RecoverAsync(), r => r.SessionId == id);
+        Assert.Equal(AppRecovery.Quarantined, result.Action);
+        Assert.True(File.Exists(kept));
+
+        // Real inspection has to agree with what this account can see. Use a known mismatched
+        // start time for a readable process, and keep the real access-denied assertion as well.
+        using var self = Process.GetCurrentProcess();
+        Assert.Equal(AppHostState.Live, AppHostState.Of(self.Id, self.StartTime.ToUniversalTime().Ticks));
+        Assert.Equal(AppHostState.Gone, AppHostState.Of(self.Id, 1));
         // Running: left alone. Gone: put away.
         Assert.Equal(AppRecovery.Live, (await LookAsync("live")).Action);
         Assert.True(File.Exists(kept));
         Assert.Equal(AppRecovery.Cleaned, (await LookAsync("gone")).Action);
+        Assert.False(Directory.Exists(root));
+
+        // A separate record tests the live OS query without making the forced gone control conditional.
+        Directory.CreateDirectory(Path.GetDirectoryName(kept)!);
+        File.WriteAllText(kept, "still in use");
+        host.Store.Write(record);
+        var expected = AppRecovery.Cleaned;
+        try
+        {
+            using var other = Process.GetProcessById(another);
+            if (!other.HasExited) Assert.True(other.StartTime.ToUniversalTime().Ticks > AppProcessIdentity.Slack.Ticks + 1);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { } // no such process in this namespace
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or NotSupportedException or UnauthorizedAccessException)
+        {
+            expected = AppRecovery.Quarantined;
+        }
+        var real = await LookAsync(null);
+        said.WriteLine($"{real.Action}: {real.Why}");
+        Assert.Equal(expected, real.Action);
+        if (expected == AppRecovery.Quarantined)
+        {
+            Assert.True(File.Exists(kept));
+            Assert.Equal(AppRecovery.Cleaned, (await LookAsync("gone")).Action);
+        }
         Assert.False(Directory.Exists(root));
     }
 

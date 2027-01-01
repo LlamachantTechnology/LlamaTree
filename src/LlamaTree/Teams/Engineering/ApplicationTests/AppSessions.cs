@@ -33,7 +33,9 @@ internal static class AppHostState
     public const string Unknown = "unknown";
 
     /// <summary>Asked of the system, for the process <paramref name="pid"/> that was started at <paramref name="started"/> (ticks, UTC).</summary>
-    public static string Of(int pid, long started)
+    public static string Of(int pid, long started) => Of(pid, started, p => p.StartTime);
+
+    internal static string Of(int pid, long started, Func<Process, DateTime> startTime)
     {
         Process p;
         try { p = Process.GetProcessById(pid); }
@@ -42,7 +44,7 @@ internal static class AppHostState
             try
             {
                 if (p.HasExited) return Gone;
-                return Math.Abs(p.StartTime.ToUniversalTime().Ticks - started) <= AppProcessIdentity.Slack.Ticks ? Live : Gone;
+                return Math.Abs(startTime(p).ToUniversalTime().Ticks - started) <= AppProcessIdentity.Slack.Ticks ? Live : Gone;
             }
             catch (InvalidOperationException) { return Gone; }   // it ended between the two looks
             catch (Exception ex) when (ex is Win32Exception or NotSupportedException or UnauthorizedAccessException) { return Unknown; }
@@ -422,12 +424,16 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
             // macOS and Linux: that very process, still leading the group it was started in, and shown to be the session's by more than what a record says of it.
             if (record.Group != AppProcessGroup.ProcessGroup || AppSessionNative.GroupOf(pid) != pid)
                 return (AppRecovery.Quarantined, $"Its application (process {pid}) is still running and does not lead a group of its own, so which processes are the session's can't be said. It was left alone.");
-            var works = OperatingSystem.IsLinux() ? WorksIn(pid) : null;
+            var works = OperatingSystem.IsLinux() ? WorksIn(pid) : AppSessionNative.MacWorkingDirectory(pid);
             if (!OriginPaths.Inside(now.Executable, record.Root) && !(works != null && OriginPaths.Inside(works, record.Root)))
                 return (AppRecovery.Quarantined, $"A process with the number, the start and the program that were kept is still running ({pid}), and nothing shows it to be this session's: its program is not a file of the session's folder, "
                     + (works != null ? $"and it works in {works}." : "and where it works can't be seen on this system.") + " It was left alone: a program many processes run names none of them.");
             try
             {
+                // Looking up a working folder can take time. Recheck the original process, the
+                // identity now at this PID and its group before sending anything to that group.
+                if (p.HasExited || !kept.Same(AppProcessIdentity.Of(pid)) || AppSessionNative.GroupOf(pid) != pid)
+                    return (AppRecovery.Quarantined, $"The identity or group of process {pid} could no longer be confirmed. Nothing was signalled.");
                 AppSessionNative.SignalGroup(pid, AppSessionNative.SigKill);
                 await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
             }

@@ -35,7 +35,8 @@ public class EngineeringApplicationSpecSixthReviewTests
 
         public string Outside => temp.Path;
         public string RunFolder => Path.Combine(temp.Path, "data", "engineering", "run1");
-        public AppScenarioStore Store(string collection = AppCollection.Disclosed, JournalFiles? files = null) => new(RunFolder, RunId, collection, [], files: files);
+        public ApprovalFiles Approvals { get; } = new();
+        public AppScenarioStore Store(string collection = AppCollection.Disclosed, JournalFiles? files = null) => new(RunFolder, RunId, collection, [], files: files ?? Approvals);
         public RunRecord Run { get; } = new();
         public string Root => Path.Combine(RunFolder, AppScenarioStore.FolderName);
         public string Of => Path.Combine(Root, "of.json");
@@ -53,9 +54,9 @@ public class EngineeringApplicationSpecSixthReviewTests
     private static JsonObject Step(JsonObject scenario, int step = 0) => scenario["steps"]![step]!.AsObject();
 
     /// <summary>A writer's change to version 2, approved by the owner as one that asks less; the run has not been told yet.</summary>
-    private static (AppProposal Change, AppApproved Given) Approved(Place place, AppScenarioStore store, AppKept first)
+    private static (AppProposal Change, AppApproved Given) Approved(Place place, AppScenarioStore store, AppKept first, AppTrusted? trusted = null)
     {
-        var trusted = Trusted();
+        trusted ??= Trusted();
         var change = Ok(store.Propose(Writer, Booking(n => { n["version"] = 2; Step(n, 1)["expect"]!["json"]!["count"] = 2; }), "Two are kept.", first.Spec.Digest, record: place.Run.Now));
         var given = Ok(store.Approve(Owner, change.Id, Ok(store.Diff(Owner, change.Id, trusted, place.Run.Now)).Identity, "approval-2", trusted, place.Run.At(AppStage.Implementation), weakens: true));
         return (change, given);
@@ -93,7 +94,7 @@ public class EngineeringApplicationSpecSixthReviewTests
         var first = Defined(store, place.Run).Kept;
         var (change, given) = Approved(place, store, first);
         place.Run.Take(given, Owner);
-        using (new FileStream(Path.Combine(place.Approved(change.Id), AppScenarioStore.KeptFile), FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (place.Approvals.Hold(Path.Combine(place.Approved(change.Id), AppScenarioStore.KeptFile)))
         {
             var held = store.Complete(Host, change.Id, place.Run.Now);
             Assert.Equal(AppRefused.Busy, Refused(held));
@@ -319,7 +320,7 @@ public class EngineeringApplicationSpecSixthReviewTests
         var (store, trusted) = (place.Store(), Trusted());
         var first = Defined(store, place.Run).Kept;
         var (change, given) = Approved(place, store, first);
-        using (new FileStream(Path.Combine(place.Approved(change.Id), AppScenarioStore.KeptFile), FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (place.Approvals.Hold(Path.Combine(place.Approved(change.Id), AppScenarioStore.KeptFile)))
         {
             Assert.Equal(AppRefused.Busy, Refused(store.Reject(Owner, change.Id)));
             Assert.True(File.Exists(Path.Combine(place.Change(change.Id), AppScenarioStore.ProposalFile)));
@@ -606,6 +607,20 @@ public class EngineeringApplicationSpecSixthReviewTests
 
     // ---------------------------------------------------------------- a program there are no rules for
 
+    // The test host itself can be dotnet. Give the same pinned bytes an unrecognised name.
+    private static string UnknownTool(Place place)
+    {
+        var path = Path.Combine(place.Outside, "booking-runner" + (OperatingSystem.IsWindows() ? ".exe" : ""));
+        File.Copy(Tool, path);
+        return path;
+    }
+
+    private static Action<JsonObject> ProgramNamed(string path) => catalog =>
+    {
+        foreach (var role in new[] { "build", "launch" })
+            catalog["profiles"]![0]![role]!["executable"] = path;
+    };
+
     [Fact]
     public void An_approver_is_shown_each_program_of_the_profile_that_nothing_here_has_rules_for()
     {
@@ -617,10 +632,13 @@ public class EngineeringApplicationSpecSixthReviewTests
             var proposed = Ok(store.Propose(Designer, Booking(), "A first one.", null, record: place.Run.Now));
             return [.. Items(Get(Ok(store.Diff(Owner, proposed.Id, trusted, place.Run.Now)), "Notes")).Cast<string>()];
         }
-        var name = Path.GetFileNameWithoutExtension(Tool);
-        Assert.Contains("runs a program LlamaTree has no rules for: " + name, Notes(_ => { }));
-        Assert.All(Notes(_ => { }), note => Assert.DoesNotContain(Path.GetDirectoryName(Tool)!, note));
-        Assert.Equal(Notes(_ => { }).Distinct().Count(), Notes(_ => { }).Count);
+        using var tools = new Place();
+        var path = UnknownTool(tools);
+        var unknown = Notes(ProgramNamed(path));
+        Assert.Contains("runs a program LlamaTree has no rules for: booking-runner", unknown);
+        Assert.All(unknown, note => Assert.DoesNotContain(Path.GetDirectoryName(path)!, note));
+        Assert.Equal(unknown.Distinct().Count(), unknown.Count);
+        Assert.Equal(unknown, Notes(ProgramNamed(path)));
     }
 
     // ---------------------------------------------------------------- what the judge needs of a scenario
@@ -763,13 +781,13 @@ public class EngineeringApplicationSpecSixthReviewTests
     public void Whoever_defines_or_approves_is_given_the_same_notes_of_the_profile_as_whoever_is_shown_the_change()
     {
         using var place = new Place();
-        var (store, trusted) = (place.Store(), Trusted());
+        var (store, trusted) = (place.Store(), Trusted(ProgramNamed(UnknownTool(place))));
         var defined = Ok(store.Define(Owner, Booking(), "approval-1", trusted, place.Run.At(AppStage.Planning)));
         var notes = Items(Get(defined, "Notes")).Cast<string>().ToList();
-        Assert.Contains("runs a program LlamaTree has no rules for: " + Path.GetFileNameWithoutExtension(Tool), notes);
+        Assert.Contains("runs a program LlamaTree has no rules for: booking-runner", notes);
         place.Run.Take(defined, Owner);
         Ok(store.Complete(Host, defined.Kept.Proposal, place.Run.Now));
-        var (change, given) = Approved(place, store, defined.Kept);
+        var (change, given) = Approved(place, store, defined.Kept, trusted);
         Assert.Equal(notes, Items(Get(given, "Notes")).Cast<string>().ToList());
         Assert.Equal(notes, Items(Get(Ok(store.Diff(Owner, change.Id, trusted, place.Run.Now)), "Notes")).Cast<string>().ToList());
     }

@@ -231,7 +231,15 @@ public partial class EngineeringApplicationSessionTests
         {
             holder.Bind(new IPEndPoint(IPAddress.Loopback, 0));
             var port = ((IPEndPoint)holder.LocalEndPoint!).Port;
-            var host = new AppSessions(Sessions, HostData, null, GitOptions()) { PortCheck = false };   // as when it is taken in the moment between the look and the start
+            // On Unix a second bind can succeed until the first socket listens. Hold the port
+            // for real and model just the missing entry in the system's listener table.
+            if (!OperatingSystem.IsWindows()) holder.Listen(1);
+            Assert.False(AppSessionNative.Free(port));
+            var host = new AppSessions(Sessions, HostData, null, GitOptions())
+            {
+                PortCheck = false,   // taken between the look and the start
+                Listeners = OperatingSystem.IsWindows() ? null : (_, _) => new AppListenerSeen(AppListener.None, []),
+            };
             var request = (await RequestAsync()) with { Port = port };
             var report = await RunAsync(host, request, Nothing);
             Say(report);

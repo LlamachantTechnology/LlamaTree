@@ -870,7 +870,10 @@ public class EngineeringApplicationSpecReviewTests(ITestOutputHelper output)
         Trusted(Starts("/usr/lib/jvm/bin/java", "-jar", "{copy}/app.jar"));
         Trusted(Starts(@"C:\Program Files\dotnet\dotnet.exe", "build", "{copy}/Booking.slnx", "-c", "Release"));
         Trusted(Starts("/usr/bin/python3", "{copy}/manage.py", "runserver", "--port={port}"));
-        Trusted(Starts(Tool, "--range=1..5", "{copy}/a..b/file"));
+        Trusted(Starts("/opt/tools/booking-runner", "--range=1..5", "{copy}/a..b/file"));
+        var known = Catalog();
+        Starts("/usr/bin/dotnet", "--range=1..5", "{copy}/a..b/file")(known);
+        Assert.Equal(AppRefused.Shell, Refused(AppTrusted.Read(known.ToJsonString())));
         Trusted(c => c["profiles"]![2]!["launch"]!["executable"] = "{copy}/bin/run");
     }
 

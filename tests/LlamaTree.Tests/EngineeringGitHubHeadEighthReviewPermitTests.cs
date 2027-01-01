@@ -363,7 +363,9 @@ public sealed class EngineeringGitHubHeadEighthReviewPermitTests : IDisposable
             // A folder of hooks of the person's own, outside every repository: theirs to have, and no reason to refuse.
             var hooks = Path.Combine(f.Root, "the-persons-hooks");
             Directory.CreateDirectory(hooks);
-            File.WriteAllText(Path.Combine(hooks, "pre-push"), $"#!/bin/sh\necho ran >> \"{ran.Replace('\\', '/')}\"\nexit 1\n");
+            var hook = Path.Combine(hooks, "pre-push");
+            File.WriteAllText(hook, $"#!/bin/sh\necho ran >> \"{ran.Replace('\\', '/')}\"\nexit 1\n");
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(hook, File.GetUnixFileMode(hook) | UnixFileMode.UserExecute);
             f.Git(f.Owner, "config", "--file", f.Global, "core.hooksPath", hooks.Replace('\\', '/'));
             (argument, setting) = ("--no-verify", "core.hooksPath");
         }

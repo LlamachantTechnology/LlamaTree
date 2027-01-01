@@ -229,9 +229,13 @@ internal sealed class PrCheckout : IDisposable
     {
         var index = new Dictionary<string, string> { ["GIT_INDEX_FILE"] = Path.Combine(Root, "index-" + ++made) };
         Git(repo, index, "read-tree", parent);
+        // This index describes Git objects, not a checkout. On macOS Git can precompose
+        // argument names before update-index sees them. Keep the supplied spelling byte for byte.
+        void Update(params string[] args) =>
+            Git(repo, index, ["-c", "core.precomposeUnicode=false", "update-index", .. args]);
         foreach (var (path, content) in files)
         {
-            if (content == null) { Git(repo, index, "update-index", "--force-remove", "--", path); continue; }
+            if (content == null) { Update("--force-remove", "--", path); continue; }
             var entry = content;
             if (!content.StartsWith("160000,", StringComparison.Ordinal))
             {
@@ -241,7 +245,7 @@ internal sealed class PrCheckout : IDisposable
                 File.WriteAllText(file, text);
                 entry = mode + "," + Git(repo, "hash-object", "-w", "--no-filters", "--", file);
             }
-            Git(repo, index, "update-index", "--add", "--cacheinfo", entry + "," + path);
+            Update("--add", "--cacheinfo", entry + "," + path);
         }
         return Git(repo, "commit-tree", Git(repo, index, "write-tree"), "-p", parent, "-m", "a worker's commit " + made);
     }

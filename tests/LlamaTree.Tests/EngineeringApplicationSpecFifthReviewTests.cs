@@ -28,7 +28,8 @@ public class EngineeringApplicationSpecFifthReviewTests
         public Place() => Directory.CreateDirectory(RunFolder);
 
         public string RunFolder => Path.Combine(temp.Path, "data", "engineering", "run1");
-        public AppScenarioStore Store(string collection = AppCollection.Disclosed) => new(RunFolder, RunId, collection, []);
+        public ApprovalFiles Approvals { get; } = new();
+        public AppScenarioStore Store(string collection = AppCollection.Disclosed) => new(RunFolder, RunId, collection, [], files: Approvals);
         public RunRecord Run { get; } = new();
         public string Top => Path.Combine(RunFolder, AppScenarioStore.FolderName, AppCollection.Disclosed);
         public string Aside => Path.Combine(Top, AppScenarioStore.SetAsideFolder);
@@ -63,7 +64,7 @@ public class EngineeringApplicationSpecFifthReviewTests
             var (store, trusted) = (place.Store(), Trusted());
             var first = Defined(store, place.Run).Kept;
             var (change, given) = Approved(place, store, first);
-            using (new FileStream(Path.Combine(place.Approved(change.Id), held), FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (place.Approvals.Hold(Path.Combine(place.Approved(change.Id), held)))
                 Assert.Equal((held, AppRefused.Busy), (held, Refused(store.Abandon(Host, change.Id, place.Run.Now))));
             Assert.Equal([AppScenarioStore.KeptFile, AppScenarioStore.ScenarioFile], Files(place.Approved(change.Id)));
             Assert.Equal(0, place.SetAside);
@@ -79,7 +80,7 @@ public class EngineeringApplicationSpecFifthReviewTests
             var first = Defined(store, place.Run).Kept;
             var (change, _) = Approved(place, store, first);
             place.Run.Revision += 3;
-            using (new FileStream(Path.Combine(place.Approved(change.Id), AppScenarioStore.KeptFile), FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (place.Approvals.Hold(Path.Combine(place.Approved(change.Id), AppScenarioStore.KeptFile)))
             {
                 var held = Ok(store.Reconcile(Host, place.Run.Now));
                 Assert.Empty(held.Dropped);

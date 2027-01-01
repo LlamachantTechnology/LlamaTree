@@ -479,7 +479,14 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
         // knows for it, and refuses each of these when the profiles are read. The session holds a profile to the same rules itself, so one from trusted
         // profiles made without that reader is refused by it under the same word; that such an argument leads out of the session's folder is the
         // session's own to see, and is seen below, where the arguments are looked at one by one (Outside).
-        foreach (var (argument, word) in new[] { ("-p:OutDir=" + elsewhere, AppRefused.Shell), ("-o:" + elsewhere, AppRefused.LaunchTarget), ("/out:" + elsewhere, AppRefused.Shell) })
+        // A second forward slash makes this an absolute positional path to the SDK reader. Pin both
+        // spellings everywhere, including the native temporary path the session actually uses.
+        foreach (var (argument, word) in new[]
+        {
+            ("-p:OutDir=" + elsewhere, AppRefused.Shell), ("-o:" + elsewhere, AppRefused.LaunchTarget),
+            (@"/out:C:\elsewhere\x", AppRefused.Shell), ("/out:/tmp/elsewhere/x", AppRefused.LaunchTarget),
+            ("/out:" + elsewhere, OperatingSystem.IsWindows() ? AppRefused.Shell : AppRefused.LaunchTarget),
+        })
         {
             Assert.Equal(word, AppSpecs.Refused(AppTrusted.Read(Written(p => p["build"]!["arguments"]!.AsArray().Add(argument)).ToJsonString())));
             Assert.Equal(word, await ReasonAsync(Unread(Approved(), p => p with { Build = p.Build! with { Arguments = [.. p.Build.Arguments, argument] } })));
@@ -1580,6 +1587,23 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
     }
 
     // ---------------------------------------------------------------- after a restart
+
+    [Fact]
+    public void Recovery_requires_one_complete_working_directory_of_the_requested_process()
+    {
+        const string good = "p321\0\nfcwd\0n/private/var/tmp/session with spaces/copy\0\n";
+        var folder = AppSessionNative.ReadWorkingDirectory(321, good);
+        Assert.Equal("/private/var/tmp/session with spaces/copy", folder);
+        Assert.True(OriginPaths.Inside(folder!, "/var/tmp/session with spaces", windows: false));
+        Assert.False(OriginPaths.Inside(folder!, "/var/tmp/session", windows: false));
+        Assert.Null(AppSessionNative.ReadWorkingDirectory(32, good));
+        Assert.Null(AppSessionNative.ReadWorkingDirectory(321, good.Replace("fcwd", "ftxt")));
+        Assert.Null(AppSessionNative.ReadWorkingDirectory(321, good.Replace("n/", "n")));
+        Assert.Null(AppSessionNative.ReadWorkingDirectory(321, good.Replace("copy", "copy\nn/other")));
+        Assert.Null(AppSessionNative.ReadWorkingDirectory(321, good[..^2]));
+        Assert.Null(AppSessionNative.ReadWorkingDirectory(321, good + good));
+        Assert.Null(AppSessionNative.ReadWorkingDirectory(321, ""));
+    }
 
     [BookingSampleFact]
     public async Task A_new_supervisor_in_this_same_process_finds_the_go_an_abandoned_session_left_started()

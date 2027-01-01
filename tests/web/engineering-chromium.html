@@ -7,6 +7,7 @@
 <script src="../../src/LlamaTree/wwwroot/engineering-workflows.js"></script>
 <script>
 'use strict';
+window.addEventListener('error', event => { document.body.dataset.workflowError = event.message; });
 const h = (name, attributes, ...children) => {
   const element = document.createElement(name);
   for (const [key, value] of Object.entries(attributes || {})) {
@@ -25,24 +26,35 @@ const session = { id: 'local' };
 if (EngineeringWorkflows.mount(h, host, false, session)) throw new Error('Preview off');
 const workflow = EngineeringWorkflows.mount(h, host, true, session, { runId: 'test', version: 1 });
 document.body.append(workflow.node);
-function click(name) {
+async function click(name) {
   const found = [...document.querySelectorAll('button')].filter(el => el.textContent === name);
   if (found.length !== 1 || !found[0].getClientRects().length) throw new Error(name);
-  found[0].click();
-}
-click('Project options and checks');
-queueMicrotask(() => {
-  for (const block of document.querySelectorAll('details')) block.open = true;
-  click('Review public reply');
-  queueMicrotask(() => {
-    if (!document.body.innerText.includes('Read <b>as text</b>') || document.querySelector('b') ||
-        document.activeElement.textContent !== 'Post this reply' || !document.querySelector('label input'))
-      throw new Error('Missing plain text, label or keyboard focus');
-    click('Discard preview');
-    if (document.body.innerText.includes('Post this reply')) throw new Error('Stale approval');
-    document.body.dataset.workflowResult = 'passed';
+  const button = found[0];
+  button.click();
+  if (!button.disabled) throw new Error('Action did not start: ' + name);
+  // The options and preview handlers await the host. The enclosing button clears its
+  // busy flag one turn later. Wait for that signal before dispatching another click.
+  await new Promise(resolve => {
+    const observer = new MutationObserver(() => {
+      if (button.disabled) return;
+      observer.disconnect();
+      resolve();
+    });
+    observer.observe(button, { attributes: true, attributeFilter: ['disabled'] });
   });
-});
+}
+async function exercise() {
+  await click('Project options and checks');
+  for (const block of document.querySelectorAll('details')) block.open = true;
+  await click('Review public reply');
+  if (!document.body.innerText.includes('Read <b>as text</b>') || document.querySelector('b') ||
+      document.activeElement.textContent !== 'Post this reply' || !document.querySelector('label input'))
+    throw new Error('Missing plain text, label or keyboard focus');
+  await click('Discard preview');
+  if (document.body.innerText.includes('Post this reply')) throw new Error('Stale approval');
+  document.body.dataset.workflowResult = 'passed';
+}
+exercise().catch(error => { document.body.dataset.workflowError = error.message; });
 </script>
 </body>
 </html>

@@ -241,7 +241,8 @@ public partial class EngineeringApplicationSessionTests
             ("-p:OutDir= \t " + elsewhere, AppSessionReason.OutputOutsideRoot),
             ("-p:A=1;OutDir=  " + elsewhere, AppSessionReason.OutputOutsideRoot),
             ("-o: " + elsewhere, AppSessionReason.OutputOutsideRoot),
-            ("-p:OutDir= " + elsewhere[2..], AppSessionReason.OutputOutsideRoot),   // from the top of whatever drive
+            ("-p:OutDir= " + (OperatingSystem.IsWindows() ? elsewhere[2..] : "/x-never"), AppSessionReason.OutputOutsideRoot),   // from the top of the current drive or filesystem
+            ("-p:OutDir= mp/elsewhere/x", "allowed"),
             ("-p:OutDir= sub/../../../x", AppSessionReason.EscapingPath),
             // A list of items turned into something else, and a detail of an item: filled in by the builder from the commit's own files.
             ("-p:OutDir=@(Elsewhere)", AppSessionReason.Expansion),

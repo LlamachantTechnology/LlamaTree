@@ -51,6 +51,17 @@ public partial class EngineeringApplicationSessionTests
         // Stated limit: a drive written straight after a switch's letters can't be told from a switch that ends in a colon ("-p:x" is one), so these pass here.
         // Only a reader that knows the program's switches can refuse them.
         Assert.Equal("allowed", Of("-oD:x"));
+        Assert.Equal(AppSessionReason.EscapingPath, Of("-o../../x"));
+        Assert.Equal(AppSessionReason.EscapingPath, Of(@"-I..\..\x"));
+        Assert.Equal(AppSessionReason.OutputOutsideRoot, Of("-o/x-never"));
+        Assert.Equal(AppSessionReason.OutputOutsideRoot, Of(@"-o\x-never"));
+        Assert.Equal("allowed", Of("-o../out"));
+        Assert.Equal("allowed", Of("-Iinclude"));
+        Assert.Equal("allowed", Of("-o\"" + Path.Combine(copy, "output") + "\""));
+        Assert.Equal("allowed", Of(@"--out=sub\..\out"));
+        Assert.Equal(AppSessionReason.EscapingPath, Of(@"--out=sub\dir/../../../../x"));
+        // The native Unix spelling has only one subdirectory before the three parent steps.
+        Assert.Equal(OperatingSystem.IsWindows() ? "allowed" : AppSessionReason.EscapingPath, Of(@"--out=sub\dir/../../../x"));
         Assert.Equal("allowed", Of("-ID:inc"));
 
         // And what stays allowed: ordinary values, a folder with an apostrophe in its name, a path in the copy.

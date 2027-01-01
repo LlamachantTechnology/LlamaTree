@@ -938,13 +938,18 @@ internal sealed partial class AppSession : IAsyncDisposable
             if (argument.Contains("$(", StringComparison.Ordinal) || argument.Contains("@(", StringComparison.Ordinal) || argument.Contains("%(", StringComparison.Ordinal) || Expanded().IsMatch(argument))
                 return (AppSessionReason.Expansion, $"{what} holds {argument}, part of which is filled in later by the builder or the system ($(…), @(…), %(…) or %…%), from whatever they then hold. Nobody approved what it comes to, so nothing is started with it: the profile says every path itself.");
             var texts = new List<string> { argument };
+            // A short switch can take a path without a delimiter (-o/tmp, -I../inc). Keep the whole argument
+            // too. An ambiguous drive-relative spelling (-oD:x) still needs the program's own option reader.
+            var attached = argument.Length > 2 && argument[0] == '-' && char.IsAsciiLetter(argument[1]) &&
+                (argument[2] is '/' or '\\' || argument.AsSpan(2).StartsWith("..") || Path.IsPathFullyQualified(argument[2..]));
+            if (attached) texts.Add(argument[2..]);
             for (var i = 0; i < argument.Length - 1; i++)
             {
                 if (!Separates(argument[i])) continue;
                 // An address (http://…) is not a path, though after its colon it looks like one where paths begin with "/".
                 if (argument[i] == ':' && argument.AsSpan(i + 1).StartsWith("//") && new[] { "http", "https", "ws", "wss" }.Any(s => argument.AsSpan(0, i).EndsWith(s, StringComparison.OrdinalIgnoreCase))) continue;
                 // A drive's colon ("C:\x", "C:x") where a text begins is part of the path, not the end of a switch's name: what follows it is not a path of its own.
-                if (argument[i] == ':' && i >= 1 && char.IsAsciiLetter(argument[i - 1]) && (i == 1 || Separates(argument[i - 2]) || char.IsWhiteSpace(argument[i - 2]) || argument[i - 2] == '\'')) continue;
+                if (argument[i] == ':' && i >= 1 && char.IsAsciiLetter(argument[i - 1]) && (i == 1 || attached && i == 3 || Separates(argument[i - 2]) || char.IsWhiteSpace(argument[i - 2]) || argument[i - 2] == '\'')) continue;
                 texts.Add(argument[(i + 1)..]);
             }
             // A value is what follows the blanks and tabs before it: the builder takes those away, and what is left is the path.
@@ -965,19 +970,24 @@ internal sealed partial class AppSession : IAsyncDisposable
                 // different moments, and what the path comes to depends on which of them reads it. Nothing that stays in the session's folder needs one.
                 if (text.Split('/', '\\').Any(part => part != ".." && part.Trim() == ".."))
                     return (AppSessionReason.EscapingPath, $"{what} names {text.Trim()}, in which a part is \"..\" with blanks around it. What that comes to depends on who reads it, and it can lead out of the session's own folder.");
-                try
+                // On Unix the filesystem can keep a backslash in a name, while a builder can read it as a
+                // separator. Both interpretations have to stay inside, including mixed-separator traversals.
+                foreach (var path in !OperatingSystem.IsWindows() && text.Contains('\\') ? new[] { text, text.Replace('\\', '/') } : new[] { text })
                 {
-                    if (Path.IsPathFullyQualified(text))
+                    try
                     {
-                        if (!Within(Path.GetFullPath(text)))
-                            return (AppSessionReason.OutputOutsideRoot, $"{what} names {text}, which is outside the session's own folder. Everything it reads and writes by name is in that folder: the copy, the store, its temporary files.");
+                        if (Path.IsPathFullyQualified(path))
+                        {
+                            if (!Within(Path.GetFullPath(path)))
+                                return (AppSessionReason.OutputOutsideRoot, $"{what} names {text}, which is outside the session's own folder. Everything it reads and writes by name is in that folder: the copy, the store, its temporary files.");
+                        }
+                        else if (Path.IsPathRooted(path))
+                            return (AppSessionReason.OutputOutsideRoot, $"{what} names {text}, which begins at the top of a drive without saying which, or on a drive without saying where from. Where that is depends on where the program happens to be, and nothing says it is the session's own folder: the profile names a whole path in that folder.");
+                        else if (text.Split('/', '\\').Contains("..") && !Within(Path.GetFullPath(Path.Combine(copy, path))))
+                            return (AppSessionReason.EscapingPath, $"{what} names {text}, which leads out of the session's own folder.");
                     }
-                    else if (Path.IsPathRooted(text))
-                        return (AppSessionReason.OutputOutsideRoot, $"{what} names {text}, which begins at the top of a drive without saying which, or on a drive without saying where from. Where that is depends on where the program happens to be, and nothing says it is the session's own folder: the profile names a whole path in that folder.");
-                    else if (text.Split('/', '\\').Contains("..") && !Within(Path.GetFullPath(Path.Combine(copy, text))))
-                        return (AppSessionReason.EscapingPath, $"{what} names {text}, which leads out of the session's own folder.");
+                    catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or IOException) { /* not a path */ }
                 }
-                catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or IOException) { /* not a path */ }
             }
         }
         return null;
@@ -1600,7 +1610,7 @@ internal sealed partial class AppSession : IAsyncDisposable
                     if (Leave() is { } noLeave) { End(AppSessionOutcome.Refused, AppSessionReason.NotReserved, noLeave); return this; }
                     // And the folders above the copy, for what the builder would read there by itself.
                     if (Above(folders!.Copy) is { } readAbove) { End(AppSessionOutcome.Refused, readAbove.Reason, readAbove.Why); return this; }
-                    var started = AppSessionProcess.Start(command, folders.Copy, environment, Limits.KeepHead, Limits.KeepTail, out var problem, out var because, e => host.Environments?.Invoke(AppSessionRole.Builder, e));
+                    var started = AppSessionProcess.Start(command, folders.Copy, environment, Limits.KeepHead, Limits.KeepTail, out var problem, out var because, e => host.Environments?.Invoke(AppSessionRole.Builder, e), build: true);
                     if (started == null) { End(because == AppSessionReason.ExecutableChanged ? AppSessionOutcome.Refused : AppSessionOutcome.Unavailable, because!, problem!); return this; }
                     host.Created?.Invoke(this, AppSessionRole.Builder, started.Pid);
                     builder = started;
@@ -1870,6 +1880,7 @@ internal sealed partial class AppSession : IAsyncDisposable
                     await Task.WhenAny(Task.WhenAll(app.Exited, app.Drained), Task.Delay(3000, token));
                     token.ThrowIfCancellationRequested();
                     var there = request.Port > 0 ? AppSessionNative.Listener(request.Port, _ => false, []) : null;
+                    if (there != null) there = host.Listeners?.Invoke(request.Port, there) ?? there;
                     if (there is { State: AppListener.Foreign })
                         End(AppSessionOutcome.StartupFailed, AppSessionReason.WrongListener, $"The application ended with {app.ExitCode} before it was ready, and port {request.Port} is listened on by process {string.Join(", ", there.Processes)}, which this session didn't start. Whatever answers there is not this application. It wrote: {app.Error.End()}");
                     // The port it was given can't be had, and nothing is seen to listen on it: something holds it without listening, or the system keeps it back. Tried by the host

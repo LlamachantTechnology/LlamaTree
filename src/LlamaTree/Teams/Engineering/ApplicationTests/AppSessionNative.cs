@@ -193,6 +193,51 @@ internal static unsafe class AppSessionNative
         return all;
     }
 
+    // Recovery of a shared runtime (dotnet, node, ...) needs evidence beyond its executable.
+    // Ask only for this PID's cwd. The field terminator is NUL, with LF after each record.
+    internal static string? MacWorkingDirectory(int pid)
+    {
+        if (!OperatingSystem.IsMacOS() || pid <= 1) return null;
+        try
+        {
+            var lsof = new[] { "/usr/sbin/lsof", "/usr/bin/lsof" }.FirstOrDefault(File.Exists);
+            if (lsof == null) return null;
+            var psi = new ProcessStartInfo(lsof)
+            {
+                RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
+                StandardOutputEncoding = System.Text.Encoding.UTF8,
+            };
+            foreach (var a in new[] { "-nP", "-a", "-p", pid.ToString(CultureInfo.InvariantCulture), "-d", "cwd", "-Fpfn0" })
+                psi.ArgumentList.Add(a);
+            using var p = Process.Start(psi);
+            if (p == null) return null;
+            var output = p.StandardOutput.ReadToEndAsync();
+            var errors = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(5000))
+            {
+                p.Kill(); // only the lsof started above
+                return null;
+            }
+            if (p.ExitCode != 0 || !Task.WaitAll([output, errors], 1000)) return null;
+            return ReadWorkingDirectory(pid, output.Result);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or InvalidOperationException or AggregateException)
+        {
+            return null;
+        }
+    }
+
+    internal static string? ReadWorkingDirectory(int pid, string output)
+    {
+        if (output.Split('\0') is not [var process, "\nfcwd", var name, "\n"] ||
+            process != "p" + pid.ToString(CultureInfo.InvariantCulture) || !name.StartsWith("n/", StringComparison.Ordinal))
+            return null;
+        var path = name[1..];
+        // An escaped, partial or ambiguous name cannot establish ownership of a process.
+        return path.Any(char.IsControl) || path.Contains('\\') || path.Contains('\uFFFD') || path != path.TrimEnd()
+            || path.Split('/').Any(part => part is "." or "..") ? null : path;
+    }
+
     /// <summary>Whether nothing listens on <paramref name="port"/> at 127.0.0.1 now: it can be listened on, alone.</summary>
     public static bool Free(int port)
     {
