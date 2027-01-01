@@ -17,7 +17,8 @@ public sealed class EngineeringGitHubPublicationTests : IDisposable, IPublicatio
     private EngineeringRun run = null!;
     private PublicationTarget target = null!;
     private EngineeringJournal journal = null!;
-    private string candidate = "", generation = "first";
+    private string candidate = "";
+    private string? generation = "first";
     private int pushes, posts, reads;
     private Action? competing, afterSend, beforeRead;
     private bool offline, loseAnswer, protectedBranch, canWrite = true;
@@ -239,6 +240,22 @@ public sealed class EngineeringGitHubPublicationTests : IDisposable, IPublicatio
         Assert.Equal("PR_19", journal.Read().State.Action("draft1")!.Receipt!.Value);
         Assert.True((await Send(preview)).Confirmed);
         await Assert.ThrowsAsync<ArgumentException>(() => Window().PreviewAsync(ActionOperation.CreateDraft, "draft1"));
+        Assert.Equal((1, 1), (pushes, posts));
+    }
+
+    [Fact]
+    public async Task Manual_push_and_draft_keep_their_separate_confirmations_without_branch_incarnation()
+    {
+        await Arrange(create: true);
+        generation = null;
+        var push = await Preview();
+        Assert.False((await Window().SendAsync(push, null)).Confirmed);
+        Assert.True((await Send(push)).Confirmed);
+        var shown = await Window().PreviewAsync(ActionOperation.CreateDraft, "draft1");
+        Assert.False((await Window().SendAsync(shown, null)).Confirmed);
+        var sent = await Send(shown);
+        Assert.True(sent.Confirmed, sent.Message);
+        Assert.Equal(Link.Confirm(19, "PR_19"), sent.MatchedDraft);
         Assert.Equal((1, 1), (pushes, posts));
     }
 

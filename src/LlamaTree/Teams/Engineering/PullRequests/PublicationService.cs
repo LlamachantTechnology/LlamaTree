@@ -13,10 +13,10 @@ internal sealed record PublishedPull(PrLink Link, string Head, string Base, bool
 
 // One fresh, complete reading from the authenticated host. Read both refs
 // independently of the PR. A null head means authoritative absence. Generation
-// changes on a reported delete/recreate even when the new ref names the old SHA.
+// is null without evidence of branch continuity. A PR id or SHA cannot supply it.
 // Pulls lists every match for this head/base pair, including an existing draft.
 // Throw on a partial, stale or ambiguous page instead of reporting absence.
-internal sealed record PublicationReading(PrLink Link, string Repository, string Actor, string Generation,
+internal sealed record PublicationReading(PrLink Link, string Repository, string Actor, string? Generation,
     string? Head, string Base, bool CanWrite, bool Protected, bool Allowed, IReadOnlyList<PublishedPull> Pulls,
     IReadOnlyList<string> Feedback, PrChecksDecision? Checks, DateTimeOffset At, PrTestMerge? Merge);
 
@@ -24,6 +24,13 @@ internal interface IPublicationHost
 {
     Task<PublicationReading> ReadAsync(PrLink link, CancellationToken ct);
     Task<HostDelivery> CreateDraftAsync(PrLink link, DraftText text, CancellationToken ct);
+}
+
+// Only a provider that can bind the actual write to both identities can
+// implement this. A normal Git process may use a different key or helper.
+internal interface IBoundPushHost : IPublicationHost
+{
+    Task<HostDelivery> PushBoundAsync(ProcessStartInfo command, string account, string generation, CancellationToken ct);
 }
 
 internal sealed record DraftText(string Title, string Body)
@@ -38,7 +45,7 @@ internal sealed record PublicationPreview(ActionIntent Intent, string Repository
     PrChecksDecision? OldChecks, DraftText? Draft);
 
 internal sealed record PublicationResult(string Status, string Message, bool Current = false, bool RemotePassed = false,
-    bool Stop = true, RemoteReceipt? Receipt = null)
+    bool Stop = true, RemoteReceipt? Receipt = null, PrLink? MatchedDraft = null)
 {
     public bool Confirmed => Status == DispatchStatus.Confirmed && Receipt != null;
 }
@@ -82,7 +89,7 @@ internal sealed class PublicationService(EngineeringStore store, PullRequestHead
     private TimeSpan Limit => target.CheckLimit ?? TimeSpan.FromMinutes(30);
     private const string Unconfirmed = "Branch published, PR not confirmed.";
 
-    internal static string Hash(string kind, object value) =>
+    internal static string Hash(string kind, object? value) =>
         Canonical.Digest("publication." + kind, JsonSerializer.SerializeToNode(value));
 
     private static void Need(bool holds, string message)
@@ -107,7 +114,7 @@ internal sealed class PublicationService(EngineeringStore store, PullRequestHead
         var seen = await host.ReadAsync(Link, ct);
         var age = options.Time.GetUtcNow() - seen.At;
         Need(seen.Link == Link && seen.Repository == target.Binding.BaseRepository && FactRules.Id(seen.Actor) &&
-            FactRules.Id(seen.Generation) && GitIds.Full(seen.Base) && (seen.Head == null || GitIds.Full(seen.Head)) &&
+            (seen.Generation == null || FactRules.Id(seen.Generation)) && GitIds.Full(seen.Base) && (seen.Head == null || GitIds.Full(seen.Head)) &&
             age >= TimeSpan.Zero && age <= MaySend.Life, "Read this repository and both branches again.");
         return seen;
     }
@@ -252,6 +259,7 @@ internal sealed class PublicationService(EngineeringStore store, PullRequestHead
 
     internal async Task<PublicationResult> PublishApprovedAsync(GrantUse grant, CancellationToken ct)
     {
+        Need(GrantUse.Supported(host), GrantUse.Unavailable);
         if (current().Repair == null) throw new ArgumentException("Only a reviewed repair child may use a stored grant.");
         return await Deliver(await PreviewAsync(ActionOperation.Push, grant.Id, ct), null, grant, ct);
     }
@@ -295,8 +303,12 @@ internal sealed class PublicationService(EngineeringStore store, PullRequestHead
                     Show(live, last, action.Operation, id, decision, fresh.Diff, fresh.Parents).Intent.Payload == shown.Intent.Payload,
                     "The decision, branch or permission changed before dispatch.");
                 if (fresh.Draft is { } draft) return () => host.CreateDraftAsync(Link, draft, ct);
-                return () => permit.StillGood() ? (launch ?? PublicationGit.RunAsync)(info!, ct)
-                    : Task.FromResult(HostDelivery.Unknown);
+                return () =>
+                {
+                    if (!permit.StillGood()) return Task.FromResult(HostDelivery.Unknown);
+                    if (grant == null) return (launch ?? PublicationGit.RunAsync)(info!, ct);
+                    return ((IBoundPushHost)host).PushBoundAsync(info!, grant.Account, grant.Generation, ct);
+                };
             }, ct, grant);
         }
         catch (ArgumentException ex) { return new(DispatchStatus.Denied, ex.Message); }
@@ -337,7 +349,9 @@ internal sealed class PublicationService(EngineeringStore store, PullRequestHead
         var settled = queue.Reconcile(kept, receipt);
         if (settled.Receipt == null) return new(settled.Status, missing);
         PublicationResult Result(string message, bool current = false, bool passed = false, bool stop = true) =>
-            new(settled.Status, message, current, passed, stop, settled.Receipt);
+            new(settled.Status, message, current, passed, stop, settled.Receipt,
+                draft && head && sameBase && match && settled.Receipt.Value == pull!.Link.NodeId
+                    ? Link.Confirm(pull.Link.Number!.Value, pull.Link.NodeId!) : null);
         if (!head || !sameBase || !New && !kept.Decisions.Contains(Hash("generation", seen.Generation)))
             return Result("Delivery was recorded. The feature branch or target changed. Check the combination again.");
         if (!match || draft && settled.Receipt.Value != pull!.Link.NodeId) return Result(Unconfirmed);

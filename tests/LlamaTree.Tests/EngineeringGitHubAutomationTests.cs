@@ -16,6 +16,24 @@ public sealed class EngineeringGitHubAutomationTests : IDisposable, IAutomationH
     private AutomationObservation seen = new("user", "author", "producer", "ci-v1", "generation1", Sha('1'), Sha('a'),
         "failed", "boundary", ["src/Bookings.cs"], true, true, false);
     private int reads, children, reviews, pushes;
+    public bool CanBindPush { get; set; } = true;
+
+    [Fact]
+    public async Task An_unbound_provider_cannot_grant_or_start_work_even_with_a_prior_approval()
+    {
+        CanBindPush = false;
+        Assert.Throws<ArgumentException>(() => Authorize(Grant()));
+        CanBindPush = true;
+        Authorize(Grant());
+        Assert.False(Window().Status().NeedsPerson);
+        CanBindPush = false;
+        Assert.True(Window().Status().NeedsPerson);
+        var paused = await Window().TickAsync();
+        Assert.True(paused.NeedsPerson);
+        Assert.Contains("Git account", paused.Reason);
+        Assert.Equal((0, 0, 0), (reads, children, pushes));
+        Assert.Empty(journal.Read().State.Actions);
+    }
     private bool unchanged, uncertain, interrupted;
     private Func<CancellationToken, Task>? hold;
     private Action? inFlight;

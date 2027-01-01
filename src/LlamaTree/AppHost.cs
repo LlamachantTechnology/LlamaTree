@@ -1980,6 +1980,7 @@ internal sealed partial class AppHost
                 StopWorkflow(Str(msg, "id"));
                 return null;
             case "engineering.options" or "engineering.options.save" or "engineering.pr.link" or "engineering.pr.refresh"
+                or "engineering.pr.checkRepair" or "engineering.pr.assessRepair"
                 or "engineering.pr.plan" or "engineering.pr.confirm" or "engineering.pr.pause" or "engineering.pr.resume"
                 or "engineering.pr.stop" or "engineering.pr.revoke" or "engineering.pr.inspect" or "engineering.pr.recover"
                 or "engineering.app.preview" or "engineering.app.save" or "engineering.app.inspect" or "engineering.app.artifact":

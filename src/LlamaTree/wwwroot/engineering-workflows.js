@@ -172,7 +172,8 @@
       const inspect = async (kind) => {
         const r = await call('pr.' + kind);
         result(r);
-        for (const a of r.actions || []) if (['unknown', 'dispatched'].includes(a.status))
+        for (const a of r.actions || []) if (['unknown', 'dispatched'].includes(a.status) ||
+          (!r.number && a.operation === 'createDraft' && a.status === 'confirmed'))
           output.append(button('Read back ' + a.operation, async () => result(await call('pr.recover', { operation: a.operationId }))));
       };
       panel.append(button('Look up link', async () => {
@@ -185,17 +186,20 @@
         button('Pause', () => inspect('pause')), button('Resume', () => inspect('resume')),
         button('Revoke', () => inspect('revoke')), button('Stop', () => inspect('stop')),
         h('details', {}, h('summary', {}, 'Policy and budget'),
-          line('Observation alone cannot repair or publish. Local repair starts a child after approval. Publishing requires an individual confirmation or a bounded grant.'),
+          line('Observation alone cannot repair or publish. Local repair starts a child after approval.'),
+          line(choices.canBindPush === true ? 'Publishing requires an individual confirmation or a bounded grant.' :
+            'Unattended pushes are off. The Git account may differ from the GitHub API account. A branch can be deleted and recreated at the same commit. Check your Git credentials and branch before confirming each push.'),
           ...[['observe', 'Observe'], ['repairLocally', 'Repair locally'], ['publishRepairs', 'Publish approved repairs']]
             .map(([policy, name]) => plan('policy', name, 'Confirm ' + name, { policy }))),
         h('details', {}, h('summary', {}, 'Repair and publication'),
           ...pairs(['files', 'Exact files, one per line'], ['check', 'Failing check name'], ['expected', 'Expected behaviour'],
-            ['minutes', 'Minutes per attempt'], ['tokens', 'Tokens per attempt'], ['cap', 'Cumulative repair cap']),
+            ['minutes', 'Minutes per attempt'], ['tokens', 'Tokens per attempt']),
           plan('repair', 'Fetch and test both commits to draft a repair', 'Start a local repair'),
           line('In a repair child, enter the original failing check name. Both actions repeat local checks. The first can start an independent review.'),
           button('Run checks on the child and base combination', async () => result(await call('pr.checkRepair', values()))),
           button('Assess the reviewed combination', async () => result(await call('pr.assessRepair', values()))),
-          plan('grant', 'Review a one-hour grant', 'Approve bounded repairs and pushes'),
+          ...(choices.canBindPush === true ? [...pairs(['cap', 'Cumulative repair cap']),
+            plan('grant', 'Review a one-hour grant', 'Approve bounded repairs and pushes')] : []),
           ...pairs(['featureBranch', 'New feature branch'], ['baseBranch', 'Base branch']),
           plan('branch', 'Prepare a draft branch', 'Approve the destination only'),
           plan('push', 'Inspect diff and destination', 'Push this exact commit'),

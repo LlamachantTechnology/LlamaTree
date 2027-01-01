@@ -125,7 +125,7 @@ internal sealed partial class DesktopPull
             access.Base != s.Base || pull.Link != b.Link)
             throw new ArgumentException("The target changed.");
         return new(access.Actor, pull.Actor, EngineeringApplications.Digest(test.Producer), RepairOrder.ConfigurationOf(Run),
-            access.Generation, s.Head, s.Base, Grade(test.State, decision.State), EngineeringApplications.Digest(new { test.NameDigest, test.WorkflowId }), request.Files,
+            access.Generation ?? throw new ArgumentException(GrantUse.Unavailable), s.Head, s.Base, Grade(test.State, decision.State), EngineeringApplications.Digest(new { test.NameDigest, test.WorkflowId }), request.Files,
             true, access.Allowed && access.CanWrite && !access.Protected,
             s.Threads.Any(t => t.Resolved != true && t.Outdated != true) ||
             s.Approvals.Any(a => a.Commit == s.Head && a.State == PrReviewState.ChangesRequested));
@@ -145,7 +145,7 @@ internal sealed partial class DesktopPull
             {
                 var now = await Resolve(b.Link, ct);
                 return Publisher(runs, child, await Target(child, now, request.Files, ct), api);
-            });
+            }, provider: api);
         var key = new AppSessionStore(Path.Combine(store.DataFolder, "app-sessions", Run.RunId),
             Path.Combine(store.DataFolder, "app-host")).Key();
         return new(store.DataFolder, Journal, b.Link, key, host, time);
@@ -196,6 +196,7 @@ internal sealed partial class DesktopPull
         var api = Api(b);
         try
         {
+            if (!GrantUse.Supported(api)) throw new ArgumentException(GrantUse.Unavailable);
             var by = JournalPerson.AtControls("Approve repair grant", ProjectAutomation.GrantAct, permission.Subject, time);
             var service = Controller(runs, b, permission.Request, api);
             service.Approve(permission.Grant, await Observe(b, permission.Request, api, ct), by);

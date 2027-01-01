@@ -227,7 +227,7 @@ public sealed class EngineeringGitHubResponseTests : IDisposable, IResponseHost
                 ["name"] = branch, ["protected"] = false, ["commit"] = new System.Text.Json.Nodes.JsonObject { ["sha"] = sha }
             });
         using var github = new GitHubPublication("up", "repo", new FakeCredentials(), http,
-            (_, _) => Task.FromResult(new PublicationPolicy("first", true, false, [], null)));
+            (_, _) => Task.FromResult(new PublicationPolicy(true, false, [], null)));
         var wire = github.Responses(((IResponseHost)this).ReadAsync);
         var window = new ReviewResponses(temp.Path, journal, link, PrScene.Address, wire);
         var shown = kind == "retry" ? await window.RetryAsync("send1", "9001")

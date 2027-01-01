@@ -1227,6 +1227,36 @@ internal sealed class EngineeringJournal
         });
     }
 
+    // Keep the pending key for its action history. It cannot publish again. A crash
+    // before the run saves its new fingerprint can repeat this exact transition.
+    internal JournalAnswer ConfirmDraft(PrLink pending, PrLink confirmed)
+    {
+        if (pending.Number != null || pending.PendingOperation is not { } id ||
+            confirmed.Number is not { } number || confirmed.NodeId is not { } node ||
+            confirmed.Problem != null || pending.Confirm(number, node) != confirmed)
+            return Refuse(JournalCode.Invalid, "The draft does not match this pending branch.");
+        if (Secret(confirmed.ToJson())) return SensitiveAnswer;
+        var old = pending.Fingerprint;
+        var key = confirmed.Fingerprint;
+        const string completed = "Draft linked.";
+        return Change(new JournalWrite(Watch: old), JournalActs.Watch, null, s =>
+        {
+            if (s.Unbegun || Unsettled(s) || s.WatchesLostAt != null || s.GoneWatches.Contains(key) ||
+                s.Watch(old) is not { Held: null, PersonOnly: false } previous ||
+                s.Note(id)?.Link != old || s.Action(id) is not
+                    { Operation: ActionOperation.CreateDraft, Status: DispatchStatus.Confirmed,
+                      Receipt: { What: RemoteWhat.PullRequest, Value: var value } } || value != node)
+                return No(JournalCode.WrongState, "Read back the draft on its original watch.", old);
+            var watch = new WatchEntry(confirmed, WatchState.Watching, PrPolicy.Observe, null);
+            if (previous is { State: WatchState.Stopped, By: null, Why: completed } && s.Watch(key) == watch)
+                return Same(key);
+            if (previous.State != WatchState.Watching || previous.Policy != PrPolicy.PublishRepairs || s.Watch(key) != null)
+                return No(JournalCode.WrongState, "Check the draft and current watches.", old);
+            var retired = previous with { State = WatchState.Stopped, By = null, Why = completed };
+            return To(s with { Watches = [.. s.Watches.Where(w => w.Link.Fingerprint != old), retired, watch] }, key);
+        });
+    }
+
     /// <summary>
     /// Changes what a kept watch may do (<see cref="PrPolicy"/>) and nothing else of it: whether it is watching, paused
     /// or stopped, why, and whose doing that was (<see cref="WatchEntry.By"/>, <see cref="WatchEntry.PersonOnly"/>)

@@ -8,8 +8,9 @@ internal sealed class LinkedAutomationHost(EngineeringRuns runs, LinkedRepairs r
     Func<AutomationReservation, CancellationToken, Task<RepairOrder>> propose,
     Func<CancellationToken, Task<RepairReading>> latest,
     Func<EngineeringRun, CancellationToken, Task<PublicationService>> publication,
-    Func<string, CancellationToken, Task>? onStarted = null) : IAutomationHost
+    Func<string, CancellationToken, Task>? onStarted = null, IPublicationHost? provider = null) : IAutomationHost
 {
+    public bool CanBindPush => GrantUse.Supported(provider);
     public Task<AutomationObservation> ObserveAsync(CancellationToken ct) => observe(ct);
 
     private EngineeringCoordinator Child(string id) => runs.Enabled && runs.HeldOf(id) == null &&
@@ -33,6 +34,8 @@ internal sealed class LinkedAutomationHost(EngineeringRuns runs, LinkedRepairs r
 
     public async Task<AutomationCandidate> RepairAsync(AutomationReservation reservation, CancellationToken ct)
     {
+        if (reservation.Policy == PrPolicy.PublishRepairs && !CanBindPush)
+            throw new ArgumentException(GrantUse.Unavailable);
         var next = await propose(reservation, ct);
         var id = reservation.Id;
         var approval = reservation.Observation;

@@ -15,6 +15,36 @@ public sealed class EngineeringWorkflowDesktopTests : IDisposable
     private string Preview => Path.Combine(data.Path, EngineeringFeature.FileName);
 
     [Fact]
+    public async Task Every_workflow_window_message_reaches_the_actual_host_preview_gate()
+    {
+        // Exercise both dispatchers without opening a window or starting any sessions.
+        var host = (AppHost)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(AppHost));
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        typeof(AppHost).GetField("engineering", flags)!.SetValue(host, new EngineeringRuns(data.Path));
+        var dispatch = typeof(AppHost).GetMethod("HandleAsync", flags)!
+            .CreateDelegate<Func<string, JsonElement, Task<object?>>>(host);
+        var msg = JsonSerializer.SerializeToElement(new { });
+        var script = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "wwwroot", "engineering-workflows.js"));
+        string[] Names(string function) => System.Text.RegularExpressions.Regex.Matches(script,
+            @"\b" + function + @"\(\s*['""]([\w.]+)['""]").Select(m => m.Groups[1].Value).Distinct().ToArray();
+        var names = Names("call").Where(n => n != "pr.").Concat(Names("inspect").Select(n => "pr." + n)).ToArray();
+        Assert.Contains("pr.refresh", names);
+        Assert.Contains("pr.checkRepair", names);
+        Assert.Contains("pr.assessRepair", names);
+        Assert.Contains("app.save", names);
+        Assert.Contains("options", names);
+        Assert.Null(await dispatch("engineering.pr.noSuchAction", msg));
+        var missed = new List<string>();
+        foreach (string name in names)
+        {
+            var error = await Record.ExceptionAsync(() => dispatch("engineering." + name, msg));
+            if (error is not ArgumentException { Message: "Enable Engineering Runs and use a bounded request." })
+                missed.Add(name + " " + error?.Message);
+        }
+        Assert.Empty(missed);
+    }
+
+    [Fact]
     public void Project_choices_are_independent_opt_ins_and_an_old_window_cannot_replace_them()
     {
         File.WriteAllText(Preview, """{"preview":true,"maxSessions":7,"other":13}""");

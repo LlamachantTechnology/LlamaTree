@@ -31,11 +31,11 @@ internal sealed partial class DesktopPull
                 throw new ArgumentException("The watched destination changed.");
             var entry = Journal.Read().State.Watch(link.Fingerprint);
             bool allowed = entry is { State: WatchState.Watching, Held: null, PersonOnly: false, Policy: PrPolicy.PublishRepairs };
-            if (link.Number == null) return new(link.PendingOperation!, allowed, false, [], null);
+            if (link.Number == null) return new(allowed, false, [], null);
             var (snapshot, _, decision) = await Fresh(b, ct);
             var feedback = snapshot.Threads.Select(t => t.Id + " " + t.Version)
                 .Concat(snapshot.Approvals.Select(a => a.ReviewId + " " + a.State)).ToArray();
-            return new(link.NodeId!, allowed && !snapshot.Draft, false, feedback, decision, snapshot.Merge);
+            return new(allowed && !snapshot.Draft, false, feedback, decision, snapshot.Merge);
         }, time);
     }
 

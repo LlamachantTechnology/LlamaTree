@@ -12,9 +12,9 @@ public class EngineeringGitHubPublicationHttpTests
         "local", "run1", null, null, "draft1");
     private static readonly DraftText Text = new("A reviewed change", "Reviewed commit " + HeadA);
     private static GitHubPublication Adapter(FakeGitHub http) => new(Up.Owner, Up.Name, new FakeCredentials(), http,
-        (_, _) => Task.FromResult(new PublicationPolicy("first", true, false, [], null)));
+        (_, _) => Task.FromResult(new PublicationPolicy(true, false, [], null)));
 
-    private static FakeGitHub Host()
+    internal static FakeGitHub Host()
     {
         var repo = Repo(Up);
         repo["permissions"] = new JsonObject { ["push"] = true };
@@ -28,6 +28,39 @@ public class EngineeringGitHubPublicationHttpTests
             .On("/repos/up/repo/branches/fix", Branch("fix", HeadA))
             .On("/repos/up/repo/branches/main", Branch("main", BaseSha))
             .On("/repos/up/repo/pulls?state=all&head=up%3Afix&base=main&per_page=100", new JsonArray());
+    }
+
+    [Fact]
+    public async Task GitHub_cannot_attest_branch_incarnation_even_when_the_same_PR_and_SHA_reappear()
+    {
+        var link = Pending.Confirm(7, "PR_kwDO7");
+        var row = Pull(7, Up);
+        row["body"] = null;
+        row["user"] = new JsonObject { ["node_id"] = "U_1" };
+        var http = Host().On("/repos/up/repo/pulls/7", row);
+        using var host = Adapter(http);
+        var before = await host.ReadAsync(link, default);
+        var after = await host.ReadAsync(link, default);
+        Assert.Equal((link, HeadA, "U_1"), (after.Link, after.Head, after.Actor));
+        Assert.Equal(before.Head, after.Head);
+        Assert.Null(before.Generation);
+        Assert.Null(after.Generation);
+        http.AssertOnlyReadsOfGitHub();
+    }
+
+    [Fact]
+    public async Task GitHub_refuses_an_unattended_push_before_preparing_Git_or_reading_credentials()
+    {
+        var http = Host();
+        using var host = Adapter(http);
+        var grant = new GrantUse("send1", HeadA, "grant", ["file.cs"], "U_1", "PR_kwDO7",
+            (_, _) => throw new InvalidOperationException("Dispatched"));
+        var publisher = new PublicationService(null!, PullRequestHeadsOptions.Default, () => EngineeringDecisionTests.Finished(1),
+            new(null!, "origin", ["file.cs"], null, null), host);
+        var refusal = await Assert.ThrowsAsync<ArgumentException>(() => publisher.PublishApprovedAsync(grant, default));
+        Assert.Contains("Git account", refusal.Message);
+        Assert.Contains("recreated", refusal.Message);
+        Assert.Empty(http.Seen);
     }
 
     [Theory]

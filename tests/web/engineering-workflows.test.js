@@ -56,13 +56,14 @@ test('both desktop sections use native buttons, labels, live status, keyboard fo
   assert.match(fs.readFileSync(path.join(root, 'index.html'), 'utf8'), /engineering-workflows\.js/);
 });
 
-function panel(run) {
+function panel(run, options = {}, inspect) {
   const calls = [];
   const h = (tag, attrs, ...children) => ({ tag, value: '', ...attrs, children: children.flat(), focus() {},
     append(...items) { this.children.push(...items); }, replaceChildren(...items) { this.children = items; } });
   const request = async (type, data) => {
     calls.push({ type, data });
-    if (type === 'engineering.options') return { applications: true, pullRequests: true };
+    if (type === 'engineering.options') return { applications: true, pullRequests: true, ...options };
+    if (type === 'engineering.pr.inspect' && inspect) return inspect;
     return { id: 'approval', action: data.action || 'startApp', shown: { diff: 'one\ntwo', check: 'changed' } };
   };
   const ui = flow.mount(h, request, true, { id: 'lead' }, run);
@@ -91,8 +92,35 @@ test('advanced scenario list keeps the approved new and withheld flags and edits
   assert.throws(() => ui.approval());
 });
 
+test('GitHub shows both limits and only offers an individual push', async () => {
+  const { click, find, list } = panel({ runId: 'local', version: 1 });
+  await click('Project options and checks');
+  assert.equal(find('Review a one-hour grant'), undefined);
+  assert.ok(find('Inspect diff and destination'));
+  assert.ok(find('Review draft'));
+  assert.ok(find('Fetch and test both commits to draft a repair'));
+  const text = list().filter(n => typeof n === 'string').join(' ');
+  assert.match(text, /Git account/);
+  assert.match(text, /recreated/);
+});
+
+test('confirmed draft readback remains available until the run saves the numbered link', async () => {
+  for (const number of [null, 7]) {
+    const { click, calls, find } = panel({ runId: 'local', version: 1 }, {}, { number,
+      actions: [{ operation: 'createDraft', operationId: 'draft1', status: 'confirmed' }] });
+    await click('Project options and checks');
+    await click('Inspect watch, checks and budget');
+    if (number) assert.equal(find('Read back createDraft'), undefined);
+    else {
+      await click('Read back createDraft');
+      assert.equal(calls.at(-1).type, 'engineering.pr.recover');
+      assert.equal(calls.at(-1).data.operation, 'draft1');
+    }
+  }
+});
+
 test('each outward action shows the exact content before its dedicated confirmation', async () => {
-  const { click, calls, list } = panel({ runId: 'local', version: 1 });
+  const { click, calls, list } = panel({ runId: 'local', version: 1 }, { canBindPush: true });
   await click('Project options and checks');
   for (const [plan, approve, action] of [
     ['Inspect diff and destination', 'Push this exact commit', 'push'],

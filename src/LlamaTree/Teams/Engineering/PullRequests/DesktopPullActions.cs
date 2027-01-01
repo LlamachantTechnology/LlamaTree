@@ -11,6 +11,9 @@ internal sealed partial class DesktopPull
     private readonly PullRequestHeadsOptions git = PullRequestHeadsOptions.Default;
     private readonly CancellationTokenSource closed = new();
     private readonly SemaphoreSlim single = new(1, 1);
+    // Stop bypasses the work queue, but must apply to the current side of a
+    // draft handover. Never hold this across a network read or a delivery.
+    private readonly SemaphoreSlim linking = new(1, 1);
     private sealed record Plan(string Kind, WorkflowChoice Options, object Value);
     private sealed record Publication(PublicationTarget Target, PublicationPreview Preview);
     private sealed record Reply(PrBinding Target, ResponsePreview Preview);
@@ -44,14 +47,20 @@ internal sealed partial class DesktopPull
         var options = new WorkflowOptions(store, Repo).Get();
         if (type is "engineering.pr.stop" or "engineering.pr.revoke")
         {
-            var key = run.References?.Link ?? throw new ArgumentException("No current link.");
-            var act = JournalPerson.AtControls("Stop pull request", JournalActs.EndWatch, JournalActs.Ending(key, false), time);
-            if (automation != null) automation.Stop(act);
-            else if (!Journal.EndWatch(key, "Stopped in the window.", act).Ok) throw new ArgumentException("Review the current watch.");
-            watch?.Stop("Stopped in the window.");
-            watch = null;
-            run.Workflows.Reading = null;
-            return Status();
+            await linking.WaitAsync();
+            try
+            {
+                var key = Run.References?.Link ?? throw new ArgumentException("No current link.");
+                var act = JournalPerson.AtControls("Stop pull request", JournalActs.EndWatch, JournalActs.Ending(key, false), time);
+                if (automation != null) automation.Stop(act);
+                else if (!Journal.EndWatch(key, "Stopped in the window.", act).Ok) throw new ArgumentException("Review the current watch.");
+                watch?.Stop(PrWatchReason.Revoked);
+                watch = null;
+                checks = null;
+                Run.Workflows.Reading = null;
+                return Status();
+            }
+            finally { linking.Release(); }
         }
         if (!single.Wait(0)) throw new ArgumentException("Another action is in progress.");
         try
@@ -79,6 +88,7 @@ internal sealed partial class DesktopPull
                     return await Recover(runs, Field(msg, "operation"), closed.Token);
                 case "engineering.pr.plan":
                     string action = Field(msg, "action");
+                    if (action == "grant") throw new ArgumentException(GrantUse.Unavailable);
                     if (action == "branch")
                     {
                         var pending = await NewBranch(msg);
@@ -116,7 +126,8 @@ internal sealed partial class DesktopPull
                                 throw new ArgumentException("Choose the pending branch of a new draft."), closed.Token);
                         return Show(action, new { preview.Repository, preview.Base, preview.Tree, preview.Intent.Commit, preview.Intent.Destination,
                             preview.Intent.Expected, preview.Tests, preview.Parents, preview.Application, preview.Feedback, preview.Exceptions,
-                            preview.Diff, preview.Draft, preview.MayStartWorkflow }, new Publication(send, preview));
+                            preview.Diff, preview.Draft, preview.MayStartWorkflow,
+                            pushLimits = action == "push" ? GrantUse.Unavailable : null }, new Publication(send, preview));
                     }
                     throw new ArgumentException("Choose a supported pull request action.");
                 default: throw new ArgumentException("Unknown pull request action.");
@@ -144,7 +155,8 @@ internal sealed partial class DesktopPull
                 return Status();
             case Publication pub:
                 using (var api = Api(pub.Target.Binding))
-                    return Result(await Publisher(runs, Run, pub.Target, api).SendAsync(pub.Preview, Clicked(pub.Preview.Intent), ct));
+                    return await Published(pub.Target.Binding.Link,
+                        await Publisher(runs, Run, pub.Target, api).SendAsync(pub.Preview, Clicked(pub.Preview.Intent), ct));
             case Reply response:
                 using (var api = Api(response.Target))
                     return Result(await Responses(response.Target, api, response.Preview.Cost)
@@ -175,7 +187,32 @@ internal sealed partial class DesktopPull
         var intent = new RemoteActionQueue(Journal, b.Link).Find(id) ?? throw new ArgumentException("Select a saved operation.");
         if (intent.Operation is ActionOperation.Reply or ActionOperation.RetryWorkflow)
             return Result(await Responses(b, api, null).RecoverAsync(id, ct));
-        return Result(await Publisher(runs, Run, new(b, "origin", [], null, null), api).RecoverAsync(id, ct));
+        return await Published(b.Link, await Publisher(runs, Run, new(b, "origin", [], null, null), api).RecoverAsync(id, ct));
+    }
+
+    private async Task<object> Published(PrLink pending, PublicationResult result)
+    {
+        if (!result.Confirmed || result.MatchedDraft is not { } confirmed) return Result(result);
+        await linking.WaitAsync();
+        try
+        {
+            var run = Run;
+            if (!Enabled || run.Repair != null || run.Phase == RunPhase.Cancelled ||
+                run.References?.Link != pending.Fingerprint || pending.RunId != run.RunId)
+                throw new ArgumentException("Read the draft on its original run.");
+            var saved = Journal.ConfirmDraft(pending, confirmed);
+            if (!saved.Ok)
+                return Result(result with { Message = "Draft recorded. Check the watch before linking. " + saved.Message });
+            var linked = await coordinator.SendAsync(new LinkPullRequest(Id(), ReferenceActor.Host,
+                run.References.Revision, confirmed.Fingerprint, pending.Fingerprint));
+            if (!linked.Ok) throw new ArgumentException("Read back the draft again. " + linked.Message);
+            watch?.Shutdown();
+            watch = null;
+            binding = null;
+            checks = null;
+            return Result(result with { Message = $"Draft #{confirmed.Number} linked for observation. Refresh for current checks." });
+        }
+        finally { linking.Release(); }
     }
 
     private async Task<PrBinding> CurrentBinding(CancellationToken ct)

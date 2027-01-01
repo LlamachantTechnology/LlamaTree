@@ -6,10 +6,9 @@ using LlamaTree.Teams.Engineering.PullRequests;
 
 namespace LlamaTree.Git.GitHub;
 
-// The watcher supplies its branch incarnation (including reported delete/recreate),
-// policy, outstanding feedback and check decision. Unknown protection, permissions
-// or an incomplete observation must withhold leave. Never derive leave from a PR.
-internal sealed record PublicationPolicy(string Generation, bool Allowed, bool Protected,
+// GitHub supplies a PR node and current ref tips, no branch incarnation.
+// The watcher supplies policy, outstanding feedback and the check decision.
+internal sealed record PublicationPolicy(bool Allowed, bool Protected,
     IReadOnlyList<string> Feedback, PrChecksDecision? Checks, PrTestMerge? Merge = null);
 
 /// <summary>
@@ -122,7 +121,7 @@ internal sealed partial class GitHubPublication(string owner, string repo, IGitC
             bool blocked = permission.Protected || h.Protected;
             if (link.Number == null && pulls.Count == 0 && mayWrite && !blocked && permission.Allowed && h.Sha != null)
                 draftFor = link.Fingerprint;
-            return new(link, repository.Ref.FullName, actor, permission.Generation, h.Sha, b.Sha!, mayWrite,
+            return new(link, repository.Ref.FullName, actor, null, h.Sha, b.Sha!, mayWrite,
                 blocked, permission.Allowed && open, pulls, permission.Feedback, permission.Checks, at, permission.Merge);
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException or KeyNotFoundException)

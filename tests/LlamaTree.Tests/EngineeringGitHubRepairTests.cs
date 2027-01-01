@@ -106,7 +106,17 @@ public sealed class EngineeringGitHubRepairTests : IDisposable
         if (at == crash) throw new IOException("power lost at " + at);
     });
 
-    private sealed class PublishReading(PrCheckout f) : IPublicationHost
+    private sealed class AttestedReading(PrCheckout f,
+        Func<System.Diagnostics.ProcessStartInfo, CancellationToken, Task<HostDelivery>> send) : PublishReading(f), IBoundPushHost
+    {
+        public Task<HostDelivery> PushBoundAsync(System.Diagnostics.ProcessStartInfo command, string account, string generation, CancellationToken ct)
+        {
+            Assert.Equal(("me", "first"), (account, generation));
+            return send(command, ct);
+        }
+    }
+
+    private class PublishReading(PrCheckout f) : IPublicationHost
     {
         public Task<PublicationReading> ReadAsync(PrLink link, CancellationToken ct)
         {
@@ -348,8 +358,10 @@ public sealed class EngineeringGitHubRepairTests : IDisposable
         Ok(await coordinator.SendAsync(new Freeze(a.AttemptId, candidate, tree, ["b.txt"], 1)));
     }
 
-    [Fact]
-    public async Task A_grant_uses_the_linked_child_review_and_exact_push_and_advances_only_on_its_receipt()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_grant_uses_the_linked_child_review_and_exact_push_and_advances_only_on_its_receipt(bool attestedAtSend)
     {
         var runs = await Arrange();
         var before = f.Snapshot();
@@ -365,19 +377,22 @@ public sealed class EngineeringGitHubRepairTests : IDisposable
             [seen.Author], [seen.Producer], ["b.txt"], [seen.Profile], order.Allowance, 2, DateTime.UtcNow.AddHours(1));
         var pushes = 0;
         string? fixedAt = null;
+        var provider = new AttestedReading(f, (info, stop) =>
+        {
+            Assert.Equal(fixedAt + ":" + link.HeadRef, info.ArgumentList.Last());
+            pushes++;
+            info.Environment["GIT_ALLOW_PROTOCOL"] = "file";
+            info.ArgumentList[^2] = f.Remote;
+            return PublicationGit.RunAsync(info, stop);
+        });
         async Task<PublicationService> Publish(EngineeringRun child, CancellationToken ct)
         {
             var pins = LinkedRepairs.ChildPins(child.Repair!);
             var combination = await PullRequestCombinations.PrepareAsync(heads, f.Owner, child.RunId, "publication", pins, fixedAt!);
             var target = new PublicationTarget(f.Binding() with { Link = link }, "origin", ["b.txt"], pins, combination);
-            return new(runs.Store, f.Options, () => runs.Of(child.RunId)!.Run, target, new PublishReading(f), (info, stop) =>
-            {
-                Assert.Equal(fixedAt + ":" + link.HeadRef, info.ArgumentList.Last());
-                pushes++;
-                info.Environment["GIT_ALLOW_PROTOCOL"] = "file";
-                info.ArgumentList[^2] = f.Remote;
-                return PublicationGit.RunAsync(info, stop);
-            }, _ => parent);
+            return new(runs.Store, f.Options, () => runs.Of(child.RunId)!.Run, target,
+                attestedAtSend ? provider : new PublishReading(f),
+                (_, _) => throw new InvalidOperationException("Grant fell back to ordinary Git."), _ => parent);
         }
         var host = new LinkedAutomationHost(runs, repairs, _ => Task.FromResult(seen),
             (reservation, _) => Task.FromResult(RepairOrder.Propose(parent, f.Owner, order.Lead, order.Pins, reading,
@@ -385,10 +400,19 @@ public sealed class EngineeringGitHubRepairTests : IDisposable
             _ => Latest(), Publish, async (id, ct) =>
             {
                 fixedAt = await WriteAndReview(runs, repairs, runs.Of(id)!.Run);
-            });
+            }, provider);
         var automation = new ProjectAutomation(f.State, journal, link, new byte[32], host);
         automation.Approve(grant, seen, Acting(ProjectAutomation.GrantAct, automation.Subject(grant), TimeProvider.System));
         var done = await automation.TickAsync();
+        if (!attestedAtSend)
+        {
+            Assert.True(done.NeedsPerson, done.Reason);
+            Assert.Equal((1, 0), (created, pushes));
+            Assert.Equal(f.H1, f.Git(f.Remote, "rev-parse", link.HeadRef));
+            Assert.DoesNotContain(journal.Read().State.Actions, a => a.Operation == ActionOperation.Push);
+            f.Untouched(before);
+            return;
+        }
         Assert.True(done.State == "waiting", done.Reason);
         Assert.Equal((1, 1, 1), (created, pushes, done.Spent));
         Assert.NotNull(fixedAt);

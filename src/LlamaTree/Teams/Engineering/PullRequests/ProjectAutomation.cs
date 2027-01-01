@@ -24,6 +24,7 @@ internal sealed record AutomationCandidate(string Commit, string[] Paths, bool R
 
 internal interface IAutomationHost
 {
+    bool CanBindPush { get; }
     Task<AutomationObservation> ObserveAsync(CancellationToken ct);
     Task<AutomationCandidate> RepairAsync(AutomationReservation reservation, CancellationToken ct);
     Task<PublicationResult> PublishAsync(GrantUse permit, CancellationToken ct);
@@ -39,6 +40,11 @@ internal sealed class GrantUse(string id, string commit, string reference, strin
     Func<ActionIntent, Func<JournalAnswer>, JournalAnswer> dispatch)
 {
     private int used;
+    internal static bool Supported(IPublicationHost? provider) => provider is IBoundPushHost;
+    internal const string Unavailable = "Unattended pushes are off. The Git account may differ from the API account. " +
+        "A branch deleted and recreated at the same commit cannot be distinguished. Check your Git credentials and branch before confirming each push.";
+    internal string Account => account;
+    internal string Generation => generation;
     internal string Id => id;
     internal string Commit => commit;
     internal ActionAuthorization Authorization => new(AuthorizationKind.Grant, reference);
@@ -155,8 +161,10 @@ internal sealed class ProjectAutomation
     private static bool Scoped(RepairGrant g, string file) => !RepairOrder.Protected(file) &&
         g.Files.Any(p => p.EndsWith("/**", StringComparison.Ordinal) ? file.StartsWith(p[..^2], StringComparison.Ordinal) : file == p);
 
+    private bool Blocked(RepairGrant? grant) => grant?.Policy == PrPolicy.PublishRepairs && !host.CanBindPush;
+
     private bool Fits(RepairGrant g, string head, AutomationObservation o) =>
-        g.Link == link.Fingerprint && g.Expires > Now && o.Trusted && o.Allowed && !o.Conflict && o.Account == g.Account &&
+        !Blocked(g) && g.Link == link.Fingerprint && g.Expires > Now && o.Trusted && o.Allowed && !o.Conflict && o.Account == g.Account &&
         o.Head == head && o.Base == g.Base && o.Generation == g.Generation && g.Authors.Contains(o.Author) &&
         g.Producers.Contains(o.Producer) && g.Profiles.Contains(o.Profile) && o.Paths.All(p => Scoped(g, p)) &&
         o.Checks is HostedFact.Pending or HostedFact.Passing or HostedFact.Failing or "failed";
@@ -172,6 +180,7 @@ internal sealed class ProjectAutomation
     public void Approve(RepairGrant grant, AutomationObservation observed, JournalPerson? by)
     {
         using var turn = Lock();
+        if (Blocked(grant)) throw new ArgumentException(GrantUse.Unavailable);
         var before = Read();
         if (by?.Act != GrantAct || by.Subject != Subject(grant, before) || by.At > Now ||
             Now - by.At > EngineeringJournal.PersonActFor || !Watching(grant.Policy) ||
@@ -227,6 +236,7 @@ internal sealed class ProjectAutomation
         var s = Read();
         if (!Enabled || Watch() is not { State: WatchState.Watching, Policy: not PrPolicy.Off })
             return Report(Pause(s, "Observation is off.", "stopped"));
+        if (s.Pending == null && Blocked(s.Grant)) return Report(Pause(s, GrantUse.Unavailable));
         if (s.Pending == null && s.Reference != null && s.Grant is { } grant &&
             (grant.Expires <= Now || !Watching(grant.Policy)))
             return Report(Pause(s, "The grant expired or the watch changed. Approve the current policy."));
@@ -274,6 +284,7 @@ internal sealed class ProjectAutomation
         var watch = Watch();
         if (watch is not { State: WatchState.Watching, Policy: not PrPolicy.Off })
             return Report(Pause(before, "Observation is off.", "stopped"));
+        if (Blocked(before.Grant)) return Report(Pause(before, GrantUse.Unavailable));
         if (before.Work != null) return Active.ContainsKey(path) ? Report(before) :
             Report(Pause(before, "Check the reserved local child before continuing."));
         if (before.State is "paused" or "limit" or "local" or "stopped") return Report(before);
@@ -360,7 +371,7 @@ internal sealed class ProjectAutomation
     {
         using var turn = Lock();
         var s = Read();
-        if (s.Grant is not { Policy: PrPolicy.PublishRepairs } g || !Watching(g.Policy) || g.Expires <= Now ||
+        if (!host.CanBindPush || s.Grant is not { Policy: PrPolicy.PublishRepairs } g || !Watching(g.Policy) || g.Expires <= Now ||
             s.Reference != action.Authorization.Reference || s.Pending != action.OperationId || s.Candidate != action.Commit ||
             action.Destination != new ActionDestination(link.Host, link.BaseRepositoryId, link.HeadRef, null) ||
             !action.Expected.Contains(new RemoteExpectation(RemoteWhat.Ref, link.HeadRef, s.Head)) ||
