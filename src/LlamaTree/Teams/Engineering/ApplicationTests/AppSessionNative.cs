@@ -30,7 +30,7 @@ internal sealed record AppListenerSeen(string State, IReadOnlyList<int> Processe
 /// Windows' calls were run where this was written; Linux's and macOS's are written from their documentation and
 /// have not been run.
 /// </summary>
-internal static unsafe class AppSessionNative
+internal static class AppSessionNative
 {
     // ---------------------------------------------------------------- who listens
 
@@ -195,13 +195,13 @@ internal static unsafe class AppSessionNative
 
     // Recovery of a shared runtime (dotnet, node, ...) needs evidence beyond its executable.
     // Ask only for this PID's cwd. The field terminator is NUL, with LF after each record.
-    internal static string? MacWorkingDirectory(int pid)
+    internal static async Task<(string? Path, string? Problem)> MacWorkingDirectoryAsync(int pid)
     {
-        if (!OperatingSystem.IsMacOS() || pid <= 1) return null;
+        if (!OperatingSystem.IsMacOS() || pid <= 1) return (null, "Working directory lookup is unavailable.");
         try
         {
             var lsof = new[] { "/usr/sbin/lsof", "/usr/bin/lsof" }.FirstOrDefault(File.Exists);
-            if (lsof == null) return null;
+            if (lsof == null) return (null, "No accessible system lsof executable.");
             var psi = new ProcessStartInfo(lsof)
             {
                 RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
@@ -210,32 +210,79 @@ internal static unsafe class AppSessionNative
             foreach (var a in new[] { "-nP", "-a", "-p", pid.ToString(CultureInfo.InvariantCulture), "-d", "cwd", "-Fpfn0" })
                 psi.ArgumentList.Add(a);
             using var p = Process.Start(psi);
-            if (p == null) return null;
-            var output = p.StandardOutput.ReadToEndAsync();
-            var errors = p.StandardError.ReadToEndAsync();
-            if (!p.WaitForExit(5000))
+            if (p == null) return (null, "Could not start lsof.");
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            async Task<int> ExitCode()
             {
-                p.Kill(); // only the lsof started above
-                return null;
+                await p.WaitForExitAsync(limit.Token).ConfigureAwait(false);
+                return p.ExitCode;
             }
-            if (p.ExitCode != 0 || !Task.WaitAll([output, errors], 1000)) return null;
-            return ReadWorkingDirectory(pid, output.Result);
+            try
+            {
+                // Let the exit and both pipe reads share the deadline. Blocking a worker on
+                // WaitAll after exit could discard a complete reply still queued for reading.
+                var output = p.StandardOutput.ReadToEndAsync(limit.Token);
+                var errors = p.StandardError.ReadToEndAsync(limit.Token);
+                return await ReadCwdAsync(pid, ExitCode(), output, errors, limit.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (!p.HasExited) p.Kill(); // only the lsof started above
+            }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or InvalidOperationException or AggregateException)
+        catch (Win32Exception ex) { return (null, $"Could not run lsof (OS error {ex.NativeErrorCode})."); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            return null;
+            return (null, $"Could not run lsof ({ex.GetType().Name}).");
         }
     }
 
-    internal static string? ReadWorkingDirectory(int pid, string output)
+    internal static async Task<(string? Path, string? Problem)> ReadCwdAsync(int pid, Task<int> exit,
+        Task<string> output, Task<string> errors, CancellationToken deadline)
     {
-        if (output.Split('\0') is not [var process, "\nfcwd", var name, "\n"] ||
-            process != "p" + pid.ToString(CultureInfo.InvariantCulture) || !name.StartsWith("n/", StringComparison.Ordinal))
-            return null;
+        try
+        {
+            await Task.WhenAll(exit, output, errors).WaitAsync(deadline).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            var pending = new List<string>();
+            if (!exit.IsCompletedSuccessfully) pending.Add("process");
+            if (!output.IsCompletedSuccessfully) pending.Add("stdout");
+            if (!errors.IsCompletedSuccessfully) pending.Add("stderr");
+            return (null, $"lsof timed out waiting for {(pending.Count == 0 ? "completion" : string.Join(", ", pending))}.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or Win32Exception)
+        {
+            return (null, $"Could not read lsof result ({ex.GetType().Name}).");
+        }
+
+        // Report only structural facts. Neither stream is trusted diagnostic text.
+        var stderr = errors.Result;
+        var detail = stderr.Contains("permission denied", StringComparison.OrdinalIgnoreCase) ? "permission denied" :
+            stderr.Contains("operation not permitted", StringComparison.OrdinalIgnoreCase) ? "operation not permitted" :
+            $"stderr length {stderr.Length}";
+        if (exit.Result != 0) return (null, $"lsof exit code {exit.Result} ({detail}).");
+        var result = ParseCwd(pid, output.Result);
+        return result.Problem == null ? result : (null, $"lsof {result.Problem} ({detail}).");
+    }
+
+    internal static string? ReadWorkingDirectory(int pid, string output) => ParseCwd(pid, output).Path;
+
+    private static (string? Path, string? Problem) ParseCwd(int pid, string output)
+    {
+        if (output.Length == 0) return (null, "returned empty output");
+        if (output.Split('\0') is not [var process, var descriptor, var name, "\n"])
+        {
+            return (null, $"returned invalid framing (length {output.Length}, NUL {output.Count(c => c == '\0')}, LF {output.Count(c => c == '\n')})");
+        }
+        if (descriptor != "\nfcwd") return (null, "returned an unexpected descriptor");
+        if (process != "p" + pid.ToString(CultureInfo.InvariantCulture)) return (null, "did not confirm the requested PID");
+        if (!name.StartsWith("n/", StringComparison.Ordinal)) return (null, "did not return an absolute path");
         var path = name[1..];
-        // An escaped, partial or ambiguous name cannot establish ownership of a process.
-        return path.Any(char.IsControl) || path.Contains('\\') || path.Contains('\uFFFD') || path != path.TrimEnd()
-            || path.Split('/').Any(part => part is "." or "..") ? null : path;
+        if (path.Any(char.IsControl) || path.Contains('\\') || path.Contains('\uFFFD') || path != path.TrimEnd()
+            || path.Split('/').Any(part => part is "." or "..")) return (null, "returned an unsafe path");
+        return (path, null);
     }
 
     /// <summary>Whether nothing listens on <paramref name="port"/> at 127.0.0.1 now: it can be listened on, alone.</summary>
@@ -297,10 +344,10 @@ internal static unsafe class AppSessionNative
     public const int SigTerm = 15, SigKill = 9;
 
     /// <summary>The group a process is in; -1 when there is no such process, and <see cref="GroupUnknown"/> where that can't be asked.</summary>
-    public static int GroupOf(int pid) => OperatingSystem.IsWindows() || C.Value.GetPgid == IntPtr.Zero ? GroupUnknown : ((delegate* unmanaged<int, int>)C.Value.GetPgid)(pid);
+    public static unsafe int GroupOf(int pid) => OperatingSystem.IsWindows() || C.Value.GetPgid == IntPtr.Zero ? GroupUnknown : ((delegate* unmanaged<int, int>)C.Value.GetPgid)(pid);
 
     /// <summary>Sends a signal to every process of the group <paramref name="group"/>, and to nothing else. False when the group has no process left.</summary>
-    public static bool SignalGroup(int group, int signal) => group > 1 && !OperatingSystem.IsWindows() && C.Value.Kill != IntPtr.Zero && ((delegate* unmanaged<int, int, int>)C.Value.Kill)(-group, signal) == 0;
+    public static unsafe bool SignalGroup(int group, int signal) => group > 1 && !OperatingSystem.IsWindows() && C.Value.Kill != IntPtr.Zero && ((delegate* unmanaged<int, int, int>)C.Value.Kill)(-group, signal) == 0;
 
     /// <summary>
     /// The processes in the group <paramref name="group"/> now; null when that can't be listed. Linux: every

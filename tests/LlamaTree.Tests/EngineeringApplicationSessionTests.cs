@@ -1610,6 +1610,73 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
 
     // ---------------------------------------------------------------- after a restart
 
+    private const string FolderReport = "p321\0\nfcwd\0n/private/var/tmp/host-only/copy\0\n";
+
+    [Theory]
+    [InlineData("exit", "exit code 1")]
+    [InlineData("denied", "permission denied")]
+    [InlineData("empty", "empty")]
+    [InlineData("partial", "framing")]
+    [InlineData("multiple", "framing")]
+    [InlineData("pid", "PID")]
+    [InlineData("descriptor", "descriptor")]
+    [InlineData("relative", "absolute")]
+    [InlineData("escaped", "unsafe")]
+    [InlineData("read error", "IOException")]
+    public async Task Recovery_explains_unusable_lsof_evidence_without_logging_its_contents(string fault, string reason)
+    {
+        var output = fault switch
+        {
+            "empty" => "",
+            "partial" => FolderReport[..^2],
+            "multiple" => FolderReport + FolderReport,
+            "pid" => FolderReport.Replace("p321", "p32"),
+            "descriptor" => FolderReport.Replace("fcwd", "ftxt"),
+            "relative" => FolderReport.Replace("n/", "n"),
+            "escaped" => FolderReport.Replace("copy", @"copy\012"),
+            _ => FolderReport
+        };
+        var read = fault == "read error" ? Task.FromException<string>(new IOException("host-only")) : Task.FromResult(output);
+        var errors = fault == "denied" ? "lsof: host-only: Permission denied" : "host-only";
+        var result = await AppSessionNative.ReadCwdAsync(321, Task.FromResult(fault is "exit" or "denied" ? 1 : 0),
+            read, Task.FromResult(errors), default);
+        Assert.Null(result.Path);
+        Assert.Contains(reason, result.Problem);
+        Assert.DoesNotContain("host-only", result.Problem);
+    }
+
+    [Theory]
+    [InlineData("process")]
+    [InlineData("stdout")]
+    [InlineData("stderr")]
+    [InlineData("complete")]
+    public async Task Recovery_waits_asynchronously_for_exit_and_both_lsof_streams_or_reports_the_missing_one(string delayed)
+    {
+        using var deadline = new CancellationTokenSource();
+        var exit = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var output = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var errors = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (delayed != "process") exit.SetResult(0);
+        if (delayed != "stderr") errors.SetResult("");
+        if (delayed is "process" or "stderr") output.SetResult(FolderReport);
+        var reading = AppSessionNative.ReadCwdAsync(321, exit.Task, output.Task, errors.Task, deadline.Token);
+        Assert.False(reading.IsCompleted);
+        if (delayed == "complete") output.SetResult(FolderReport);
+        else deadline.Cancel();
+        var result = await reading.WaitAsync(TimeSpan.FromSeconds(5));
+        if (delayed == "complete")
+        {
+            Assert.Equal("/private/var/tmp/host-only/copy", result.Path);
+            Assert.Null(result.Problem);
+        }
+        else
+        {
+            Assert.Null(result.Path);
+            Assert.Contains("timed out", result.Problem);
+            Assert.Contains(delayed, result.Problem);
+        }
+    }
+
     [Fact]
     public void Recovery_requires_one_complete_working_directory_of_the_requested_process()
     {

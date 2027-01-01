@@ -283,7 +283,7 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
     /// something that LlamaTree left: it is left alone, the session is set aside, and the person is told.</item>
     /// <item>On macOS and Linux, where a group outlives its LlamaTree, the group is ended only when its leader is
     /// that very process (number, start, program) and is shown to be the session's: its program is a file under
-    /// the session's own folder, or (Linux) it works inside that folder. Otherwise it is left alone and set aside.</item>
+    /// the session's own folder, or its working directory is shown to be inside that folder. Otherwise it is left alone and set aside.</item>
     /// </list>
     /// Sessions a running LlamaTree has are left alone.
     /// </summary>
@@ -428,10 +428,13 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
             // macOS and Linux: that very process, still leading the group it was started in, and shown to be the session's by more than what a record says of it.
             if (record.Group != AppProcessGroup.ProcessGroup || AppSessionNative.GroupOf(pid) != pid)
                 return (AppRecovery.Quarantined, $"Its application (process {pid}) is still running and does not lead a group of its own, so which processes are the session's can't be said. It was left alone.");
-            var works = OperatingSystem.IsLinux() ? WorksIn(pid) : AppSessionNative.MacWorkingDirectory(pid);
+            var (works, problem) = OperatingSystem.IsLinux()
+                ? (WorksIn(pid), "Could not read the process working directory from /proc.")
+                : await AppSessionNative.MacWorkingDirectoryAsync(pid);
             if (!OriginPaths.Inside(now.Executable, record.Root) && !(works != null && OriginPaths.Inside(works, record.Root)))
                 return (AppRecovery.Quarantined, $"A process with the number, the start and the program that were kept is still running ({pid}), and nothing shows it to be this session's: its program is not a file of the session's folder, "
-                    + (works != null ? $"and it works in {works}." : "and where it works can't be seen on this system.") + " It was left alone: a program many processes run names none of them.");
+                    + (works != null ? "and it works outside that folder." : "and its working folder is unknown. " + problem)
+                    + " It was left alone. A shared program does not establish ownership.");
             try
             {
                 // Looking up a working folder can take time. Recheck the original process, the
