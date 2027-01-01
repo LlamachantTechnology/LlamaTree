@@ -144,7 +144,7 @@ internal static class AppProcessGroup
 /// said for certain, and they are left alone and reported (<see cref="AppCleanup.Uncertain"/>). Written from the
 /// documentation: not run where this was written.</para>
 /// </remarks>
-internal sealed class AppSessionProcess : IDisposable
+internal sealed partial class AppSessionProcess : IDisposable
 {
     private readonly Process process;
     private readonly IntPtr job;
@@ -166,12 +166,12 @@ internal sealed class AppSessionProcess : IDisposable
     /// <summary>Ends when the process does.</summary>
     public Task Exited { get; }
 
-    private AppSessionProcess(Process process, IntPtr job, string executable, IReadOnlyList<string> arguments, string group, int keepHead, int keepTail)
+    private AppSessionProcess(Process process, IntPtr job, string executable, IReadOnlyList<string> arguments, string group, int keepHead, int keepTail, bool redirected = true)
     {
         (this.process, this.job, Executable, Arguments, Group) = (process, job, executable, arguments, group);
         (Pid, StartedAt) = (process.Id, process.StartTime.ToUniversalTime());
         (Output, Error) = (new AppSessionOutput(keepHead, keepTail), new AppSessionOutput(keepHead, keepTail));
-        drained = Task.WhenAll(Drain(process.StandardOutput, Output), Drain(process.StandardError, Error));
+        drained = redirected ? Task.WhenAll(Drain(process.StandardOutput, Output), Drain(process.StandardError, Error)) : Task.CompletedTask;
         Exited = process.WaitForExitAsync();
     }
 
@@ -203,8 +203,9 @@ internal sealed class AppSessionProcess : IDisposable
     /// (<see cref="Look"/>).
     /// </remarks>
     /// <param name="started">Told what the process is started with, as it is handed to the system (a test asks).</param>
+    /// <param name="desktop">A private Windows desktop for a GUI application, never for build commands.</param>
     public static AppSessionProcess? Start(AppCommand command, string folder, IReadOnlyDictionary<string, string> environment, int keepHead, int keepTail, out string? problem, out string? reason,
-        Action<IReadOnlyDictionary<string, string>>? started = null)
+        Action<IReadOnlyDictionary<string, string>>? started = null, AppPrivateDesktop? desktop = null)
     {
         (problem, reason) = (null, null);
         var found = command.Executable;
@@ -245,6 +246,11 @@ internal sealed class AppSessionProcess : IDisposable
                 process.Dispose();
                 (problem, reason) = ($"{found} is not the file that was resolved to be started: its contents are other than they were a moment ago{(command.Digest == null ? " (no digest came with it)" : "")}. Nothing was started.", AppSessionReason.ExecutableChanged);
                 return null;
+            }
+            if (desktop != null)
+            {
+                process.Dispose();
+                return LaunchWindow(desktop, psi, program, command.Arguments, keepHead, keepTail);
             }
             process.Start();
         }

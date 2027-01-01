@@ -44,4 +44,8 @@
     <Compile Include="../browser/EngineeringBrowserLiveTests.cs" />
   </ItemGroup>
 
+  <ItemGroup Condition="'$(DesktopValidation)' == 'true'">
+    <Compile Include="../desktop/EngineeringDesktopLiveTests.cs" />
+  </ItemGroup>
+
 </Project>

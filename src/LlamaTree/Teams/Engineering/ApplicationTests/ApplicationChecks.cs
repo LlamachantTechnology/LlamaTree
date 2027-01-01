@@ -284,6 +284,12 @@ internal sealed class ApplicationChecks
                 report = await host.RunAsync(request, browser.DriveAsync, ct);
                 delivered = browser.Delivery;
             }
+            else if (spec.Driver == AppDriverName.Desktop)
+            {
+                var desktop = new AppDesktopDriver(pin);
+                report = await host.RunAsync(request, desktop.DriveAsync, ct);
+                delivered = desktop.Delivery;
+            }
             else if (spec.Driver == AppDriverName.Http)
             {
                 var http = new AppHttpDriver(pin);
@@ -347,17 +353,21 @@ internal sealed class ApplicationChecks
         finally { journal.Release(lease); }
     }
 
-    internal static IReadOnlyList<AppRequirement> Available(List<AppPinned> pins, AppBrowserStatus? browser)
+    internal static IReadOnlyList<AppRequirement> Available(List<AppPinned> pins, AppBrowserStatus? browser, AppDesktopStatus? desktop = null)
     {
         var installed = new Dictionary<string, int> { [AppDriverName.Http] = AppHttpDriver.Version };
         if (browser?.Installed == true) installed.Add(AppDriverName.Browser, AppBrowserDriver.Version);
+        if (desktop?.Installed == true) installed.Add(AppDriverName.Desktop, AppDesktopDriver.Version);
         var requirements = AppRequirement.Of(pins.Select(p => p.Spec), installed);
-        return [.. requirements.Select((r, i) => r.Driver != AppDriverName.Browser || browser?.Supports(pins[i]) == true
+        return [.. requirements.Select((r, i) => r.Driver == AppDriverName.Desktop && desktop?.Supports(pins[i]) != true
+            ? r with { State = AppAvailable.Unavailable, Why = desktop?.Why ?? AppDesktopPackage.Missing }
+            : r.Driver != AppDriverName.Browser || browser?.Supports(pins[i]) == true
             ? r : r with { State = AppAvailable.Unavailable, Why = browser?.Why ?? "Install the approved Playwright and Chromium build with browser cleanup." })];
     }
 
     private static async Task<IReadOnlyList<AppRequirement>> AvailableAsync(List<AppPinned> pins, CancellationToken ct) =>
-        Available(pins, pins.Any(p => p.Spec.Driver == AppDriverName.Browser) ? await AppBrowserPackage.ProbeAsync(ct) : null);
+        Available(pins, pins.Any(p => p.Spec.Driver == AppDriverName.Browser) ? await AppBrowserPackage.ProbeAsync(ct) : null,
+            pins.Any(p => p.Spec.Driver == AppDriverName.Desktop) ? await AppDesktopPackage.ProbeAsync(ct) : null);
 
     private async Task<AppTarget> Baseline(EngineeringRun original, AppTrusted trusted, List<AppPinned> pins,
         IReadOnlyList<AppRequirement> availability, CancellationToken ct)

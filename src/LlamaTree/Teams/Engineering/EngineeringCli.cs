@@ -54,7 +54,10 @@ internal static class EngineeringCli
                 output.WriteLine(browser.Installed
                     ? $"Browser v{AppBrowserDriver.Version} installed. Playwright {BrowserRequest.Playwright}, Chromium {browser.Engine}, build {browser.Build}. Requires a trusted local profile and launch approval."
                     : $"Browser unavailable. {browser.Why}");
-                output.WriteLine("Native desktop unavailable. This build has no adapter for it.");
+                var desktop = await AppDesktopPackage.ProbeAsync(ct);
+                output.WriteLine(desktop.Installed
+                    ? $"Native desktop v{AppDesktopDriver.Version} installed. Windows UI Automation, build {desktop.Build}. Requires a desktop-session lease and approved launch."
+                    : $"Native desktop unavailable. {desktop.Why}");
                 return Done;
             case [Replay, { Length: > 0 } record, ..] when !record.StartsWith("--", StringComparison.Ordinal) && Value("--repo") is { Length: > 0 } repo:
             {

@@ -51,8 +51,12 @@ internal sealed partial class AppHost
             allow.Options != new WorkflowOptions(runs.Store, run.RepoIdentity).Get() || !allow.Options.Applications)
             throw new ArgumentException("Review this project's launch again.");
         var browser = await BrowserFor(allow.Approved.Select(d => d.Scenario));
-        return ApplicationEditor.Confirm(Catalog(runs, run.RepoIdentity), allow.Approved, browser);
+        return ApplicationEditor.Confirm(Catalog(runs, run.RepoIdentity), allow.Approved, browser, await DesktopFor(allow.Approved.Select(d => d.Scenario)));
     }
+
+    private static async Task<AppDesktopStatus?> DesktopFor(IEnumerable<string> scenarios) =>
+        scenarios.Any(json => AppActions.Read(json).Value?.Driver == AppDriverName.Desktop)
+            ? await AppDesktopPackage.ProbeAsync() : null;
 
     private static async Task<AppBrowserStatus?> BrowserFor(IEnumerable<string> scenarios) =>
         scenarios.Any(json => AppActions.Read(json).Value?.Driver == AppDriverName.Browser)
@@ -95,7 +99,7 @@ internal sealed partial class AppHost
             if (type != "engineering.app.preview" || ApplicationStart.Read(msg) is not { } start)
                 throw new ArgumentException("Preview the scenarios and launches before starting.");
             var browser = await BrowserFor(start.Scenarios.Select(d => d.Json));
-            var preview = ApplicationEditor.StartPreview(Catalog(runs, run.RepoIdentity), start, browser);
+            var preview = ApplicationEditor.StartPreview(Catalog(runs, run.RepoIdentity), start, browser, await DesktopFor(start.Scenarios.Select(d => d.Json)));
             return actions.Show(run, "startApp", new { scenarios = preview.Select(p => new
             {
                 p.Launch, p.New, p.Withheld, scenario = JsonSerializer.Deserialize<JsonElement>(p.Scenario)
@@ -105,7 +109,7 @@ internal sealed partial class AppHost
         var editor = new ApplicationEditor(runs.Store, coordinator, changed: Changed);
         switch (type)
         {
-            case "engineering.app.inspect": return editor.Inspection(await AppBrowserPackage.ProbeAsync());
+            case "engineering.app.inspect": return editor.Inspection(await AppBrowserPackage.ProbeAsync(), await AppDesktopPackage.ProbeAsync());
             case "engineering.app.artifact": return editor.Artifact(Field(msg, "artifact"), Field(msg, "invocation"));
             case "engineering.app.preview":
                 var preview = editor.Inspect(Field(msg, "proposal"));

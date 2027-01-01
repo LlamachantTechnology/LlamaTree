@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RollForward>Major</RollForward>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AppTests>../../src/LlamaTree/Teams/Engineering/ApplicationTests</AppTests>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(OS)' == 'Windows_NT'">
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <OutputType>Exe</OutputType>
+    <DisableWinExeOutputInference>true</DisableWinExeOutputInference>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(OS)' == 'Windows_NT'">
+    <Compile Include="*.cs" />
+    <Compile Include="$(AppTests)/AppDesktopProtocol.cs" Link="AppDesktopProtocol.cs" />
+    <Compile Include="$(AppTests)/AppPrivateDesktop.cs" Link="AppPrivateDesktop.cs" />
+    <Compile Include="../../tests/desktop/ProbeWindow.cs" Link="ProbeWindow.cs" />
+  </ItemGroup>
+  <Target Name="Unavailable" BeforeTargets="CoreCompile" Condition="'$(OS)' != 'Windows_NT'">
+    <Message Importance="high" Text="No native desktop adapter is built outside Windows." />
+  </Target>
+</Project>

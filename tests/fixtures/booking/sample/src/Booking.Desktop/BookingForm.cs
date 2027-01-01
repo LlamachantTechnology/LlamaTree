@@ -11,8 +11,9 @@ internal sealed class BookingForm : Form
     private readonly TextBox start = new() { Name = "BookingStart", AccessibleName = "Start (UTC)", Width = 220, PlaceholderText = "2030-01-15T10:00:00Z" };
     private readonly TextBox end = new() { Name = "BookingEnd", AccessibleName = "End (UTC)", Width = 220, PlaceholderText = "2030-01-15T11:00:00Z" };
     private readonly Button submit = new() { Name = "BookingSubmit", Text = "Book", AutoSize = true };
-    private readonly Label result = new() { Name = "BookingResult", AccessibleName = "Result", AutoSize = true };
-    private readonly Label count = new() { Name = "BookingCount", AccessibleName = "Number of bookings", AutoSize = true };
+    // Let the accessible name follow the visible label text, including after a reload.
+    private readonly Label result = new() { Name = "BookingResult", AutoSize = true };
+    private readonly Label count = new() { Name = "BookingCount", AutoSize = true };
     private readonly ListBox list = new() { Name = "BookingList", AccessibleName = "Existing bookings", Width = 360, Height = 160 };
     private readonly Button reload = new() { Name = "BookingReload", Text = "Reload", AutoSize = true };
 

@@ -471,6 +471,7 @@ internal sealed record AppSessionReported(string Url, int Port, int Pid, string 
 internal sealed record AppBound(Uri? Origin, string InvocationId, int? ProcessId, DateTime? StartedAt, string DriverFolder, IReadOnlyDictionary<string, string> Environment, Func<int, bool> Owns, Action<string> Done)
 {
     public TimeSpan StopWithin { get; init; }
+    public DesktopTarget? Desktop { get; init; }
 }
 
 /// <summary>One file of what was built: its path from the copy's top, the SHA-256 of its contents, its size. A link that stays inside the copy is listed as itself ("link:" and where it points), never followed.</summary>
@@ -773,6 +774,7 @@ internal sealed partial class AppSession : IAsyncDisposable
     private IDisposable? lease;
     private List<string> leased = [], wanted = [];
     private AppSessionProcess? builder, app;
+    private AppPrivateDesktop? desktop;
     private AppSessionBuild? built;
     private AppSessionLaunch? launched;
     private AppSessionReadiness? readiness;
@@ -1709,7 +1711,16 @@ internal sealed partial class AppSession : IAsyncDisposable
                 // there is still a moment, as there is for the program's own file: see what the report says was not looked at.)
                 using (var held = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping.Token))
                     if (Held("as it was about to be started", Limits.Startup, held.Token) is { } not) { End(not.Outcome, not.Reason, not.Why); return this; }
-                var started = AppSessionProcess.Start(command, folders.Copy, environment, Limits.KeepHead, Limits.KeepTail, out var problem, out var because, e => host.Environments?.Invoke(AppSessionRole.Application, e));
+                if (pinned.Profile.Kind == AppKind.Desktop)
+                {
+                    if (!new AppDesktopStatus(pinned.Driver.Build, null).Supports(pinned) ||
+                        !wanted.Contains(AppPrivateDesktop.Lease) || (desktop = AppPrivateDesktop.Create()) == null)
+                    {
+                        End(AppSessionOutcome.Unavailable, AppSessionReason.DriverFailed, AppDesktopPackage.Missing);
+                        return this;
+                    }
+                }
+                var started = AppSessionProcess.Start(command, folders.Copy, environment, Limits.KeepHead, Limits.KeepTail, out var problem, out var because, e => host.Environments?.Invoke(AppSessionRole.Application, e), desktop);
                 if (started == null) { End(because == AppSessionReason.ExecutableChanged ? AppSessionOutcome.Refused : AppSessionOutcome.Unavailable, because!, problem!); return this; }
                 host.Created?.Invoke(this, AppSessionRole.Application, started.Pid);
                 app = started;
@@ -1958,7 +1969,11 @@ internal sealed partial class AppSession : IAsyncDisposable
             // it answers and has no use for the process; with it, it could end the application itself.
             var byProcess = pinned!.Profile.Kind == AppKind.Desktop;
             var bound = new AppBound(reported == null ? null : new Uri(new Uri(reported.Url).GetLeftPart(UriPartial.Authority) + "/"), request.InvocationId, byProcess ? app!.Pid : null, byProcess ? app!.StartedAt : null, folders!.Driver,
-                AppSessionEnvironment.For(AppSessionRole.Driver, folders, host.Parent), pid => byProcess && !Deaf && app!.Owns(pid), Done) { StopWithin = Limits.DriverStop };
+                AppSessionEnvironment.For(AppSessionRole.Driver, folders, host.Parent), pid => byProcess && !Deaf && app!.Owns(pid), Done)
+            {
+                StopWithin = Limits.DriverStop,
+                Desktop = desktop == null ? null : new(desktop.Name, app!.Pid, app.StartedAt.Ticks, app.Executable, launched!.ExecutableDigest!),
+            };
             var told = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var whenTold = limit.Token.Register(() => told.TrySetResult());
             driven = true;
@@ -2262,6 +2277,7 @@ internal sealed partial class AppSession : IAsyncDisposable
             // The port goes with the processes: once every process of the session is seen to have ended, nothing of it listens anywhere. (Another's listener on that port, there first or since, is not the session's to answer for.)
             http?.Dispose();
             app?.Dispose();
+            if (desktop?.Close() == false && processes != AppCleanup.Failed) processes = AppCleanup.Uncertain;
             builder?.Dispose();
             if (joined) request.Build!.Leave(this);
             var removed = folders == null || processes is AppCleanup.Failed or AppCleanup.Uncertain || host.Remove(folders.Root, Share(1));
@@ -2361,6 +2377,7 @@ internal sealed partial class AppSession : IAsyncDisposable
     internal void Abandon()
     {
         abandoned = true;
+        desktop?.Dispose();
         app?.Abandon();
         builder?.Abandon();
         lease?.Dispose();

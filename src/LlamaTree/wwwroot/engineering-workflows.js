@@ -100,7 +100,7 @@
     const requirement = check(true);
     const scenario = () => spec({ ...Object.fromEntries(Object.entries(basic).map(([k, el]) => [k, el.value.trim()])),
       required: requirement.checked, version: 1, intent: 'bugFix' });
-    const appIntro = line('Starting a local application can run its build and launch commands. HTTP is built in. Browser scenarios in the advanced list require Playwright and matching Chromium. Check with --engineering-drivers. Native desktop is unavailable.');
+    const appIntro = line('Starting a local application can run its build and launch commands. HTTP is built in. Browser scenarios in the advanced list require Playwright and matching Chromium. Native scenarios require the Windows UI Automation helper and an unlocked interactive session. The driver uses a private desktop. Check with --engineering-drivers.');
     const advanced = h('textarea', { rows: '4', maxlength: '96000', spellcheck: 'false' });
     const definitions = () => {
       if (!advanced.value?.trim()) return [{ scenario: scenario() }];

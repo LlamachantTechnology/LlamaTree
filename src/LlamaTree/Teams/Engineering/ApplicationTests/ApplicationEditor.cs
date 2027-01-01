@@ -28,32 +28,34 @@ internal sealed class ApplicationEditor(EngineeringStore store, EngineeringCoord
     internal sealed record ApprovedStart(string Scenario, string Identity, string Launch, bool New, bool Withheld);
 
     internal static ApprovedStart StartPreview(AppTrusted local, string scenario,
-        bool fresh = false, bool withheld = false, AppBrowserStatus? browser = null)
+        bool fresh = false, bool withheld = false, AppBrowserStatus? browser = null, AppDesktopStatus? desktop = null)
     {
         var spec = Must(AppActions.Read(scenario));
-        if (spec.Driver is not (AppDriverName.Http or AppDriverName.Browser) || spec.Authority != null || spec.Version != 1 || (AppCollection.Of(spec.Id) == AppCollection.Withheld) != withheld)
-            throw new ArgumentException("Choose a new HTTP or browser scenario. Native desktop is unavailable.");
+        if (spec.Driver is not (AppDriverName.Http or AppDriverName.Browser or AppDriverName.Desktop) || spec.Authority != null || spec.Version != 1 || (AppCollection.Of(spec.Id) == AppCollection.Withheld) != withheld)
+            throw new ArgumentException("Choose a new HTTP, browser or native desktop scenario.");
         var pinned = Must(local.Pin(spec));
         if (spec.Driver == AppDriverName.Browser && browser?.Supports(pinned) != true)
             throw new ArgumentException(browser?.Why ?? "Provision the matching Playwright and Chromium driver build with closeBrowserContext cleanup.");
+        if (spec.Driver == AppDriverName.Desktop && desktop?.Supports(pinned) != true)
+            throw new ArgumentException(desktop?.Why ?? AppDesktopPackage.Missing + " Match the helper build, direct in-copy executable, desktop-session lease and closeWindow cleanup.");
         return new(pinned.Spec.ToJson().ToJsonString(), pinned.Identity, Launch(pinned.Profile), fresh, withheld);
     }
 
-    internal static ApprovedStart[] StartPreview(AppTrusted local, ApplicationStart start, AppBrowserStatus? browser = null) =>
-        [.. start.Scenarios.Select(d => StartPreview(local, d.Json, d.New, d.Withheld, browser))];
+    internal static ApprovedStart[] StartPreview(AppTrusted local, ApplicationStart start, AppBrowserStatus? browser = null, AppDesktopStatus? desktop = null) =>
+        [.. start.Scenarios.Select(d => StartPreview(local, d.Json, d.New, d.Withheld, browser, desktop))];
 
     internal static ApplicationStart StartApproved(AppTrusted local, params ApprovedStart[] shown) =>
         Confirm(local, shown, null);
 
-    internal static ApplicationStart Confirm(AppTrusted local, ApprovedStart[] shown, AppBrowserStatus? browser) =>
+    internal static ApplicationStart Confirm(AppTrusted local, ApprovedStart[] shown, AppBrowserStatus? browser, AppDesktopStatus? desktop = null) =>
         new([.. shown.Select(d =>
         {
-            if (StartPreview(local, d.Scenario, d.New, d.Withheld, browser) != d)
+            if (StartPreview(local, d.Scenario, d.New, d.Withheld, browser, desktop) != d)
                 throw new ArgumentException("The local profile or driver changed after the preview.");
             return new ApplicationDefinition(d.Scenario, d.New, d.Withheld, d.Identity);
         })]);
 
-    public object Inspection(AppBrowserStatus? browser = null)
+    public object Inspection(AppBrowserStatus? browser = null, AppDesktopStatus? desktop = null)
     {
         var run = Run;
         var summaries = EngineeringApplications.Summaries(run).TakeLast(30).ToList();
@@ -65,7 +67,7 @@ internal sealed class ApplicationEditor(EngineeringStore store, EngineeringCoord
             var local = Trusted.Pin(spec);
             return new { spec.Id, spec.Version, spec.Required, spec.Driver, spec.DriverVersion, spec.Profile, spec.ProfileVersion,
                 available = local.Value is { } current && current.Identity == reference.Identity &&
-                    (spec.Driver == AppDriverName.Http && spec.DriverVersion == AppHttpDriver.Version || browser?.Supports(current) == true),
+                    (spec.Driver == AppDriverName.Http && spec.DriverVersion == AppHttpDriver.Version || browser?.Supports(current) == true || desktop?.Supports(current) == true),
                 launch = local.Value is { } pinned && pinned.Identity == reference.Identity ? Launch(pinned.Profile) : "Profile changed or unavailable.",
                 cleanup = local.Value?.Cleanup };
         }).ToArray();

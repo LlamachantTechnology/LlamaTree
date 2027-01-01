@@ -19,7 +19,7 @@ try {
     if ($answer -cne 'PASS' -or !$window.WaitForExit(30000) -or $window.ExitCode -ne 0) {
         throw 'Interactive validation incomplete.'
     }
-    Write-Output 'Desktop startup confirmed manually. Native application driver unavailable.'
+    Write-Output 'Desktop startup confirmed manually. Run the separate UI Automation fixture lane to check the native driver.'
 } finally {
     $env:LLAMATREE_DATA = $previous
     Write-Host 'Keep the isolated profile for local inspection only. Remove it after all owned processes have stopped.'
