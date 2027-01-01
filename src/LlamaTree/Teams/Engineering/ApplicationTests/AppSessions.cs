@@ -96,6 +96,10 @@ internal sealed class AppSessions(string folder, string hostFolder, EngineeringJ
     /// <summary>Told when a session finds something it needs in use and begins to wait for it, with the resource's name as it is compared.</summary>
     public Action<string>? Waiting { get; set; }
 
+    /// <summary>For a test that controls when the preparation clock advances during contention.</summary>
+    internal Action<CancellationTokenSource, TimeSpan> SchedulePreparationTimeout { get; init; } =
+        static (source, delay) => source.CancelAfter(delay);
+
     /// <summary>The environment LlamaTree runs in, in place of this process's own (a test gives one).</summary>
     internal IReadOnlyDictionary<string, string>? Parent { get; init; }
 

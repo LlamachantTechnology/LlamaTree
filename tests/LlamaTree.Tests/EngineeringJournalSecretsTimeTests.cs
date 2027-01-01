@@ -9,12 +9,18 @@ using static LlamaTree.Tests.Journals;
 
 namespace LlamaTree.Tests;
 
+// A stopwatch on a worker also measures time spent descheduled while other collections run
+// compilers and repositories. Give these wall-clock assertions an uncontended test collection.
+[CollectionDefinition(nameof(EngineeringJournalSecretsTimeTests), DisableParallelization = true)]
+public sealed class JournalSecretsTimingCollection;
+
 /// <summary>
 /// How long the look for a credential's shape takes (the eighth review): one word of forty letters kept it busy for
 /// seconds and one of sixty for longer than anyone waited, and it is asked of every comment a host shows and of
 /// everything the journal is given. Every look ends in a time that grows with the text's length and no faster,
 /// whatever the text.
 /// </summary>
+[Collection(nameof(EngineeringJournalSecretsTimeTests))]
 public class EngineeringJournalSecretsTimeTests(ITestOutputHelper output)
 {
     private static readonly (string Name, Action<string> Look)[] Looks =
@@ -383,13 +389,21 @@ public class EngineeringJournalSecretsTimeTests(ITestOutputHelper output)
             Assert.True(regex.MatchTimeout == TimeSpan.FromMilliseconds(JournalSecrets.MatchTimeout), $"The pattern {pattern.Name} has no limit of time.");
         }
 
+        WarmUp();
         // The one pattern that is given out for others to ask, on a text it is slow for: it gives up, by an exception. It never says "no match".
         var slow = Repeat("-eyJ", 4 << 20);
         var watch = Stopwatch.StartNew();
         Assert.Throws<RegexMatchTimeoutException>(() => JournalSecrets.IssuedShapes.IsMatch(slow));
         Assert.InRange(watch.Elapsed, TimeSpan.FromMilliseconds(JournalSecrets.MatchTimeout / 2), TimeSpan.FromSeconds(30));
         // The detector's own looks do not ask it that way, and are done with the same text at once.
-        Assert.True(Timed(t => JournalSecrets.IsIssued(t), slow, TimeSpan.FromSeconds(10)) < TimeSpan.FromSeconds(3));
-        Assert.True(Timed(t => JournalSecrets.Kind(t, words: true), slow, TimeSpan.FromSeconds(10)) < TimeSpan.FromSeconds(3));
+        void Check(string name, Action<string> look)
+        {
+            var elapsed = Timed(look, slow, TimeSpan.FromSeconds(10));
+            Assert.True(elapsed.HasValue, $"{name} did not finish in ten seconds.");
+            output.WriteLine($"{name} on {slow.Length} characters took {elapsed.Value.TotalMilliseconds:0.0} ms.");
+            Assert.True(elapsed.Value < TimeSpan.FromSeconds(3), $"{name} took {elapsed.Value.TotalMilliseconds:0.0} ms.");
+        }
+        Check("IsIssued", t => JournalSecrets.IsIssued(t));
+        Check("Kind in words", t => JournalSecrets.Kind(t, words: true));
     }
 }

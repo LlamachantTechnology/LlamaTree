@@ -371,7 +371,8 @@ internal static class ExampleReports
     /// </summary>
     /// <param name="contents">For a test: gives the file's bytes, up to one more than <see cref="MaxBytes"/>, in place of opening it.</param>
     /// <param name="limit">For a test: how long the contents are waited for; <see cref="ReadSeconds"/> seconds when null.</param>
-    public static ExampleReport? Read(AcceptanceSet set, string file, Func<string, byte[]>? contents = null, TimeSpan? limit = null)
+    /// <param name="beforeWait">For a test: rendezvous with the reader before measuring a blocked read.</param>
+    public static ExampleReport? Read(AcceptanceSet set, string file, Func<string, byte[]>? contents = null, TimeSpan? limit = null, Action<Task>? beforeWait = null)
     {
         var wait = limit ?? TimeSpan.FromSeconds(ReadSeconds);
         var names = set.Examples.Select(e => e.Name).ToList();
@@ -396,6 +397,7 @@ internal static class ExampleReports
                 var read = new byte[MaxBytes + 1];
                 return read[..stream.ReadAtLeast(read, read.Length, throwOnEndOfStream: false)];
             });
+            beforeWait?.Invoke(reading);
             if (!reading.Wait(wait)) return Not($"it couldn't be read in {wait.TotalSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} seconds: what is there isn't a file with its contents in it");
             bytes = reading.Result;
             if (bytes.Length > MaxBytes) return Not($"it is larger than {MaxBytes / 1024} KiB");

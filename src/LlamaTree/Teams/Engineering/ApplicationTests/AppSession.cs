@@ -1348,7 +1348,7 @@ internal sealed partial class AppSession : IAsyncDisposable
             if (request.Port is < 0 or > 65535 || !request.ReadinessPath.StartsWith('/') || request.ReadinessPath.StartsWith("//", StringComparison.Ordinal) || request.ReadinessPath.Any(c => c <= ' ' || c == '\\')
                 || new[] { Limits.Build, Limits.Startup, Limits.Interaction, Limits.Cleanup, Limits.Preparing }.Any(l => l <= TimeSpan.Zero || l > TimeSpan.FromDays(1)) || Limits.KeepHead < 0 || Limits.KeepTail < 1)
             { Refuse(AppSessionReason.Invalid, "The port is 0 to 65535, where the application answers who it is is a path on it, and each time limit is more than nothing and at most a day."); return; }
-            bound.CancelAfter(Limits.Preparing);
+            host.SchedulePreparationTimeout(bound, Limits.Preparing);
 
             // Exactly what the run approved, and what the trusted profiles hold for it now: asked again here, never taken from the request on its word.
             var by = request.Approved;

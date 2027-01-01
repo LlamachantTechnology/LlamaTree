@@ -1116,7 +1116,29 @@ public partial class EngineeringApplicationSessionTests(BookingSample sample, IT
 
         // A wait for something that is never given back ends when the time for preparing is up, and holds nothing.
         var holder = await PrepareAsync(host, await RequestAsync(scenario: needsIt));
-        var late = await PrepareAsync(host, await RequestAsync(scenario: needsIt, limits: Limits with { Prepare = TimeSpan.FromMilliseconds(500) })).WaitAsync(TimeSpan.FromSeconds(30));
+        // The prepare budget includes Git and profile validation. Start the test's 500 ms clock
+        // only once CheckLeases has actually encountered the held resource.
+        var limit = TimeSpan.FromMilliseconds(500);
+        var blocked = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Action? startTimer = null;
+        var contender = new AppSessions(Sessions, HostData, null, GitOptions())
+        {
+            AboveTop = temp.Path,
+            Waiting = key => blocked.SetResult(key),
+            SchedulePreparationTimeout = (source, delay) =>
+            {
+                Assert.Equal(limit, delay);
+                startTimer = () => source.CancelAfter(delay);
+            },
+        };
+        var lateRequest = await RequestAsync(scenario: needsIt, limits: Limits with { Prepare = limit });
+        using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var pending = PrepareAsync(contender, lateRequest);
+        Assert.Equal(name.ToLowerInvariant(), await blocked.Task.WaitAsync(watchdog.Token));
+        Assert.False(pending.IsCompleted);
+        Assert.NotNull(startTimer);
+        startTimer();
+        var late = await pending.WaitAsync(watchdog.Token);
         Assert.Equal((AppSessionOutcome.Unavailable, AppSessionReason.LeaseTimeout), (late.Collect().Outcome, late.Collect().Reason));
         await late.StopAsync();
         await holder.StopAsync();

@@ -937,13 +937,28 @@ public class EngineeringBehaviourTests
         var read = await f.Runner.RunAsync(Fixture.Run, set, f.Repo.Root, commit, tree, BehaviourRole.Candidate);
         Assert.True(read.Outcome == BehaviourOutcome.Passed, f.Store.ReadArtifact(Fixture.Run, read.LogRef ?? "none"));
 
-        using var never = new ManualResetEventSlim();
+        var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? worker = null;
         try
         {
             // Its contents never come: the reader is still waiting when the time allowed is over (it is let go only when the test ends).
             var asked = 0;
-            f.Runner.Reading = (s, file) => ExampleReports.Read(s, file, _ => { asked++; never.Wait(); return []; }, TimeSpan.FromMilliseconds(100));
+            f.Runner.Reading = (s, file) => ExampleReports.Read(s, file, _ =>
+            {
+                Interlocked.Increment(ref asked);
+                reading.SetResult();
+                release.Task.GetAwaiter().GetResult();
+                return [];
+            }, TimeSpan.FromMilliseconds(100), beforeWait: task =>
+            {
+                // Time an actual blocked read. A queued task need not start in the first 100 ms.
+                worker = task;
+                reading.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            });
             var stuck = await f.Runner.RunAsync(Fixture.Run, set, f.Repo.Root, commit, tree, BehaviourRole.Candidate);
+            Assert.NotNull(worker);
+            Assert.False(worker.IsCompleted);
             Assert.Equal((BehaviourOutcome.Insufficient, 0, 1), (stuck.Outcome, stuck.ExitCode, asked));
             Assert.Equal("it couldn't be read in 0.1 seconds: what is there isn't a file with its contents in it", stuck.Report!.Problem);
             var shown = AcceptanceRules.Judge(set, [stuck], tree);
@@ -963,7 +978,11 @@ public class EngineeringBehaviourTests
             var broken = await f.Runner.RunAsync(Fixture.Run, set, f.Repo.Root, commit, tree, BehaviourRole.Candidate);
             Assert.Equal((BehaviourOutcome.Insufficient, "it couldn't be read: The pipe has been ended."), (broken.Outcome, broken.Report!.Problem));
         }
-        finally { never.Set(); }
+        finally
+        {
+            release.TrySetResult();
+            if (worker != null) await worker.WaitAsync(TimeSpan.FromSeconds(10));
+        }
     }
 
     /// <summary>
