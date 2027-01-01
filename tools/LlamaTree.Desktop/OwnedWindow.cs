@@ -114,6 +114,36 @@ internal sealed class OwnedWindow : IDisposable
         throw new DesktopStop("detached");
     }
 
+    // A WinForms label can have a fixed AccessibleName while its displayed caption changes.
+    // Read only a UIA-selected static child of this window. No input or clipboard is involved.
+    public string? StaticCaption(AutomationElement element)
+    {
+        var handle = (nint)element.Current.NativeWindowHandle;
+        if (handle == 0) return null;
+        void CheckChild()
+        {
+            Check(element);
+            if (element.Current.NativeWindowHandle != (int)handle || element.Current.IsPassword ||
+                !IsChild(window, handle) || !IsWindowVisible(handle) ||
+                GetWindowThreadProcessId(handle, out var pid) != thread || pid != target.Pid)
+                throw new DesktopStop("wrongWindow");
+        }
+        CheckChild();
+        var kind = new System.Text.StringBuilder(256);
+        if (GetClassNameW(handle, kind, kind.Capacity) == 0) throw new DesktopStop("detached");
+        var name = kind.ToString();
+        if (!name.Equals("Static", StringComparison.OrdinalIgnoreCase) &&
+            !name.StartsWith("WindowsForms10.STATIC.", StringComparison.OrdinalIgnoreCase)) return null;
+
+        const uint getText = 0x000D, block = 1, abortIfHung = 2, errorOnExit = 0x20;
+        var caption = new System.Text.StringBuilder(1002); // room for one excess character and the terminator
+        if (SendMessageTimeoutW(handle, getText, (nuint)caption.Capacity, caption,
+            block | abortIfHung | errorOnExit, 1000, out var length) == 0) throw new DesktopStop("timeout");
+        CheckChild();
+        if (length > 1000 || (int)length != caption.Length) throw new DesktopStop("unsupported");
+        return caption.ToString();
+    }
+
     public void Dispose() => process.Dispose();
 
     [StructLayout(LayoutKind.Sequential)]
@@ -123,6 +153,9 @@ internal sealed class OwnedWindow : IDisposable
         public nint Active, Focus, Capture, MenuOwner, MoveSize, Caret;
         public int Left, Top, Right, Bottom;
     }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint SendMessageTimeoutW(nint window, uint message, nuint capacity,
+        [Out] System.Text.StringBuilder text, uint flags, uint timeout, out nuint length);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassNameW(nint window, System.Text.StringBuilder name, int count);
     private delegate bool Each(nint window, nint data);
     [DllImport("user32.dll")] private static extern bool EnumDesktopWindows(nint desktop, Each callback, nint data);

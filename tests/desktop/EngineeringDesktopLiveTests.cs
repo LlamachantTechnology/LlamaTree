@@ -151,6 +151,11 @@ public partial class EngineeringApplicationSessionTests
         Assert.Contains("desktop-session", report.Leased);
         Assert.True(Canonical.IsDigest(report.Observed.Process) && Canonical.IsDigest(report.Observed.Build));
         Assert.True(driver.Delivery?.Completion == AppCompletion.Complete, driver.Delivery?.Reason);
+        // A fixed accessible name would also be a mismatch in the misleading build.
+        // Require the actual displayed number that makes this a persistence failure.
+        var count = Assert.Single(driver.Delivery.Assertions, a => a.Id == "value.BookingCount");
+        Assert.Equal(adjacent || variant == "message-only" ? "2 bookings" : "1 booking",
+            JsonNode.Parse(count.Actual)!.GetValue<string>());
         Assert.Equal(["held", "held", saved, "held", "held"], driver.Delivery.Assertions.Select(a => a.Outcome));
     }
 }

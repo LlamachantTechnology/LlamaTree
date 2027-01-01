@@ -62,6 +62,7 @@ internal sealed class WindowExercise : IDisposable
     private string Value(string id)
     {
         var e = ById(id, true)!;
+        if (e.Current.ControlType == ControlType.Text && owned.StaticCaption(e) is { } caption) return caption;
         if (e.TryGetCurrentPattern(ValuePattern.Pattern, out var value)) return ((ValuePattern)value).Current.Value;
         if (e.Current.ControlType == ControlType.Text) return e.Current.Name;
         throw new DesktopStop("unsupported");

@@ -19,17 +19,21 @@ dotnet publish tools/LlamaTree.Desktop -c Release --no-restore -o "$bin/drivers/
 
 Enable Engineering Runs preview for the profile being checked. An installed result requires an actual fresh probe with UIA value, selection, invocation and visible readback on a separate fixture process. Use its reported build digest for driver `desktop` version 1. Require resource `desktop-session`, cleanup `closeWindow`, a trusted desktop profile with `stopProcess` and a direct executable under `{copy}/`. Approve the build and launch in the window. A browser or API scenario cannot supply this evidence. A missing, unsupported or unverified adapter blocks a required check.
 
-Lookup uses one literal automation ID inside the bound window. Use `setValue`, `invoke`, `select` by exact item name and `observe` with the values, visible and hidden expectations. For the booking fixture `reopen` invokes `BookingReload`, reopening the saved store in the same view. It never rebinds by title. The host compares each reading and separately confirms the job exited and its temporary folder was removed.
+Lookup uses one literal automation ID inside the bound window. WinForms labels can have a fixed accessibility name while the displayed count or outcome changes. For native static labels the helper reads the caption with a bounded `WM_GETTEXT` request after UI Automation locates the control. It checks visibility, the owning process and thread, and the parent window before and after reading. Use `setValue`, `invoke`, `select` by exact item name and `observe` with the values, visible and hidden expectations. For the booking fixture `reopen` invokes `BookingReload`, reopening the saved store in the same view. It never rebinds by title. The host compares each reading and separately confirms the job exited and its temporary folder was removed.
 
 ## Separate live lane
 
-Use a clean Windows test output directory. The ordinary test project must already have been restored from approved local packages.
+Use a **fresh, separate Windows test output directory** for this lane. Keep both optional helpers out of the ordinary test output and the clean-install package. The ordinary availability tests expect the drivers to be absent. A rebuild can leave an existing `drivers/` folder in place. Use a different directory for [live browser tests](../LlamaTree.Browser/README.md). The ordinary test project must already have been restored from approved local packages.
 
 ```powershell
 $out = Join-Path $PWD 'artifacts/desktop-check'
+if (Test-Path -LiteralPath $out) { throw 'Choose a new desktop validation folder.' }
 dotnet build tests/LlamaTree.Tests --no-restore -p:DesktopValidation=true -o $out
+if ($LASTEXITCODE) { throw 'Desktop validation build failed.' }
 dotnet publish tools/LlamaTree.Desktop -c Release --no-restore -o "$out/drivers/desktop"
+if ($LASTEXITCODE) { throw 'Desktop helper publish failed.' }
 dotnet vstest "$out/LlamaTree.Tests.dll" --TestCaseFilter:"FullyQualifiedName~LiveDesktop_"
+if ($LASTEXITCODE) { throw 'Live desktop checks failed.' }
 ```
 
 Expect all live cases to be discovered and executed. Missing prerequisites are failures. The second booking window uses the same executable and title with a separate store. The test checks its unchanged control and store before and after interacting with the approved target. Both jobs must be empty. The other cases compare the corrected and misleading builds by their displayed result and persisted count.
