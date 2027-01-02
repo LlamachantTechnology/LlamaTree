@@ -115,6 +115,10 @@ internal sealed record AppSessionLimits(TimeSpan Build, TimeSpan Startup, TimeSp
 
     public TimeSpan Preparing => Prepare ?? PrepareDefault;
 
+    internal static string Duration(TimeSpan limit) => limit < TimeSpan.FromSeconds(1)
+        ? FormattableString.Invariant($"{limit.TotalMilliseconds:0.####} ms")
+        : FormattableString.Invariant($"{limit.TotalSeconds:0.#######} s");
+
     /// <summary>How long a driver that was told to stop is waited for before it is left behind: the time for cleaning up, and never more than ten seconds.</summary>
     public TimeSpan DriverStop => Cleanup < TimeSpan.FromSeconds(10) ? Cleanup : TimeSpan.FromSeconds(10);
 }
@@ -560,7 +564,7 @@ internal sealed record AppBuildManifest(string Entry, IReadOnlyList<AppBuiltFile
                 foreach (var e in new DirectoryInfo(folders.Pop()).EnumerateFileSystemInfos())
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (Late()) { (why, reason) = ($"the copy was not listed in time: {files.Count} files in {within!.Value.TotalSeconds:N0} s, and there are more", AppSessionReason.ListTimeout); return null; }
+                    if (Late()) { (why, reason) = ($"the copy was not listed in time: {files.Count} files in {AppSessionLimits.Duration(within!.Value)}, and there are more", AppSessionReason.ListTimeout); return null; }
                     var name = Path.GetRelativePath(copy, e.FullName).Replace('\\', '/');
                     // A name that ends in a dot or a blank is, to Windows, the name without it wherever it is not asked for in a special way: "bin." would be listed
                     // as what is in "bin", and read as it. Nothing a build makes is called so; one that is there is refused, by name.
@@ -605,7 +609,7 @@ internal sealed record AppBuildManifest(string Entry, IReadOnlyList<AppBuiltFile
                             {
                                 sha.AppendData(buffer, 0, read);
                                 ct.ThrowIfCancellationRequested();
-                                if (Late()) { (why, reason) = ($"the copy was not listed in time: {files.Count} files in {within!.Value.TotalSeconds:N0} s, and {name} was still being read", AppSessionReason.ListTimeout); return null; }
+                                if (Late()) { (why, reason) = ($"the copy was not listed in time: {files.Count} files in {AppSessionLimits.Duration(within!.Value)}, and {name} was still being read", AppSessionReason.ListTimeout); return null; }
                             }
                             hash = Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
                         }
@@ -2005,7 +2009,7 @@ internal sealed partial class AppSession : IAsyncDisposable
             }
             (string Outcome, string Reason, string Why)? stopped = exited ? (AppSessionOutcome.Incomplete, AppSessionReason.ExitedDuringExercise, $"The application ended ({app.ExitCode}) while it was being driven. It wrote last: {app.Error.End()}")
                 : linked.IsCancellationRequested ? (AppSessionOutcome.Interrupted, AppSessionReason.Cancelled, "Stopped while the application was being driven.")
-                : first != driving || limit.IsCancellationRequested || Elapsed("interaction", sinceDriven) >= Limits.Interaction ? (AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, $"The driver was stopped after {Limits.Interaction.TotalSeconds:N0} s without finishing.") : null;
+                : first != driving || limit.IsCancellationRequested || Elapsed("interaction", sinceDriven) >= Limits.Interaction ? (AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, $"The driver was stopped after {AppSessionLimits.Duration(Limits.Interaction)} without finishing.") : null;
             // A driver out of time: the application is asked who it is once more, so that the host can say whether it had stopped answering (what it then says of the go, see Trouble).
             if (stopped?.Reason == AppSessionReason.InteractionTimeout && reported != null)
             {

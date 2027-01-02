@@ -13,7 +13,7 @@ namespace LlamaTree.Tests;
 /// how large what is kept beside a go can be, and a scenario whose evidence no record could hold. Every server
 /// here is a listener on 127.0.0.1 in this process.
 /// </summary>
-public class EngineeringApplicationHttpTraceTests
+public class EngineeringApplicationHttpTraceTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     private const string Held = AssertionOutcome.Held, NotObserved = AssertionOutcome.NotObserved;
 
@@ -44,14 +44,26 @@ public class EngineeringApplicationHttpTraceTests
         await using var app = new LoopbackApp(asked => asked.Method == "POST" ? Answer.Json(201, $$"""{"id":"{{id}}"}""") : asked.Target == "/last" ? Answer.Stalled : Answer.Json(200, $$"""{"note":"{{note}}"}"""));
         using var stop = new CancellationTokenSource();
 
-        var driving = DriveAsync(pinned, app.Origin, Quick with { Step = TimeSpan.FromSeconds(25), ObservationRetries = 0 }, stop.Token);
+        // Run on a worker as AppSession does. Timestamp the driver's return, including
+        // delivery, before resuming the test or doing the fixture's evidence round trip.
+        var driver = new AppHttpDriver(pinned, Quick with { Step = TimeSpan.FromSeconds(25), ObservationRetries = 0 });
+        var driving = Task.Run(async () =>
+        {
+            await driver.DriveAsync(Bound(app.Origin), stop.Token);
+            return Stopwatch.GetTimestamp();
+        });
         Assert.Equal(14, await app.ArrivedAsync(14));
-        var watch = Stopwatch.StartNew();
+        Assert.False(driving.IsCompleted);
+        var start = Stopwatch.GetTimestamp();
         stop.Cancel();
-        var go = await driving;
+        var ended = await driving;
+        var resumed = Stopwatch.GetTimestamp();
+        var elapsed = Stopwatch.GetElapsedTime(start, ended);
+        var go = ReadBack(Assert.IsType<AppHttpDelivery>(driver.Delivery));
+        output.WriteLine($"Stop to delivery {elapsed}, test resumption {Stopwatch.GetElapsedTime(ended, resumed)}, evidence readback {Stopwatch.GetElapsedTime(resumed)}.");
 
         // A session leaves a driver behind that has not ended ten seconds after it was told to (and less where its cleanup is given less).
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"Told to stop, the driver ended {watch.Elapsed} later.");
+        Assert.True(elapsed >= TimeSpan.Zero && elapsed < TimeSpan.FromSeconds(5), $"Told to stop, the driver ended {elapsed} later.");
         Assert.Equal(AppCompletion.Interrupted, go.Completion);
         // What was seen is all there, whatever became of what is kept beside it.
         Assert.Equal(Held, Of(go, "book/capture.id").Outcome);

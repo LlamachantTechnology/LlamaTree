@@ -49,11 +49,37 @@ public partial class EngineeringApplicationSessionTests
 
     // ---------------------------------------------------------------- 1: a limit, however the driver ends
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void A_subsecond_listing_timeout_names_the_limit_at_entry_and_during_a_read(int expireOn)
+    {
+        using var copy = new TempFolder();
+        File.WriteAllText(Path.Combine(copy.Path, "entry.txt"), "contents");
+        var limit = TimeSpan.FromMilliseconds(300);
+        var before = limit - TimeSpan.FromTicks(1);
+        Assert.NotNull(AppBuildManifest.Listed(copy.Path, "entry.txt", out _, out _, default, limit, _ => before));
+        var ticks = 0;
+        Assert.Null(AppBuildManifest.Listed(copy.Path, "entry.txt", out var why, out var reason, default,
+            limit, _ => ++ticks == expireOn ? limit : before));
+        Assert.Equal(expireOn, ticks);
+        Assert.Equal(AppSessionReason.ListTimeout, reason);
+        Assert.Contains("300 ms", why);
+    }
+
     [BookingSampleFact]
     public async Task A_driver_that_ends_as_its_time_is_up_overran_however_it_ends()
     {
-        var host = Host();
-        var asked = await RequestAsync(limits: Limits with { Interaction = TimeSpan.FromMilliseconds(300) });
+        // The manifest and the driver each get this limit on their own clock. Keep
+        // the real files, hashes, driver timer and callbacks. Control only listing time.
+        var interaction = TimeSpan.FromMilliseconds(300);
+        var listing = interaction - TimeSpan.FromMilliseconds(1);
+        var host = new AppSessions(Sessions, HostData, null, GitOptions())
+        {
+            AboveTop = temp.Path,
+            Clock = (what, elapsed) => what == "list" ? listing : elapsed,
+        };
+        var asked = await RequestAsync(limits: Limits with { Interaction = interaction });
         await using var build = await host.BuildOnceAsync(Asked(asked));
         Assert.True(build.Report.Outcome == AppSessionOutcome.Ok, build.Report.Why + build.Report.BuildOutput);
         // The three ways a driver ends in the very moment its token is cancelled, each from inside the cancellation itself or as its first consequence.
@@ -66,13 +92,33 @@ public partial class EngineeringApplicationSessionTests
         foreach (var (how, driver) in drivers)
             for (var i = 0; i < 4; i++)
             {
-                var report = await RunAsync(host, asked with { InvocationId = NewGo(), Build = build }, driver);
+                var entered = false;
+                var report = await RunAsync(host, asked with { InvocationId = NewGo(), Build = build }, (bound, token) =>
+                {
+                    entered = true;
+                    return driver(bound, token);
+                });
+                Assert.True(entered, report.Why);
                 Assert.True((report.Outcome, report.Reason, report.Completion) == (AppSessionOutcome.Interrupted, AppSessionReason.InteractionTimeout, AppCompletion.Interrupted),
                     $"{how}, go {i + 1}: {report.Outcome}/{report.Reason}, {report.Completion}. {report.Why}");
                 // A go that overran says no process and no go, and the host vouches for none.
+                Assert.Contains("300 ms", report.Why);
                 Assert.True(report.Go == null && report.Observed.Process == null && !host.Vouches(report.Go) && host.Vouched(report.Go) == null, how);
                 NothingLeft(host, report);
             }
+
+        // At the exact cutoff the same copy must instead fail before the driver runs.
+        listing = interaction;
+        var ran = false;
+        var late = await RunAsync(host, asked with { InvocationId = NewGo(), Build = build },
+            (_, _) => { ran = true; return Task.CompletedTask; });
+        Assert.False(ran);
+        Assert.Equal((AppSessionOutcome.Inconclusive, AppSessionReason.ListTimeout, AppCompletion.Unreliable),
+            (late.Outcome, late.Reason, late.Completion));
+        Assert.Contains("before it was driven", late.Why);
+        Assert.Contains("300 ms", late.Why);
+        Assert.Null(late.Go);
+        NothingLeft(host, late);
     }
 
     // ---------------------------------------------------------------- 2: a build made once asks leave like a go
