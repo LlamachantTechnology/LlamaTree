@@ -100,6 +100,9 @@ internal static partial class AntigravityConversations
         return new ContextUsage(t.Tokens, WindowOf(t.Model), false, t.Compactions, t.CompactedAt, t.Model) { LimitIs = "the model's window" };
     }
 
+    /// <summary>What the conversation <paramref name="id"/> has used in all, from its transcript's replies.</summary>
+    public static TokenUse? Used(string id) => TranscriptFile(id) is { } file ? TokenTotals.Antigravity(file.FullName) : null;
+
     private static void ContextLine(JsonElement e, ContextTally t)
     {
         switch (Str(e, "type"))
@@ -334,6 +337,9 @@ internal sealed class AntigravityConversationStore() : ConversationStore(new Lat
 
     public override ContextUsage? Context(TerminalSession session) =>
         session.Info.Conversation is { } id ? AntigravityConversations.Context(id) : null;
+
+    public override TokenUse? Used(TerminalSession session) =>
+        session.Info.Conversation is { } id ? AntigravityConversations.Used(id) : null;
 }
 
 /// <summary>

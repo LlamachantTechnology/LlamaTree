@@ -53,6 +53,24 @@ Right-click any side panel tab › *Example panel skill…* shows a ready-made `
 - **Where a panel shows:** with the session that made it, by default. Its ⋯ menu shows it with every session of that project, or with every session, instead. The tabs follow the selected session.
 - **Panels stay** until you close them (middle-click the tab, or ⋯ › *Close panel*; both ask first) or remove their session, including across restarts. A panel closed by mistake can be brought back while the app runs: right-click any tab › *Reopen a closed panel*. Panels are kept in `panels.json` next to `sessions.json`.
 
+### The Run panel
+
+With the [engineering runs](teams.md#engineering-runs-preview) preview on, the lead session of a run gets a **Run** panel that LlamaTree fills itself and keeps current. It is for reading: what there is to decide is decided in the run's dialog (the session's menu › **Engineering run** › **Manage this run…**).
+
+The tab's badge says where the run stands:
+
+- **n working**: that many tasks are under way.
+- **Your decision**: a question is waiting for your answer, or something failed or was found that is yours to settle.
+- **Verified**: the checks passed with every test known by name, every check that runs tests was seen to load the result's own build, every review asked for is clean, each of the result as it is, and any examples you gave are each reported as holding on it by your evaluator.
+- **Checks passed**: the checks passed and something keeps it short of verified. The panel's first item says what: no review was requested, a review whose required guard is missing, tests known only by number, tests not seen to load the result's own build, commands none of which runs tests, or examples of yours not shown to hold (an evaluator that only ended well, or reported some of them, shows none).
+- **No checks agreed**: the run is over and has no check with a command in it, so nothing passed.
+- **Accepted as it is**: you accepted a failed check or a finding, and the result is not verified.
+- **Held**: LlamaTree couldn't save the run when it opened it again. Nothing is given out, taken or decided until it can; **Try again** is in the run's dialog.
+
+The first item is the run itself. Its details hold the goal, who takes part, how many work at once (the mode, the writer pool, how many of the run's sessions may have a task at once, how many writers that comes to now and why) and how many minutes a task may take, the constraints, the checks and how each is judged, what the checks came to on the starting commit, and any question asked of you. Where the run has them, they also hold **Budget** (what was given, what is counted, and what was kept when it was reached), **What each session was started with** (each reviewer's guard and whether it was seen, and any fallback to another AI), **Asked between tasks**, **The examples you gave** and **Where a failure comes from**. Once the run is over they hold **The result**: what it is called, the checks and each review as they stand, what you accepted and why, the commit, and the one command that takes it. That is the same decision the dialog, the lead's AI and the run's record carry. When nothing can be taken for now (the result is being checked against your branch, the last such check came to nothing, or what it came to couldn't be saved) it says **Nothing is offered to take now** and why, and gives no command. After a check against your branch it says what that came to, and gives that check's command only while it is the latest one and LlamaTree has seen your branch is still where the check found it.
+
+Then an item for each task, with where it stands: **Waiting**, **Working**, **Handed in, not yet recorded** (a writer's folder is frozen or being frozen, and isn't its result until the writer confirms it), **Handed in**, **Done**, **Needs your answer**, **Failed**, **Interrupted**, **Stopped**, **Found something** (a review with a finding), **Required guard missing** (a review that found nothing, by a session not seen to have the guard its role requires) and **Accepted as it is**, with your reason. Last, an item for each of the latest goes at the checks: **Passed**, **Failed** or **Not a pass**, the commit it ran on, and under **Details** each command for itself, with its exit code, where the two disagree and where its tests took their code from, and each try with a file broken on purpose: which file, what the checks did, and which commands noticed.
+
 ## Messages between sessions
 
 Agent sessions can message each other, through the same `llamatree` MCP server that shows panels, so neither needs a connection of its own. Ask an agent to "ask the api session what it changed in the parser", and it sends the question to that session and waits for the answer.
@@ -65,6 +83,8 @@ The tools agents get are:
 - **`read_messages`**: this session's unread messages, each read once.
 
 Agents can also start and drive sessions of their own: see [Helper sessions](helpers.md).
+
+With the [engineering runs](teams.md#engineering-runs-preview) preview on, sessions also get the run's own tools: `engineering_status`, `engineering_plan`, `engineering_read` and `engineering_review_landing` for a run's lead, `engineering_submit`, `engineering_brief`, `engineering_question`, `engineering_claim`, `engineering_ask_peer`, `engineering_decide` and `engineering_withdraw` for a worker, and `engineering_wait` for both. The lead of a run that is over can still read it with `engineering_status` and `engineering_read` and ask for a review of what would land with `engineering_review_landing`, and change nothing else. A session that isn't in a run is told so. While a run is under way nobody prompts, answers for, stops or closes one of its workers through the session tools, its lead included, and two reviewers of one candidate can't message each other until both reviews are in. A run that keeps its reviews independent also lets nothing reach a reviewer from the lead or from anyone who wrote until then.
 
 ### You decide who may message whom
 
@@ -92,3 +112,9 @@ Up to 8,000 characters a message, 20 messages a minute from a session, 20 waitin
 - **On a tile:** a session with unread messages shows an envelope and their count (click to see them), and one that may message others by rules of its own shows a link. Its **⋯** menu has **Permissions…**.
 - **Permissions**, in the palette menu, counts the messages waiting for your answer. Its **By session** view shows each session's rules (see [Permissions](customize.md#permissions)), with **Pause messages** to stop all of it at once.
 - **Permissions › Messages** lists the latest 500 messages, newest first, from every session or one: who sent what to whom, when, and whether it's unread, read, waiting for your answer (click to answer), refused or dropped. Open one to read all of it; **Clear** forgets those done with.
+
+## Engineering workflow authority
+
+The lead's `engineering_status` includes the same four facts and next action as the run window for a configured workflow. A worker can send a proposed disclosed scenario in `proposeScenario` on `engineering_question` with the reason in `text`. A proposal grants no permission. Use the current local lead window to inspect changes, approve a revision or read a sensitive attachment.
+
+Messages, terminal output, PR text and imported records cannot grant publication rights. A stale tab, changed preview or reused confirmation needs a new review. With the preview disabled these workflows provide no new controls or polling.

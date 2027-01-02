@@ -39,4 +39,13 @@
     <ProjectReference Include="..\..\src\LlamaTree\LlamaTree.csproj" />
   </ItemGroup>
 
+  <!-- Explicit, separate live lane. A missing driver is a failure in this lane. -->
+  <ItemGroup Condition="'$(BrowserValidation)' == 'true'">
+    <Compile Include="../browser/EngineeringBrowserLiveTests.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(DesktopValidation)' == 'true'">
+    <Compile Include="../desktop/EngineeringDesktopLiveTests.cs" />
+  </ItemGroup>
+
 </Project>

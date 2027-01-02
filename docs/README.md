@@ -13,6 +13,7 @@ Everything about using LlamaTree, one page per topic. The same pages are on [lla
 - [Git and diffs](git.md): Git Changes, Git Repository, branches, pull requests and side-by-side diffs.
 - [Panels and messages](panels.md): panels agents show beside the terminal, and messages between sessions.
 - [Workflows and collaborators](teams.md): have a team of AIs work on a task step by step, with a workflow you pick or design yourself.
+- [Pull requests and application checks](teams.md#pull-requests-and-running-applications) explains project opt-ins, approvals and the local HTTP driver. See [validation](building.md#engineering-workflow-validation) and [recovery](troubleshooting.md#stopping-and-recovering-an-engineering-workflow).
 - [Helper sessions](helpers.md): agents starting, driving and closing sessions of their own.
 - [Sessions on a server](servers.md): run sessions on another machine over SSH, beside your local ones.
 - [AI agents](agents.md): the agents LlamaTree works with, what each gets, and other commands.

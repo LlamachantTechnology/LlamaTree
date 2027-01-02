@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "id": "booking.overlap",
+  "version": 1,
+  "intent": "bugFix",
+  "required": true,
+  "profile": "booking-api-v1",
+  "driver": "http",
+  "fixture": "one-booking-0900-1200-utc",
+  "timeoutSeconds": 30,
+  "steps": [
+    {
+      "id": "contained",
+      "action": "postJson",
+      "path": "/bookings",
+      "body": { "start": "2030-01-15T10:00:00Z", "end": "2030-01-15T11:00:00Z" },
+      "expect": { "status": 409, "json": { "code": "overlap" } }
+    },
+    {
+      "id": "unchanged",
+      "action": "getJson",
+      "path": "/bookings",
+      "expect": { "status": 200, "json": { "count": 1 } }
+    }
+  ]
+}

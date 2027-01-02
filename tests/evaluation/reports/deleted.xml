@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testsuite name="math" time="0.000816" disabled="0" errors="0" tests="2" failures="0" skipped="0" hostname="host">
+		<testcase name="one" time="0.000296" classname="test" file="reports/deleted.test.cjs"/>
+		<testcase name="two" time="0.000060" classname="test" file="reports/deleted.test.cjs"/>
+	</testsuite>
+	<!-- tests 2 -->
+	<!-- suites 1 -->
+	<!-- pass 2 -->
+	<!-- fail 0 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 0 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 51.4501 -->
+</testsuites>

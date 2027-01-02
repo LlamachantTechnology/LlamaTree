@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Bookings</title>
+  <style>
+    body { font: 16px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 34rem; padding: 0 1rem; }
+    label { display: block; margin-top: .75rem; }
+    button { margin-top: 1rem; }
+  </style>
+</head>
+<body>
+  <h1>Bookings</h1>
+
+  <form id="booking-form" data-testid="booking-form">
+    <label for="start">Start (UTC)</label>
+    <input id="start" name="start" type="datetime-local" required data-testid="booking-start">
+    <label for="end">End (UTC)</label>
+    <input id="end" name="end" type="datetime-local" required data-testid="booking-end">
+    <div><button id="book" type="submit" data-testid="booking-submit">Book</button></div>
+  </form>
+
+  <!-- What the service answered, in its own words. data-outcome is booked, overlap, invalid or error. -->
+  <p id="result" role="status" data-testid="booking-result" data-outcome=""></p>
+
+  <h2 id="bookings-heading">Existing bookings (<span id="count" data-testid="booking-count">0</span>)</h2>
+  <ul id="bookings" aria-labelledby="bookings-heading" data-testid="booking-list"></ul>
+
+  <script>
+    const result = document.getElementById("result");
+
+    // The list is whatever the service says it has now: asked for when the page opens and after every answer.
+    async function reload() {
+      const reply = await fetch("/bookings", { cache: "no-store" });
+      const kept = await reply.json();
+      document.getElementById("count").textContent = String(kept.count);
+      const list = document.getElementById("bookings");
+      list.replaceChildren(...kept.bookings.map(b => {
+        const item = document.createElement("li");
+        item.dataset.testid = "booking-item";
+        item.dataset.id = b.id;
+        item.dataset.start = b.start;
+        item.dataset.end = b.end;
+        item.textContent = b.start + " to " + b.end;
+        return item;
+      }));
+    }
+
+    // A field's value is "2030-01-15T10:00", read as UTC.
+    const utc = value => value.length === 16 ? value + ":00Z" : value + "Z";
+
+    document.getElementById("booking-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      result.textContent = "";
+      result.dataset.outcome = "";
+      try {
+        const reply = await fetch("/bookings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ start: utc(document.getElementById("start").value), end: utc(document.getElementById("end").value) }),
+        });
+        const said = await reply.json();
+        if (reply.status === 201) {
+          result.dataset.outcome = "booked";
+          result.textContent = "Booked " + said.start + " to " + said.end + ".";
+        } else {
+          result.dataset.outcome = said.code === "overlap" ? "overlap" : "invalid";
+          result.textContent = said.message;
+        }
+      } catch (error) {
+        result.dataset.outcome = "error";
+        result.textContent = "The booking service didn't answer.";
+      }
+      await reload();
+    });
+
+    reload();
+  </script>
+</body>
+</html>

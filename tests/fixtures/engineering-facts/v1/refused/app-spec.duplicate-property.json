@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "id": "booking.overlap",
+  "version": 1,
+  "intent": "bugFix",
+  "required": true,
+  "profile": "booking-api-v1",
+  "driver": "http",
+  "fixture": "one-booking-0900-1200-utc",
+  "timeoutSeconds": 30,
+  "steps": [
+    { "id": "unchanged", "action": "getJson", "path": "/bookings", "expect": { "status": 200, "status": 500, "json": { "count": 1 } } }
+  ]
+}

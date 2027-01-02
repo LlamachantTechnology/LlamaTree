@@ -114,7 +114,12 @@ internal static class CommandLineResolver
     public static string QuoteArgument(string text)
     {
         if (text.StartsWith('-')) text = " " + text;
-        if (!OperatingSystem.IsWindows()) return ShellQuote(text);
+        return OperatingSystem.IsWindows() ? QuoteWindowsArgument(text) : ShellQuote(text);
+    }
+
+    // Literal argv element, including options that begin with a hyphen.
+    internal static string QuoteWindowsArgument(string text)
+    {
         var sb = new System.Text.StringBuilder("\"");
         var backslashes = 0;
         foreach (var c in text)

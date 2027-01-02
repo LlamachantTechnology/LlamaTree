@@ -2107,6 +2107,48 @@ svg.sparkline circle { fill: var(--accent); }
 .chip.team-mark.asking { border-color: var(--asking); }
 .chip.team-mark { white-space: nowrap; }
 
+/* Engineering runs: the lead's mark, and the dialog where the person answers and decides. */
+button.chip.run-mark { font: inherit; font-size: inherit; cursor: pointer; color: inherit; background: none; }
+button.chip.run-mark:hover { background: var(--hover-strong); }
+.field textarea.run-checks { min-height: 56px; font-family: var(--mono, Consolas, monospace); }
+.run-board { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.run-status { display: flex; gap: 8px; align-items: baseline; }
+.run-goal { color: var(--text-dim); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 4.5em; overflow: auto; }
+.run-section { margin-top: 6px; font-weight: 600; }
+.run-task { display: flex; flex-direction: column; gap: 4px; padding: 7px 10px; border: 1px solid var(--border-soft); border-radius: 5px; }
+.run-task-head { display: flex; gap: 8px; align-items: baseline; }
+.run-kind { color: var(--text-faint); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; flex: none; }
+.run-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.run-task .help { color: var(--text-faint); overflow-wrap: anywhere; }
+.run-check-rows { display: flex; flex-direction: column; gap: 8px; margin: -4px 0 10px; }
+.run-check-row { border-left: 3px solid var(--border); padding: 2px 0 2px 10px; display: flex; flex-direction: column; gap: 4px; }
+.run-check-row.warn { border-left-color: var(--attention); }
+.run-check-row code { font-size: 12px; }
+.run-check-row .inline { flex-wrap: wrap; gap: 6px; }
+.run-check-row input[type=text] { flex: 1; min-width: 180px; }
+.run-check-row .btn { flex: none; }
+.run-suggest { border: 1px dashed var(--border); border-radius: 4px; padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; }
+.run-suggest code { overflow-wrap: anywhere; user-select: text; }
+.run-numbers { display: flex; flex-direction: column; gap: 2px; margin: -4px 0 10px; }
+.run-numbers .help.run-note { color: var(--text-dim); border-left: 2px solid var(--warn); padding-left: 6px; }
+.run-summary { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 9em; overflow: auto; user-select: text; }
+.run-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.run-accept { display: flex; flex-direction: column; gap: 6px; }
+.run-board textarea.run-box { width: 100%; min-height: 56px; resize: vertical; background: var(--chrome-2); color: var(--text); border: 1px solid var(--border); border-radius: 4px; font: inherit; padding: 6px; outline: none; user-select: text; }
+.run-board textarea.run-box:focus { border-color: var(--focus); }
+.run-board .inline { display: flex; gap: 6px; }
+.run-result { padding: 8px 10px; border: 1px solid var(--ok); border-radius: 5px; user-select: text; }
+.run-result.accepted { border-color: var(--warn); }
+.run-result.passed { border-color: var(--border); }
+.run-task .help.run-step.conflict, .run-task .help.run-step.failed { color: var(--text-dim); border-left: 2px solid var(--warn); padding-left: 6px; }
+.run-result code { overflow-wrap: anywhere; }
+.run-landing { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border, currentColor); }
+.run-output { margin: 0; padding: 8px; max-height: 50vh; overflow: auto; background: var(--chrome-2); border: 1px solid var(--border); border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; font-size: 12px; }
+.run-left { display: block; cursor: default; }
+.run-left input[type=checkbox] { margin-right: 6px; }
+.run-foot { display: flex; gap: 6px; justify-content: flex-end; width: 100%; }
+.run-foot .btn.danger { margin-right: auto; }
+
 /* ---------------------------------------------------------------- notices */
 /* A suggestion under the title bar: quiet, one line, closed with the ×. Its colour is the accent unless the notice
    names another (data-color) or brings a #rrggbb of its own (--notice, set on the element); the text stays the
@@ -2283,3 +2325,11 @@ textarea.key-text:focus { border-color: var(--focus); }
   font-size: 12px; white-space: nowrap; box-shadow: 0 4px 12px rgba(0, 0, 0, .3);
 }
 .mark-hint b { color: var(--text); margin-right: 6px; }
+.engineering-workflows { display: grid; gap: .6rem; min-width: 0; }
+.engineering-workflows details { min-width: 0; padding: .45rem .6rem; border: 1px solid currentColor; border-radius: .4rem; }
+.engineering-workflows summary { cursor: pointer; font-weight: 600; }
+.engineering-workflows label { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin-block: .45rem; }
+.engineering-workflows input[type="text"], .engineering-workflows textarea { min-width: 9rem; flex: 1; }
+.engineering-workflows .btn { margin: .25rem .25rem .25rem 0; }
+.engineering-workflows pre { max-height: 19rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.engineering-workflows :focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }

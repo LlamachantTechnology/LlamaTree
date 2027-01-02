@@ -894,9 +894,15 @@ public class TeamTests
         runner = NewRunner(new TeamStore(temp.File("teams.json")));
         await Make("review");
         var never = new TaskCompletionSource<string?>();
-        host.Answer = (_, _) => never.Task;
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Answer = (_, _) =>
+        {
+            asked.TrySetResult();
+            return never.Task;
+        };
         await runner.RunAsync("lead", "Add a retry", "Changed Sender.cs");
-        await Task.Delay(300);   // Codex is working
+        await asked.Task.WaitAsync(TimeSpan.FromSeconds(30));   // Codex is working: however long a busy machine takes to get there
+        await Task.Delay(300);
 
         var reopened = NewRunner(new TeamStore(temp.File("teams.json")));
         Assert.Contains("LlamaTree closed before it finished", reopened.Status("lead"));

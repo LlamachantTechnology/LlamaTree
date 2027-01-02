@@ -1,0 +1,19 @@
+{
+  "set": 1,
+  "fixtures": [
+    { "file": "app-spec.booking-overlap.json", "record": "appSpec", "fingerprint": "sha256:691010278d260f646cfd0b8b46a09127fead975b34231207b12d4111e32ee3ca" },
+    { "file": "app-spec.booking-overlap.pinned.json", "record": "appSpec", "fingerprint": "sha256:6dc992fa1c30c1e180d3013dcbc0c87ccaaa90230797561ec22bfcd9bd7ba378" },
+    { "file": "app-evidence.booking-overlap.failed.json", "record": "appEvidence", "fingerprint": "sha256:31c4ff64b6a0a6c98c9425c1c0c95c139a4ee1cf38bc358ff9336598df1b1059" },
+    { "file": "pr-link.confirmed.json", "record": "prLink", "fingerprint": "sha256:e6178b6059c4dcef8f6c98dd2ecb837f535f8dce45aad530980103de8354b0e7" },
+    { "file": "pr-link.pending.json", "record": "prLink", "fingerprint": "sha256:05b8b05409cffcdc3b812fee7e3e85b3626bd737150e25ccd13695b482e4caaa" },
+    { "file": "pr-snapshot.red.json", "record": "prSnapshot", "fingerprint": "sha256:2f08abe79441770ac5a7012b819d2e34868b94cfeea97d161d36a2e1aa297368" },
+    { "file": "repair-intent.reserved.json", "record": "repairIntent", "fingerprint": "sha256:2ac0e9d713c375f066c5c726d0ee4a2b7097ed64a420d0bb0484af3668a83cad" },
+    { "file": "action-intent.push.prepared.json", "record": "actionIntent", "fingerprint": "sha256:535b22e6a197d5a1f22f2d1d24d833d4c43611010821866841ad144ac8fc8bd4" },
+    { "file": "action-intent.create-draft.prepared.json", "record": "actionIntent", "fingerprint": "sha256:1d220766b6a57c00285b75d93bd34a20bd9d8c171f336ab7c6dbc7d245af203c" }
+  ],
+  "refused": [
+    { "file": "refused/app-spec.newer-version.json", "record": "appSpec", "problem": "newerVersion" },
+    { "file": "refused/app-spec.duplicate-property.json", "record": "appSpec", "problem": "duplicateProperty" },
+    { "file": "refused/app-spec.missing-value.json", "record": "appSpec", "problem": "missingValue" }
+  ]
+}

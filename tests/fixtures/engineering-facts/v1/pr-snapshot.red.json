@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "link": "sha256:e6178b6059c4dcef8f6c98dd2ecb837f535f8dce45aad530980103de8354b0e7",
+  "head": "7c1e9a4b5d2f8061a3c4e5f60718293a4b5c6d7e",
+  "base": "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+  "merge": { "commit": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432", "parents": ["0a1b2c3d4e5f60718293a4b5c6d7e8f901234567", "7c1e9a4b5d2f8061a3c4e5f60718293a4b5c6d7e"] },
+  "lifecycle": "open",
+  "draft": false,
+  "sources": [
+    { "source": "pull", "state": "complete", "reason": null, "why": null },
+    { "source": "checks", "state": "complete", "reason": null, "why": null },
+    { "source": "statuses", "state": "complete", "reason": null, "why": null },
+    { "source": "actions", "state": "complete", "reason": null, "why": null },
+    { "source": "reviews", "state": "complete", "reason": null, "why": null },
+    { "source": "reviewComments", "state": "complete", "reason": null, "why": null },
+    { "source": "conversation", "state": "complete", "reason": null, "why": null },
+    { "source": "threads", "state": "truncated", "reason": "pageLimit", "why": "The first 100 threads were read, and there are more." },
+    { "source": "policy", "state": "denied", "reason": "http403", "why": "Branch protection can't be read with this access." }
+  ],
+  "approvals": [
+    { "reviewId": "PRR_1", "authorId": "U_1", "state": "changesRequested", "commit": "7c1e9a4b5d2f8061a3c4e5f60718293a4b5c6d7e" }
+  ],
+  "checks": [
+    { "source": "checkRun", "id": "101", "producer": "github-actions", "name": "test (windows)", "commit": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432", "status": "completed", "conclusion": "success", "runId": "9001", "attempt": 1 },
+    { "source": "checkRun", "id": "102", "producer": "github-actions", "name": "test (linux)", "commit": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432", "status": "completed", "conclusion": "success", "runId": "9001", "attempt": 1 },
+    { "source": "checkRun", "id": "103", "producer": "github-actions", "name": "test (macos-intel)", "commit": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432", "status": "completed", "conclusion": "failure", "runId": "9001", "attempt": 1 },
+    { "source": "checkRun", "id": "104", "producer": "github-actions", "name": "test (macos-arm)", "commit": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432", "status": "completed", "conclusion": "failure", "runId": "9001", "attempt": 1 },
+    { "source": "checkRun", "id": "105", "producer": "github-actions", "name": "test (macos-arm)", "commit": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432", "status": "inProgress", "conclusion": null, "runId": "9001", "attempt": 2 },
+    { "source": "commitStatus", "id": "501", "producer": "third-party-ci", "name": "test", "commit": "7c1e9a4b5d2f8061a3c4e5f60718293a4b5c6d7e", "status": "completed", "conclusion": "success", "runId": null, "attempt": null }
+  ],
+  "attempts": [
+    { "runId": "9001", "attempt": 1, "workflow": "build", "event": "pull_request", "commit": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432", "status": "completed", "conclusion": "failure" },
+    { "runId": "9001", "attempt": 2, "workflow": "build", "event": "pull_request", "commit": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432", "status": "inProgress", "conclusion": null }
+  ],
+  "threads": [
+    { "id": "PRRT_1", "version": "sha256:f5e4d3c2b1a0f9e8d7c6b5a493827160f5e4d3c2b1a0f9e8d7c6b5a493827160", "resolved": false, "outdated": false },
+    { "id": "PRRT_2", "version": "sha256:827160f5e4d3c2b1a0f9e8d7c6b5a493827160f5e4d3c2b1a0f9e8d7c6b5a493", "resolved": null, "outdated": null }
+  ],
+  "completeness": "incomplete",
+  "projectList": null,
+  "sequence": 7,
+  "fetchedAt": "2030-01-15T08:05:00.0000000Z",
+  "fingerprint": "sha256:2f08abe79441770ac5a7012b819d2e34868b94cfeea97d161d36a2e1aa297368"
+}

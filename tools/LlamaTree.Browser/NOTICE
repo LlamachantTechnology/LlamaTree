@@ -1,0 +1,13 @@
+LlamaTree optional browser helper
+
+Microsoft.Playwright for .NET 1.58.0
+Copyright Microsoft Corporation
+https://github.com/microsoft/playwright-dotnet
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The Playwright distribution includes its driver and Node runtime. Keep its
+licenses and third-party notices with the driver when packaging it.
+
+Chromium is provisioned separately. Its license, third-party notices and
+credits stay with the browser distribution. No browser binary is bundled
+in the LlamaTree desktop package.

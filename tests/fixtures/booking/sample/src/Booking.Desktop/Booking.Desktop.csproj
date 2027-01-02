@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    A Windows program (Windows Forms). On Windows it is compiled; on macOS and Linux a build of this project compiles
+    none of it and says so, so that building everything here still works there. BookingDesktop=false builds it that
+    way on Windows too.
+  -->
+  <PropertyGroup>
+    <BookingDesktop Condition="'$(BookingDesktop)' == '' and $([MSBuild]::IsOSPlatform('Windows'))">true</BookingDesktop>
+    <RollForward>Major</RollForward>
+    <RootNamespace>BookingSample</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(BookingDesktop)' == 'true'">
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(BookingDesktop)' != 'true'">
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(BookingDesktop)' == 'true'">
+    <ProjectReference Include="..\Booking.Core\Booking.Core.csproj" />
+  </ItemGroup>
+
+  <Target Name="BookingDesktopLeftOut" BeforeTargets="CoreCompile" Condition="'$(BookingDesktop)' != 'true'">
+    <Message Importance="high" Text="Booking.Desktop is a Windows program: none of it is compiled here." />
+  </Target>
+
+</Project>

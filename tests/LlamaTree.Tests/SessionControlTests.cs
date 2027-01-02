@@ -8,8 +8,19 @@ namespace LlamaTree.Tests;
 /// <summary>Sessions starting and driving other sessions, and what the person allows of it.</summary>
 public class SessionControlTests
 {
-    private sealed class FakeHost : IControlHost
+    private sealed class FakeHost : IControlHost, IBindingHost
     {
+        /// <summary>For a session started for a task: the task, and whether the session was in the list yet when its id was told.</summary>
+        public readonly List<(SessionWork Work, string Id, bool ThereAlready)> Bound = [];
+
+        public async Task<string> StartBoundAsync(string parent, string name, string directory, string prompt, string within, string command, SessionWork work, Func<string, Task> bound)
+        {
+            var id = "c" + (List.Count + 1);
+            await bound(id);
+            Bound.Add((work, id, List.Any(s => s.Id == id)));
+            return await StartAsync(parent, name, directory, prompt, within, command: command);
+        }
+
         public readonly List<ControlSession> List = [];
         public readonly List<(string Id, string Text)> Typed = [];
         public readonly List<(string Id, string Keys)> Keys = [];
@@ -90,6 +101,34 @@ public class SessionControlTests
     private readonly ControlPolicy policy = new(null);
     private bool paused;
     private readonly SessionControl control;
+
+    [Fact]
+    public async Task A_session_started_for_a_task_is_made_known_as_the_tasks_before_it_exists_and_isnt_started_when_that_fails()
+    {
+        var work = new SessionWork("run1", "attempt1");
+        var told = new List<string>();
+
+        var (id, dir) = await control.StartMemberAsync("a", "Writer", "codex", "Do the task.", directory: @"D:\repo", work: work, bound: s => { told.Add(s); return Task.CompletedTask; });
+
+        Assert.Equal([id], told);
+        Assert.Equal((work, id, false), Assert.Single(host.Bound));   // told first, started after
+        Assert.Contains(host.List, s => s.Id == id && s.StartedBy == "a");
+        Assert.Equal(@"D:\repo", dir);
+
+        // Whoever keeps the task can't note it: no session.
+        var before = host.List.Count;
+        var ex = await Assert.ThrowsAsync<ControlException>(() => control.StartMemberAsync("a", "Writer", "codex", "Do the task.", directory: @"D:\repo", work: work,
+            bound: _ => throw new ControlException("The run was stopped.")));
+        Assert.Equal("The run was stopped.", ex.Message);
+        Assert.Equal(before, host.List.Count);
+
+        // The person's rule against this session starting sessions holds for a run's workers as for a workflow's.
+        policy.Set(ControlAbility.Spawn, "a", RelayDecision.Deny);
+        await Assert.ThrowsAsync<ControlException>(() => control.StartMemberAsync("a", "Writer", "codex", "Do the task.", directory: @"D:\repo", work: work, bound: _ => Task.CompletedTask));
+        Assert.Equal(before, host.List.Count);
+        // A task and nobody to tell, or the other way round, is a mistake in the caller.
+        await Assert.ThrowsAsync<ArgumentException>(() => control.StartMemberAsync("a", "Writer", "codex", "Do the task.", work: work));
+    }
 
     public SessionControlTests()
     {

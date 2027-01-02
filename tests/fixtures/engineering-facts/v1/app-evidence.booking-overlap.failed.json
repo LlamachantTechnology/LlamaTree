@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "evidenceId": "app-evidence-1",
+  "run": "run1",
+  "task": "t3",
+  "attempt": "a5",
+  "invocation": "invocation-1",
+  "purpose": "candidate",
+  "commit": "5e4d3c2b1a0f9e8d7c6b5a493827160f5e4d3c2b",
+  "tree": "3d2c1b0a9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+  "base": "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+  "target": null,
+  "landingId": null,
+  "scenario": "booking.overlap",
+  "scenarioVersion": 1,
+  "spec": "sha256:6dc992fa1c30c1e180d3013dcbc0c87ccaaa90230797561ec22bfcd9bd7ba378",
+  "environment": "sha256:6d1f0c2b9a8e7d6c5b4a39281706f5e4d3c2b1a0f9e8d7c6b5a493827160f5e4",
+  "profile": "booking-api-v1",
+  "profileVersion": 1,
+  "driver": "http",
+  "driverVersion": 1,
+  "observed": {
+    "process": "sha256:2b1a0f9e8d7c6b5a493827160f5e4d3c2b1a0f9e8d7c6b5a493827160f5e4d3c",
+    "build": "sha256:a493827160f5e4d3c2b1a0f9e8d7c6b5a493827160f5e4d3c2b1a0f9e8d7c6b5"
+  },
+  "assertions": [
+    { "step": "contained", "id": "status", "ordinal": 1, "outcome": "failed", "expected": 409, "actual": 201 },
+    { "step": "contained", "id": "json.code", "ordinal": 2, "outcome": "failed", "expected": "overlap", "actual": null },
+    { "step": "unchanged", "id": "status", "ordinal": 3, "outcome": "held", "expected": 200, "actual": 200 },
+    { "step": "unchanged", "id": "json.count", "ordinal": 4, "outcome": "failed", "expected": 1, "actual": 2 }
+  ],
+  "completion": "complete",
+  "cleanup": "complete",
+  "artifacts": [
+    { "id": "artifact-1", "digest": "sha256:c6b5a493827160f5e4d3c2b1a0f9e8d7c6b5a493827160f5e4d3c2b1a0f9e8d7" }
+  ],
+  "observedAt": "2030-01-15T08:00:00.0000000Z"
+}

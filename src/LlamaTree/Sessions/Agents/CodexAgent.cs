@@ -54,6 +54,61 @@ internal sealed class CodexAgent : AgentProfile
 
     public override IConversationStore Conversations { get; } = new CodexConversationStore();
 
+    /// <summary>
+    /// Codex's read-only sandbox (checked with codex-cli 0.179.0 on Windows: a command that writes a file is refused, and
+    /// Codex then asks for approval to run it outside the sandbox, which the person answers in its session). A command
+    /// that sets its own sandbox or approvals, or a profile that may, is left alone.
+    /// </summary>
+    public override string? ReadOnlyCommand(string command)
+    {
+        var parsed = ParsedCommand.Parse(Command, command);
+        return parsed.Subcommand != null || parsed.Has(Guard.Names.Concat(Guard.Undo)) || SetsItInConfig(command) ? null
+            : command.Trim() + " --sandbox read-only";
+    }
+
+    /// <summary>
+    /// Codex's options as its own help lists them (codex-cli 0.179.0). A session opened elsewhere (--cloud, --remote) is in
+    /// none of the lists: the sandbox asked for here says nothing of there. And a setting given with -c that names the
+    /// sandbox, the approvals, the permissions or a profile sets the same thing another way.
+    /// </summary>
+    public override GuardOptions Guard { get; } = new(
+        Names: ["-s", "--sandbox"],
+        Undo: ["-p", "--profile", "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox"],
+        Flags: ["--strict-config", "--oss", "--dangerously-bypass-hook-trust", "--worktree", "--search", "--no-alt-screen", "--no-daemon"],
+        Valued: ["-c", "--config", "--enable", "--disable", "--remote-auth-token-env", "--env", "-m", "--model", "--local-provider", "-C", "--cd", "--add-dir", "-a", "--ask-for-approval"],
+        Several: ["-i", "--image"],
+        Optional: [],
+        UndoneBy: (option, value) => option is "-c" or "--config" && SetsSandbox(value));
+
+    private static bool SetsSandbox(string setting) =>
+        new[] { "sandbox", "approval", "permission", "default_permissions", "profile" }.Any(key => setting.TrimStart('"', '\'', ' ').StartsWith(key, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Whether <paramref name="command"/> gives such a setting with -c or --config (as "-c key=value" or "--config=key=value").</summary>
+    private static bool SetsItInConfig(string command)
+    {
+        var tokens = ParsedCommand.Split(command);
+        return tokens.Where((t, i) => (t is "-c" or "--config" && i + 1 < tokens.Length && SetsSandbox(tokens[i + 1])) || (t.StartsWith("-c=", StringComparison.Ordinal) && SetsSandbox(t[3..])) || (t.StartsWith("--config=", StringComparison.Ordinal) && SetsSandbox(t[9..]))).Any();
+    }
+
+    public override string ReadOnlyWords => "it runs in its read-only sandbox, and asks you in its own session before anything that writes";
+
+    public override string? ReadOnlyWhyNot(string command)
+    {
+        if (ReadOnlyCommand(command) != null) return null;
+        return ParsedCommand.Parse(Command, command).Subcommand != null ? "this command runs a Codex subcommand, which LlamaTree doesn't add a sandbox to"
+            : "this command sets Codex's sandbox, approvals or profile itself, so LlamaTree doesn't add --sandbox read-only and can't say what they come to";
+    }
+
+    /// <summary>A command that itself asks for the read-only sandbox isn't one for someone who writes.</summary>
+    public override string? CannotEditWhy(string command)
+    {
+        var tokens = ParsedCommand.Parse(Command, command).Tokens;
+        for (var i = 1; i < tokens.Count; i++)
+            if (tokens[i].Equals("--sandbox=read-only", StringComparison.OrdinalIgnoreCase) || (tokens[i] is "-s" or "--sandbox" && i + 1 < tokens.Count && tokens[i + 1].Equals("read-only", StringComparison.OrdinalIgnoreCase)))
+                return "this command starts Codex in its read-only sandbox";
+        return null;
+    }
+
     public override string CompactCommand => "/compact";
 
     /// <summary>

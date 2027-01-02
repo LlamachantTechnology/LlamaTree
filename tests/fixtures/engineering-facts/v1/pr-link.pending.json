@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "host": "github.com",
+  "baseRepositoryId": "R_kgDOExample1",
+  "headRepositoryId": "R_kgDOExample1",
+  "baseRef": "refs/heads/main",
+  "headRef": "refs/heads/booking-overlap",
+  "localRepository": "repo-identity-1",
+  "run": "run1",
+  "number": null,
+  "nodeId": null,
+  "pendingOperation": "operation-2"
+}

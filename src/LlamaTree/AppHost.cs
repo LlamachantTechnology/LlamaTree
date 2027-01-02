@@ -33,6 +33,8 @@ internal sealed partial class AppHost
     private readonly Dictionary<string, OutputTail> tails = [];
     /// <summary>Sessions to redraw at their next resize: a window has just attached, and its terminals start empty.</summary>
     private readonly HashSet<string> repaint = [];
+    /// <summary>Sessions that wrote something while no window was open (under <see cref="pendingOutput"/>'s lock): one that has ended since is still shown what it wrote.</summary>
+    private readonly HashSet<string> unseen = [];
     private readonly System.Threading.Timer flushTimer;
     private int flushQueued;
     private volatile bool webReady;   // read by sessions' output threads too
@@ -405,7 +407,7 @@ internal sealed partial class AppHost
     /// panel server's threads (a session here) or the app thread (a session on a server, see AppHost.Servers), and
     /// everything is done on the app thread.
     /// </summary>
-    private sealed class ControlHost(AppHost app) : IControlHost
+    private sealed class ControlHost(AppHost app) : IControlHost, IBindingHost
     {
         private T OnUi<T>(Func<T> f)
         {
@@ -434,8 +436,16 @@ internal sealed partial class AppHost
         /// <summary>The starter's own agent and options, never a command of the agent's choosing, in a conversation of its own.</summary>
         private static string CommandLike(string command) => TerminalSession.StripContinue(TerminalSession.TakeConversation(command).Command);
 
-        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null, string? command = null) => OnUiAsync(async () =>
+        public Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation = null, string? command = null) =>
+            StartAsync(parent, name, directory, prompt, within, conversation, command, null, null);
+
+        public Task<string> StartBoundAsync(string parent, string name, string directory, string prompt, string within, string command, SessionWork work, Func<string, Task> bound) =>
+            StartAsync(parent, name, directory, prompt, within, null, command, work, bound);
+
+        private Task<string> StartAsync(string parent, string name, string directory, string prompt, string? within, string? conversation, string? command,
+            SessionWork? work, Func<string, Task>? bound) => OnUiAsync(async () =>
         {
+            if (work != null && app.serverSessions.ContainsKey(parent)) throw new ControlException("Engineering runs aren't available yet for a session on a server: open the lead on this computer.");
             if (app.serverSessions.TryGetValue(parent, out var sp))
             {
                 if (command != null) throw new ControlException("Collaborators aren't available yet for a session on a server: open the lead on this computer.");
@@ -491,6 +501,13 @@ internal sealed partial class AppHost
                 info.Conversation = conversation;
             }
             else if (TerminalSession.NeedsOwnConversation(info)) info.Conversation = Guid.NewGuid().ToString();
+            if (work != null)
+            {
+                // The task is told which session is its own before there is a session: one that can't be noted isn't started.
+                (info.Run, info.Attempt) = (work.Run, work.Attempt);
+                await bound!(info.Id);
+                if (!app.sessions.ContainsKey(parent)) throw new ControlException("That session isn't in LlamaTree any more.");
+            }
             var session = app.AddSessionRuntime(info);
             if (conversation == null) session.FirstPromptOnce = prompt;
             else if (prompt.Length > 0) session.ResumePrompt = prompt;
@@ -498,6 +515,7 @@ internal sealed partial class AppHost
             app.SaveSessions();
             app.Post(app.SessionList());
             app.Post(new { type = "control.start", id = info.Id });   // the page starts it, at its tile's size
+            if (work != null && !app.webReady) app.StartWithoutWindow(session);   // a run's worker, and no window to start it
             return info.Id;
         });
 
@@ -770,6 +788,9 @@ internal sealed partial class AppHost
         // plugins.list, and until then are allowed nothing (PluginGrants.State).
         grants.Reconcile(PluginCatalog.Load(PluginFolder).Plugins);
         relay.Gate = grants.RelayGate;
+        // What an engineering run keeps apart stays apart whichever way a message is sent, and for one that waited
+        // for your answer too. The runs are read when a message is sent: they are opened below.
+        relay.Refusal = (from, to) => engineering?.Contact(from.Id, to.Id);
         relay.SetPeers(RelayPeers());
         // Answers about plugins change which plugins take part in messages, so the peers are read again too.
         grants.Changed += () => RunOnUi(() => { relay.SetPeers(RelayPeers()); Post(GrantsMessage()); });
@@ -784,7 +805,8 @@ internal sealed partial class AppHost
         Driving.Changed += () => RunOnUi(() => Post(new { type = "control", state = ControlState() }));
         Driving.Policy.Changed += () => RunOnUi(() => Post(new { type = "control", state = ControlState() }));
         teams = StartTeams();
-        mcp = new PanelMcp(panelStore, relay, Driving, teams, ShowWorkflowDraft);
+        engineering = StartEngineering(teams);   // its runs are read and held before any agent's call is taken
+        mcp = new PanelMcp(panelStore, relay, Driving, teams, ShowWorkflowDraft, engineering);
         // A first prompt that couldn't go on the command line is typed once Claude is up (it connects as it starts).
         mcp.Initialized += id => RunOnUi(async () =>
         {
@@ -846,10 +868,34 @@ internal sealed partial class AppHost
             throw new InvalidOperationException($"“{s.Info.Name}” is moving to another folder. Start it again once the move has finished.");
         var i = s.Info;
         var before = (i.AgentName, i.AgentNameOf, i.RenamedTo, i.RenamedConversation);
-        try { s.Start(Int(msg, "cols"), Int(msg, "rows"), OptStr(msg, "theme"), PanelLinkFor(s)); }
+        StartAndTell(
+            () => s.Start(Int(msg, "cols"), Int(msg, "rows"), OptStr(msg, "theme"), PanelLinkFor(s)),
+            // Every process of a session is started here. A run whose reviewer this is counts on what it is started
+            // with, each time: told now, so a start without its guard is known of even if the next one has it again.
+            // Whatever session it is: the runs know which sessions have a go of theirs under way.
+            () => { if (engineering is { } runs) _ = runs.StartedAsync(s.Id, WorkerSessions.Of(s)); },
+            () => { if (before != (i.AgentName, i.AgentNameOf, i.RenamedTo, i.RenamedConversation) && sessions.ContainsKey(s.Id)) SaveSessions(); });
+    }
+
+    /// <summary>
+    /// The order a session's process is started in: <paramref name="start"/>; then, only when that didn't throw (the
+    /// process is running), <paramref name="started"/>, which tells whoever counts on what the session was started
+    /// with; then <paramref name="keep"/>, which saves what the start noted and is done whether or not it started.
+    /// Telling comes first and nothing stands between it and the start, so a save that throws (a full disk) can't leave
+    /// a process running that nobody was told of; and keeping is done though telling throws.
+    /// </summary>
+    internal static void StartAndTell(Action start, Action started, Action keep)
+    {
+        var running = false;
+        try
+        {
+            start();
+            running = true;
+        }
         finally
         {
-            if (before != (i.AgentName, i.AgentNameOf, i.RenamedTo, i.RenamedConversation) && sessions.ContainsKey(s.Id)) SaveSessions();
+            try { if (running) started(); }
+            finally { keep(); }
         }
     }
 
@@ -934,6 +980,7 @@ internal sealed partial class AppHost
         webReady = false;
         lock (pendingOutput) pendingOutput.Clear();
         uploads.AbandonAll();
+        WindowGoneForWorkers();
     }
 
     /// <summary>The app is ending: stop the sessions, each noting the conversation it's in so it reopens there. Once only.</summary>
@@ -991,7 +1038,11 @@ internal sealed partial class AppHost
             tail.Append(text);
             lock (pendingOutput)
             {
-                if (!webReady) return;   // no page to send it to: the tail keeps it for the next window
+                if (!webReady)
+                {
+                    unseen.Add(session.Id);   // no page to send it to: the tail keeps it for the next window
+                    return;
+                }
                 if (!pendingOutput.TryGetValue(session.Id, out var sb)) pendingOutput[session.Id] = sb = new StringBuilder();
                 sb.Append(text);
             }
@@ -1325,11 +1376,23 @@ internal sealed partial class AppHost
                     if (tails[s.Id].ToString() is { Length: > 0 } shown) Post(new { type = "replay", id = s.Id, data = shown });
                     repaint.Add(s.Id);
                 }
+                // One that ran and ended with nobody watching: what it wrote last, and that it has ended.
+                List<string> ended;
+                lock (pendingOutput)
+                {
+                    ended = [.. unseen.Where(id => sessions.TryGetValue(id, out var s) && !s.IsRunning)];
+                    unseen.Clear();
+                }
+                foreach (var id in ended)
+                    if (tails[id].ToString() is { Length: > 0 } wrote)
+                        Post(new { type = "replay", id, data = wrote + "\u001b[0m\u001b[999;1H\r\n\u001b[90m[It ran and ended while no window was open: this is the last of what it wrote. Press Enter to start it again]\u001b[0m\r\n" });
                 webReady = true;   // after the replay, so live output follows it
                 ServersPageReady();
                 Post(PanelsMessage());
                 Post(TeamsMessage());
                 Post(WorkflowsMessage());
+                Post(EngineeringMessage());
+                StartHeldForWindow();
                 if (newConversations.Count > 0)
                 {
                     Post(new { type = "newConversations", ids = newConversations });
@@ -1349,6 +1412,8 @@ internal sealed partial class AppHost
             {
                 var s = Get(msg);
                 if (!await AgentReady(s)) return new { prompted = false };
+                if (s.IsRunning) return new { prompted = false };   // started meanwhile with no window open
+                NoLongerHeld(s.Id);
                 tails[s.Id].Clear();
                 var prompted = s.FirstPromptOnce != null;   // starts on a prompt: its first output is work, not start-up
                 try { StartProcess(s, msg); }
@@ -1914,6 +1979,13 @@ internal sealed partial class AppHost
             case "team.stop":
                 StopWorkflow(Str(msg, "id"));
                 return null;
+            case "engineering.options" or "engineering.options.save" or "engineering.pr.link" or "engineering.pr.refresh"
+                or "engineering.pr.checkRepair" or "engineering.pr.assessRepair"
+                or "engineering.pr.plan" or "engineering.pr.confirm" or "engineering.pr.pause" or "engineering.pr.resume"
+                or "engineering.pr.stop" or "engineering.pr.revoke" or "engineering.pr.inspect" or "engineering.pr.recover"
+                or "engineering.app.preview" or "engineering.app.save" or "engineering.app.inspect" or "engineering.app.artifact":
+            case "engineering.start" or "engineering.acceptance" or "engineering.reviewLanding" or "engineering.decide" or "engineering.read" or "engineering.cleanup" or "engineering.land" or "engineering.target" or "engineering.copyTake" or "engineering.attend" or "engineering.recover" or "engineering.record" or "engineering.checks" or "engineering.profile":
+                return await EngineeringRequestAsync(type, msg);
             case "agents.installed":
                 // The agents a session here could start (their program is on the sessions' PATH), for the welcome screen.
                 return await Task.Run(() => Agents.All.Where(HeadlessAgent.CanStart).Select(a => a.Id).ToList());

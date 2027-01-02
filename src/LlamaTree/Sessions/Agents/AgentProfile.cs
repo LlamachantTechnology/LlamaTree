@@ -93,6 +93,38 @@ internal abstract class AgentProfile
     /// </summary>
     public virtual Task Follow(AgentServer server, Func<bool> running, Action<string> report) => Task.CompletedTask;
 
+    // ---------------------------------------------------------------- a session that only reads
+
+    /// <summary>
+    /// <paramref name="command"/> with the agent's own options that keep an interactive session from changing files
+    /// (a team's reviewer or planner, whose parts only read), or null when the agent has none the app has seen work, or
+    /// the command already sets them its own way. What that amounts to differs: see <see cref="ReadOnlyWords"/>.
+    /// </summary>
+    public virtual string? ReadOnlyCommand(string command) => null;
+
+    /// <summary>
+    /// How this agent's own command line is read to tell whether a session was started with what <see cref="ReadOnlyCommand"/>
+    /// adds (<see cref="GuardOptions"/>); null when it has no such guard. The one list of what sets the same thing
+    /// another way: <see cref="ReadOnlyCommand"/> leaves such a command alone, and a session started with one isn't counted as guarded.
+    /// </summary>
+    public virtual GuardOptions? Guard => null;
+
+    /// <summary>What <see cref="ReadOnlyCommand"/> does, for the person and the session itself: "its file-editing tools are off".</summary>
+    public virtual string ReadOnlyWords => "";
+
+    /// <summary>
+    /// Why <see cref="ReadOnlyCommand"/> gives nothing for <paramref name="command"/>, in words for the person; null when it
+    /// gives one. It describes what a start could be held to, and changes nothing about how anything is started.
+    /// </summary>
+    public virtual string? ReadOnlyWhyNot(string command) =>
+        ReadOnlyCommand(command) != null ? null : $"LlamaTree has seen no way of starting {Name} so that it can't change files";
+
+    /// <summary>
+    /// Why a session started with <paramref name="command"/> can't change files, when the command itself says so (a
+    /// read-only sandbox, a mode that only plans); null when nothing in it does, which is all the app can tell.
+    /// </summary>
+    public virtual string? CannotEditWhy(string command) => null;
+
     // ---------------------------------------------------------------- one-off prompts
 
     /// <summary>
@@ -245,3 +277,20 @@ internal static class Agents
         return All.FirstOrDefault(a => a.Programs.Contains(program, StringComparer.OrdinalIgnoreCase));
     }
 }
+
+/// <summary>
+/// An agent's options, as far as telling whether its read-only guard is on a command line needs them: read as the
+/// agent's own program reads them, and no further. An option in none of these lists is one LlamaTree doesn't know:
+/// it may take what follows as its value, or undo the guard, so a command that has one isn't counted as carrying it.
+/// Names are compared to the letter, as the programs do.
+/// </summary>
+/// <param name="Names">The guard's option under each of its names (--sandbox, -s): any of them a second time is a second saying of it.</param>
+/// <param name="Undo">Options that set the same thing another way, or may (a profile, a bypass).</param>
+/// <param name="Flags">Options that take no value.</param>
+/// <param name="Valued">Options that take the next argument as their value, whatever it is.</param>
+/// <param name="Several">Options that take one value or more, up to the next option.</param>
+/// <param name="Optional">Options that take the next argument as their value when it isn't an option.</param>
+/// <param name="GuardTakesSeveral">Whether the guard's own option takes more values than the one asked, up to the next option.</param>
+/// <param name="UndoneBy">For an option with a value: whether that value sets the same thing another way (codex -c sandbox_mode=…).</param>
+internal sealed record GuardOptions(IReadOnlyList<string> Names, IReadOnlyList<string> Undo, IReadOnlyList<string> Flags, IReadOnlyList<string> Valued,
+    IReadOnlyList<string> Several, IReadOnlyList<string> Optional, bool GuardTakesSeveral = false, Func<string, string, bool>? UndoneBy = null);

@@ -67,6 +67,9 @@ internal sealed class SessionInfo
     /// Terminal.ConfinedFolder); null for any other session.
     /// </summary>
     public string? Within { get; set; }
+    /// <summary>For a session started for a task of an engineering run: the run and the attempt at the task. Null for any other.</summary>
+    public string? Run { get; set; }
+    public string? Attempt { get; set; }
     /// <summary>
     /// Set while the session is borrowed: a stopped session another session's agent started again (start_session with
     /// the conversation it holds) without having started it in the first place, such as a tab of your own. Until it

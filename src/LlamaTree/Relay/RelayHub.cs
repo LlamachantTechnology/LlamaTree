@@ -148,6 +148,27 @@ internal sealed class RelayHub
     /// </summary>
     public Func<RelayPeer, RelayPeer, bool, RelayDecision?>? Gate { get; set; }
 
+    /// <summary>
+    /// Why a message from one session to another isn't carried now whatever the rules and your answers say (an
+    /// engineering run keeps two reviewers of one candidate apart), in words for the sender; null when nothing is
+    /// against it. Asked when a message is sent and again when one that waited is delivered, so what was allowed when
+    /// it was sent and isn't any more doesn't arrive. It refuses even a reply. Called under the relay's lock: it must
+    /// not call the relay.
+    /// </summary>
+    public Func<RelayPeer, RelayPeer, string?>? Refusal { get; set; }
+
+    /// <summary>
+    /// Whether a message from <paramref name="from"/> to <paramref name="to"/> is refused before the rules are looked
+    /// at: by <see cref="Refusal"/>, or by <see cref="Gate"/> saying Deny. The same for a message sent now and for one
+    /// that waited and is about to be delivered. Under the gate.
+    /// </summary>
+    private bool Forbidden(RelayPeer from, RelayPeer to, bool isReply, out RelayDecision? gated, out string? why)
+    {
+        why = Refusal?.Invoke(from, to);
+        gated = why != null ? RelayDecision.Deny : Gate?.Invoke(from, to, isReply);
+        return gated == RelayDecision.Deny;
+    }
+
     /// <summary>A pair of sessions has a first message waiting for your answer.</summary>
     public event Action<RelayAsk>? Asked;
 
@@ -208,8 +229,12 @@ internal sealed class RelayHub
         {
             var me = peers.GetValueOrDefault(from);
             return peers.Values.Where(p => p.Id != from)
-                .Select(p => (p, policy.Paused ? RelayDecision.Deny
-                    : (me != null ? Gate?.Invoke(me, p, false) : null) ?? policy.Decide(from, p.Id, SameProject(me, p)).Decision)).ToList();
+                .Select(p =>
+                {
+                    RelayDecision? gated = null;
+                    return (p, policy.Paused || (me != null && Forbidden(me, p, false, out gated, out _)) ? RelayDecision.Deny
+                        : gated ?? policy.Decide(from, p.Id, SameProject(me, p)).Decision);
+                }).ToList();
         }
     }
 
@@ -227,6 +252,7 @@ internal sealed class RelayHub
         var target = Find(to);
         RelayAsk? ask = null;
         SendResult result;
+        string? why;
         lock (gate)
         {
             var me = peers.GetValueOrDefault(from) ?? throw new RelayException("This session isn't known to LlamaTree.");
@@ -244,8 +270,7 @@ internal sealed class RelayHub
             var id = Guid.NewGuid().ToString("N")[..12];
             var message = new RelayMessage(id, from, target.Id, text, t, parent?.Id, parent?.Thread ?? id, (parent?.Turn ?? 0) + 1);
             var isReply = parent != null && t - parent.Sent < ReplyWindow;
-            var gated = Gate?.Invoke(me, target, isReply);
-            var decision = gated == RelayDecision.Deny ? RelayDecision.Deny : isReply ? RelayDecision.Allow : gated ?? policy.Decide(from, target.Id, SameProject(me, target)).Decision;
+            var decision = Forbidden(me, target, isReply, out var gated, out why) ? RelayDecision.Deny : isReply ? RelayDecision.Allow : gated ?? policy.Decide(from, target.Id, SameProject(me, target)).Decision;
             switch (decision)
             {
                 case RelayDecision.Deny:
@@ -272,6 +297,7 @@ internal sealed class RelayHub
         if (result.Outcome == SendOutcome.Delivered) Delivered?.Invoke(result.Message!);
         if (ask != null) Asked?.Invoke(ask);
         Changed?.Invoke();
+        if (why != null) throw new RelayException(why);   // refused and logged as any other, and the sender is told why
         return result;
     }
 
@@ -353,7 +379,11 @@ internal sealed class RelayHub
         Changed?.Invoke();
     }
 
-    /// <summary>The rules changed: waiting messages now allowed are delivered, and refused ones dropped.</summary>
+    /// <summary>
+    /// The rules changed: waiting messages now allowed are delivered, and refused ones dropped. Each pair is judged as a
+    /// message sent now would be (<see cref="Forbidden"/>, then the rules): one that waited while it was allowed and
+    /// isn't any more is refused, not delivered.
+    /// </summary>
     private void Recheck()
     {
         var out_ = new List<RelayMessage>();
@@ -363,7 +393,9 @@ internal sealed class RelayHub
             foreach (var (key, list) in waiting.ToList())
             {
                 if (!peers.TryGetValue(key.From, out var a) || !peers.TryGetValue(key.To, out var b)) continue;
-                var d = policy.Paused ? RelayDecision.Ask : policy.Decide(key.From, key.To, SameProject(a, b)).Decision;
+                var d = policy.Paused ? RelayDecision.Ask
+                    : Forbidden(a, b, false, out var gated, out _) ? RelayDecision.Deny
+                    : gated ?? policy.Decide(key.From, key.To, SameProject(a, b)).Decision;
                 if (d == RelayDecision.Ask) continue;
                 waiting.Remove(key);
                 changed = true;
@@ -382,7 +414,8 @@ internal sealed class RelayHub
 
     /// <summary>
     /// Your answer to what waits from one session to another without a rule: delivered this once (<paramref name="deliver"/>),
-    /// or dropped ("Not now"). The next message asks again.
+    /// or dropped ("Not now"). The next message asks again. Your answer stands in for a rule and for nothing else: what
+    /// a message sent now would be refused for before the rules are looked at (<see cref="Forbidden"/>) is refused here too.
     /// </summary>
     public void AnswerOnce(string from, string to, bool deliver)
     {
@@ -391,9 +424,11 @@ internal sealed class RelayHub
         lock (gate)
         {
             if (!waiting.Remove((from, to), out list)) return;
+            var forbidden = deliver && peers.TryGetValue(from, out var a) && peers.TryGetValue(to, out var b) && Forbidden(a, b, false, out _, out _);
             foreach (var m in list)
             {
                 if (!deliver) { SetStatus(m, RelayStatus.Dropped); continue; }
+                if (forbidden) { SetStatus(m, RelayStatus.Refused); continue; }
                 var sent = m with { Sent = now() };
                 Deliver(sent);
                 out_.Add(sent);

@@ -89,6 +89,12 @@ internal sealed partial class TerminalSession : IDisposable
     /// </summary>
     public bool SendPromptOnce { get; set; }
 
+    /// <summary>
+    /// The session's command as it was when the current process (or the last one) was started: the command can be
+    /// edited while the process runs, and this is what the process has. Null before the first start.
+    /// </summary>
+    public string? StartedCommand { get; private set; }
+
     /// <summary>When the current process started (UTC): a Codex conversation started after it is this session's (see <see cref="CodexConversations.Live"/>).</summary>
     public DateTime StartedUtc { get; private set; }
 
@@ -119,7 +125,7 @@ internal sealed partial class TerminalSession : IDisposable
             var env = SessionEnvironment.Build();
             var firstPrompt = FirstPromptOnce;
             var onCommandLine = firstPrompt != null && CommandLineResolver.RunsDirectly(Info.Command, env);
-            var command = Info.Command;
+            var command = StartedCommand = Info.Command;
             Server = null;
             if (Agent is { } agent)
             {

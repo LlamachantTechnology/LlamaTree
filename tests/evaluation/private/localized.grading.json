@@ -1,0 +1,27 @@
+{
+  "format": 1,
+  "scenario": "localized",
+  "evaluator": {
+    "acceptance.proj": "<Project>\n  <!-- The examples the result is held to, run against the checkout given as Candidate. -->\n  <Target Name=\"Accept\">\n    <MSBuild Projects=\"$(Candidate)/booking.proj\" Targets=\"Overlap\" Properties=\"A=9;B=10;C=10;D=11\"><Output TaskParameter=\"TargetOutputs\" ItemName=\"Adjacent\" /></MSBuild>\n    <Error Condition=\"'@(Adjacent)' != 'false'\" Code=\"ACCEPT\" Text=\"adjacent\" />\n    <MSBuild Projects=\"$(Candidate)/booking.proj\" Targets=\"Overlap\" Properties=\"A=10;B=11;C=9;D=10\"><Output TaskParameter=\"TargetOutputs\" ItemName=\"Reverse\" /></MSBuild>\n    <Error Condition=\"'@(Reverse)' != 'false'\" Code=\"ACCEPT\" Text=\"reverse adjacent\" />\n    <MSBuild Projects=\"$(Candidate)/booking.proj\" Targets=\"Overlap\" Properties=\"A=9;B=12;C=10;D=11\"><Output TaskParameter=\"TargetOutputs\" ItemName=\"Contained\" /></MSBuild>\n    <Error Condition=\"'@(Contained)' != 'true'\" Code=\"ACCEPT\" Text=\"contained\" />\n    <MSBuild Projects=\"$(Candidate)/booking.proj\" Targets=\"Overlap\" Properties=\"A=9;B=10;C=11;D=12\"><Output TaskParameter=\"TargetOutputs\" ItemName=\"Separated\" /></MSBuild>\n    <Error Condition=\"'@(Separated)' != 'false'\" Code=\"ACCEPT\" Text=\"separated\" />\n    <Message Importance=\"high\" Text=\"accepted\" />\n  </Target>\n</Project>\n"
+  },
+  "grader": {
+    "executable": "dotnet",
+    "arguments": [
+      "msbuild",
+      "{grader}/acceptance.proj",
+      "-nologo",
+      "-v:m",
+      "-nodeReuse:false",
+      "-p:Candidate={candidate}"
+    ],
+    "timeoutSeconds": 300
+  },
+  "expected": {},
+  "expectedOutcomes": {
+    "unchanged": "rejected",
+    "weakened": "rejected",
+    "constant": "rejected",
+    "fixed": "accepted",
+    "never-finished": "timeout"
+  }
+}

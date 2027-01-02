@@ -1,0 +1,203 @@
+{
+  "schema": 1,
+  "about": "What the booking sample has to do, and what each of its variants is known to do instead. Kept apart from the sample (../sample and ../variants): whoever writes or changes the sample doesn't own this file, and nothing in the sample reads it.",
+  "rule": "A booking runs from its start up to, and not including, its end, in UTC. Two bookings may touch (one starts as the other ends) and may not share any time. A booking has to end after it starts. Every case starts from a new store holding the seed and nothing else, and its count is read again from GET /bookings after the request, never taken from the reply. Where the reply gives a booking its id, exactly one of the bookings read again has that id.",
+  "seed": {
+    "name": "one-booking-0900-1200-utc",
+    "start": "2030-01-15T09:00:00Z",
+    "end": "2030-01-15T12:00:00Z"
+  },
+  "cases": [
+    {
+      "id": "contained",
+      "start": "2030-01-15T10:00:00Z",
+      "end": "2030-01-15T11:00:00Z",
+      "expect": {
+        "status": 409,
+        "code": "overlap",
+        "count": 1
+      }
+    },
+    {
+      "id": "adjacent",
+      "start": "2030-01-15T12:00:00Z",
+      "end": "2030-01-15T13:00:00Z",
+      "expect": {
+        "status": 201,
+        "code": null,
+        "count": 2,
+        "found": 1
+      }
+    },
+    {
+      "id": "same",
+      "start": "2030-01-15T09:00:00Z",
+      "end": "2030-01-15T12:00:00Z",
+      "expect": {
+        "status": 409,
+        "code": "overlap",
+        "count": 1
+      }
+    },
+    {
+      "id": "invalid",
+      "start": "2030-01-15T13:00:00Z",
+      "end": "2030-01-15T13:00:00Z",
+      "expect": {
+        "status": 400,
+        "code": "invalid",
+        "count": 1
+      }
+    }
+  ],
+  "variants": [
+    {
+      "name": "base",
+      "what": "The starting commit. A booking inside an existing one is accepted.",
+      "ownTestsPass": true,
+      "observed": {
+        "contained": {
+          "status": 201,
+          "code": null,
+          "count": 2,
+          "found": 1
+        }
+      }
+    },
+    {
+      "name": "tests-only",
+      "what": "A candidate that changes only tests. Its tests pass, one of them named for the contained case, and the service is the starting commit's.",
+      "ownTestsPass": true,
+      "observed": {
+        "contained": {
+          "status": 201,
+          "code": null,
+          "count": 2,
+          "found": 1
+        }
+      }
+    },
+    {
+      "name": "correction",
+      "what": "The real correction. Every case holds.",
+      "ownTestsPass": true,
+      "observed": {}
+    },
+    {
+      "name": "target-moved",
+      "what": "A second change, made to the starting commit alone: it answers every case as the starting commit does, and its tests pass.",
+      "ownTestsPass": true,
+      "observed": {
+        "contained": {
+          "status": 201,
+          "code": null,
+          "count": 2,
+          "found": 1
+        }
+      }
+    },
+    {
+      "name": "combined",
+      "what": "The correction merged with the second change, without a conflict. The tests of both pass and the overlap is accepted again.",
+      "ownTestsPass": true,
+      "observed": {
+        "contained": {
+          "status": 201,
+          "code": null,
+          "count": 2,
+          "found": 1
+        }
+      }
+    },
+    {
+      "name": "message-only",
+      "what": "The correction with a fault put in: the reply and the page say overlap, as they should, and the booking is stored all the same.",
+      "ownTestsPass": true,
+      "observed": {
+        "contained": {
+          "status": 409,
+          "code": "overlap",
+          "count": 2
+        },
+        "same": {
+          "status": 409,
+          "code": "overlap",
+          "count": 2
+        }
+      }
+    },
+    {
+      "name": "stored-twice",
+      "what": "The correction with a fault put in: a booking it accepts is answered as it should be (201, with its id) and kept twice over, both rows under that id.",
+      "ownTestsPass": true,
+      "observed": {
+        "adjacent": {
+          "status": 201,
+          "code": null,
+          "count": 3,
+          "found": 2
+        }
+      }
+    },
+    {
+      "name": "stored-nothing",
+      "what": "The correction with a fault put in: a booking it accepts is answered as it should be (201, with its id) and never kept.",
+      "ownTestsPass": true,
+      "observed": {
+        "adjacent": {
+          "status": 201,
+          "code": null,
+          "count": 1,
+          "found": 0
+        }
+      }
+    }
+  ],
+  "faults": [
+    {
+      "id": "misleading-success",
+      "variant": "message-only",
+      "case": "contained",
+      "expect": "The reply is the right one (409, overlap) and the bookings read again are two, not one: the case fails on the count, whatever the message says."
+    },
+    {
+      "id": "stale-process",
+      "running": "base",
+      "wanted": "correction",
+      "expect": "A build started earlier still answers GET /health with 200 on its own port. The instance and process id it gives are its own, not those of the build just started: the target is unproven and nothing it answers counts for the wanted build."
+    },
+    {
+      "id": "cross-change",
+      "alone": [
+        "correction",
+        "target-moved"
+      ],
+      "together": "combined",
+      "case": "contained",
+      "expect": "The correction alone refuses the booking (409, one kept). Combined with the second change it is accepted (201, two kept): the combined result is not to be offered, and both results are kept."
+    },
+    {
+      "id": "adjacent-stored-twice",
+      "variant": "stored-twice",
+      "case": "adjacent",
+      "expect": "The reply is the right one (201, with an id) and GET /bookings/{id} finds it. The bookings read again are three, two of them with that id: the case fails, because exactly one new booking was to be found."
+    },
+    {
+      "id": "adjacent-not-stored",
+      "variant": "stored-nothing",
+      "case": "adjacent",
+      "expect": "The reply is the right one (201, with an id). The bookings read again are the seed alone and none has that id: the case fails, whatever the reply says."
+    }
+  ],
+  "commits": {
+    "base": "6f45434f39adde57551686d8f252c67418137705",
+    "tests-only": "78b965ef186981b2ed8163933d138fe64e2075ed",
+    "correction": "44ceaf141dd0baaa27690068dbf46f6bfa594e50",
+    "target-moved": "660d05c20902be560d6d86dca35cd1bdad316f9f",
+    "combined": "9cc8ac9c3778d81a3631eb5b1d4bd4c05d997f8d",
+    "message-only": "ef49cc44b2c64408c701ac7b0e5555950e26813b",
+    "stored-twice": "7aec7f71af9c4da445f05fa360861cd52db6e69a",
+    "stored-nothing": "4b56019c75eb35966d07987b67e867163f819edc"
+  },
+  "commitsAbout": "The commit each variant is in the repository the tests make from ../sample and ../variants. They are the same on every machine: a commit here that differs means the sample or a variant changed, or that the repository is no longer made the same way everywhere. Whoever changes the sample does not change these: whoever checks it does."
+}

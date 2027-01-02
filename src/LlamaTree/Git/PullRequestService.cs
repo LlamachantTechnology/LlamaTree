@@ -81,13 +81,20 @@ internal static partial class PullRequestService
     }
 
     /// <summary>The open pull request whose source is <paramref name="branch"/>, or null if there is none or it can't be asked.</summary>
-    public static async Task<PullRequestInfo?> FindAsync(RepoHost host, string branch)
+    /// <remarks>
+    /// For the chip beside a branch, which is a shortcut to a page: it takes the first GitHub lists. Which pull request
+    /// a run is linked to is never decided this way (see <see cref="GitHub.PullRequestLinker"/>).
+    /// </remarks>
+    public static Task<PullRequestInfo?> FindAsync(RepoHost host, string branch) => FindAsync(host, branch, Http, GitHub.StoredGitCredentials.Shared);
+
+    /// <summary>The same lookup, asked through <paramref name="http"/> with the credential <paramref name="credentials"/> has: a test gives its own of both.</summary>
+    internal static async Task<PullRequestInfo?> FindAsync(RepoHost host, string branch, HttpMessageInvoker http, GitHub.IGitCredentials credentials)
     {
-        var token = await GetTokenAsync(host);
-        return host.IsGitHub ? await FindOnGitHubAsync(host, branch, token) : await FindOnAzureAsync(host, branch, token);
+        var token = await credentials.FindAsync(host);
+        return host.IsGitHub ? await FindOnGitHubAsync(host, branch, token, http, credentials) : await FindOnAzureAsync(host, branch, token, http, credentials);
     }
 
-    private static async Task<PullRequestInfo?> FindOnGitHubAsync(RepoHost host, string branch, string? token)
+    private static async Task<PullRequestInfo?> FindOnGitHubAsync(RepoHost host, string branch, string? token, HttpMessageInvoker http, GitHub.IGitCredentials credentials)
     {
         var url = $"https://api.github.com/repos/{Uri.EscapeDataString(host.Owner)}/{Uri.EscapeDataString(host.Repo)}/pulls" +
                   $"?state=open&per_page=5&head={Uri.EscapeDataString(host.Owner + ":" + branch)}";
@@ -95,8 +102,8 @@ internal static partial class PullRequestService
         request.Headers.UserAgent.ParseAdd("LlamaTree");
         request.Headers.Accept.ParseAdd("application/vnd.github+json");
         if (token != null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        using var response = await Http.SendAsync(request);
-        if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized) ForgetToken(host);
+        using var response = await http.SendAsync(request, CancellationToken.None);
+        if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized) credentials.Forget(host);
         if (!response.IsSuccessStatusCode) return null;
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         foreach (var pr in doc.RootElement.EnumerateArray())
@@ -105,7 +112,7 @@ internal static partial class PullRequestService
         return null;
     }
 
-    private static async Task<PullRequestInfo?> FindOnAzureAsync(RepoHost host, string branch, string? token)
+    private static async Task<PullRequestInfo?> FindOnAzureAsync(RepoHost host, string branch, string? token, HttpMessageInvoker http, GitHub.IGitCredentials credentials)
     {
         if (token == null) return null;   // Azure DevOps has no anonymous API for private projects
         var url = $"https://dev.azure.com/{Uri.EscapeDataString(host.Owner)}/{Uri.EscapeDataString(host.Project)}/_apis/git/repositories/" +
@@ -117,9 +124,9 @@ internal static partial class PullRequestService
         request.Headers.Authorization = token.Count(c => c == '.') == 2
             ? new AuthenticationHeaderValue("Bearer", token)
             : new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(":" + token)));
-        using var response = await Http.SendAsync(request);
+        using var response = await http.SendAsync(request, CancellationToken.None);
         // Azure DevOps answers an expired token with 401, or 203 and its sign-in page.
-        if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.NonAuthoritativeInformation) ForgetToken(host);
+        if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.NonAuthoritativeInformation) credentials.Forget(host);
         if (!response.IsSuccessStatusCode || response.StatusCode == System.Net.HttpStatusCode.NonAuthoritativeInformation) return null;
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         foreach (var pr in doc.RootElement.GetProperty("value").EnumerateArray())
@@ -151,59 +158,5 @@ internal static partial class PullRequestService
 
     private static bool HasControl(params string[] parts) => parts.Any(p => p.Any(char.IsControl));
 
-    /// <summary>
-    /// Asks Git Credential Manager for the stored credential of this host without any sign-in prompt (it fails instead),
-    /// and never stores or rejects anything. Null when there is none. This runs without the person doing anything, so
-    /// git runs outside the repository (<see cref="GitService.RunOutsideRepositoryAsync"/>) and reads only their own
-    /// config: a repository's credential.helper can name any command.
-    /// </summary>
-    /// <remarks>
-    /// Kept for a while (each fill starts Git Credential Manager, a few hundred milliseconds), as the task, so lookups that
-    /// ask at once (In flight's, one per branch) share one fill. No credential is kept for less long, so signing in is
-    /// noticed soon; a token the API turns down is dropped (<see cref="ForgetToken"/>).
-    /// </remarks>
-    private static async Task<string?> GetTokenAsync(RepoHost host)
-    {
-        if (CredentialInput(host) is not { } input) return null;
-        var now = DateTime.UtcNow;
-        Task<string?> task;
-        lock (Tokens)
-        {
-            if (!Tokens.TryGetValue(input, out var hit) || now >= hit.Until)
-            {
-                hit = (FillTokenAsync(input), now + TokenFor);
-                Tokens[input] = hit;
-            }
-            task = hit.Task;
-        }
-        var token = await task;
-        if (token == null)
-            lock (Tokens)
-                if (Tokens.TryGetValue(input, out var hit) && hit.Task == task && hit.Until > DateTime.UtcNow + NoTokenFor)
-                    Tokens[input] = (task, DateTime.UtcNow + NoTokenFor);
-        return token;
-    }
-
-    private static readonly TimeSpan TokenFor = TimeSpan.FromMinutes(10), NoTokenFor = TimeSpan.FromMinutes(2);
-
-    /// <summary>credential fill's input → the fill's answer, and until when it's used.</summary>
-    private static readonly Dictionary<string, (Task<string?> Task, DateTime Until)> Tokens = [];
-
-    /// <summary>The host turned the token down (signed out, expired, revoked): the next lookup asks again.</summary>
-    private static void ForgetToken(RepoHost host)
-    {
-        if (CredentialInput(host) is { } input) lock (Tokens) Tokens.Remove(input);
-    }
-
-    private static async Task<string?> FillTokenAsync(string input)
-    {
-        GitResult result;
-        try { result = await GitService.RunOutsideRepositoryAsync(CredentialFillArgs, input, CredentialEnvironment, TimeSpan.FromSeconds(20)); }
-        catch (Exception) { return null; }   // kept as no credential, not as a failure every lookup would rethrow
-        if (!result.Ok) return null;
-        foreach (var line in result.Text.Split('\n'))
-            if (line.StartsWith("password=", StringComparison.Ordinal))
-                return line[9..].Trim() is { Length: > 0 } token ? token : null;
-        return null;
-    }
+    // The credential itself is looked up by GitHub.StoredGitCredentials, with the arguments, environment and input above.
 }

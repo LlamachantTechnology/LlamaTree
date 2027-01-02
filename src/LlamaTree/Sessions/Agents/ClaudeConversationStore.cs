@@ -40,4 +40,7 @@ internal sealed class ClaudeConversationStore() : ConversationStore(new NamedByP
         if (usage.Tokens == 0 && usage.Compactions == 0) return null;
         return usage with { LimitIs = usage.Learned ? "where Claude last compacted on its own" : "the model's window" };
     }
+
+    public override TokenUse? Used(TerminalSession session) =>
+        session.Info.Conversation is { } id && ConversationReader.FindTranscript(id, session.Info.Directory) is { } path ? TokenTotals.Claude(path) : null;
 }

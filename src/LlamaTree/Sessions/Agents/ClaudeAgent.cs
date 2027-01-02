@@ -34,6 +34,52 @@ internal sealed class ClaudeAgent(Func<string?, string?>? themeFile = null) : Ag
 
     public override IConversationStore Conversations { get; } = new ClaudeConversationStore();
 
+    /// <summary>
+    /// Claude's file tools taken away (--disallowedTools; checked with Claude Code 2.1.358: asked to write a file, it
+    /// says the tool is off and writes nothing). Its shell stays, under the session's own permissions, so a command
+    /// that writes still asks unless the person's settings let it through. A command that picks its tools itself is
+    /// left alone.
+    /// </summary>
+    public override string? ReadOnlyCommand(string command)
+    {
+        var parsed = ParsedCommand.Parse(Command, command);
+        return !parsed.IsInteractive || parsed.Has(Guard.Names.Concat(Guard.Undo)) ? null
+            : command.Trim() + " --disallowedTools Edit,Write,NotebookEdit";
+    }
+
+    /// <summary>Claude Code's options as its own help lists them (2.1.358). One that prints and ends (-p), runs in the background or only prints help is in none of the lists: that is no session a guard holds.</summary>
+    public override GuardOptions Guard { get; } = new(
+        Names: ["--disallowedTools", "--disallowed-tools"],
+        Undo: ["--tools"],
+        Flags: ["--allow-account-switch", "--allow-dangerously-skip-permissions", "--ax-screen-reader", "--bare", "--brief", "--chrome", "-c", "--continue", "--dangerously-skip-permissions", "--desktop",
+            "--disable-slash-commands", "--exclude-dynamic-system-prompt-sections", "--fork-session", "--forward-subagent-text", "--ide", "--include-hook-events", "--include-partial-messages", "--no-chrome",
+            "--no-session-persistence", "--replay-user-messages", "--restricted", "--safe-mode", "--strict-mcp-config", "--tmux", "--verbose"],
+        Valued: ["--agent", "--agents", "--append-system-prompt", "--autocompact", "--debug-file", "--effort", "--environment", "--fallback-model", "--input-format", "--json-schema", "--max-budget-usd", "--model",
+            "-n", "--name", "--output-format", "--permission-mode", "--permission-prompts", "--plugin-dir", "--plugin-url", "--remote-control-session-name-prefix", "--session-id", "--setting-sources", "--settings",
+            "--system-prompt", "--system-prompt-snapshot"],
+        Several: ["--add-dir", "--allowedTools", "--allowed-tools", "--betas", "--file", "--mcp-config"],
+        Optional: ["--cloud", "-d", "--debug", "--from-pr", "--prompt-suggestions", "--remote-control", "-r", "--resume", "--teleport", "-w", "--worktree"],
+        GuardTakesSeveral: true);
+
+    public override string ReadOnlyWords => "its file-editing tools are off; a shell command that writes still goes by its own permission settings";
+
+    public override string? ReadOnlyWhyNot(string command)
+    {
+        if (ReadOnlyCommand(command) != null) return null;
+        return !ParsedCommand.Parse(Command, command).IsInteractive ? "this command isn't Claude's interactive interface, so its file tools can't be taken away for a session"
+            : "this command picks Claude's tools itself (--disallowedTools or --tools), so LlamaTree doesn't add its own and can't say what they come to";
+    }
+
+    /// <summary>Plan mode changes no files (--permission-mode plan): such a command isn't one for someone who writes.</summary>
+    public override string? CannotEditWhy(string command)
+    {
+        var tokens = ParsedCommand.Parse(Command, command).Tokens;
+        for (var i = 1; i < tokens.Count; i++)
+            if (tokens[i].Equals("--permission-mode=plan", StringComparison.OrdinalIgnoreCase) || (tokens[i].Equals("--permission-mode", StringComparison.OrdinalIgnoreCase) && i + 1 < tokens.Count && tokens[i + 1].Equals("plan", StringComparison.OrdinalIgnoreCase)))
+                return "this command starts Claude in plan mode, which changes no files";
+        return null;
+    }
+
     public override string CompactCommand => "/compact";
 
     /// <summary>

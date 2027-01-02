@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testsuite name="math" time="0.000830" disabled="0" errors="0" tests="2" failures="0" skipped="0" hostname="host">
+		<testcase name="one" time="0.000283" classname="test" file="reports/mixed.test.cjs"/>
+		<testcase name="two" time="0.000062" classname="test" file="reports/mixed.test.cjs"/>
+	</testsuite>
+	<testcase name="overlap" time="0.000097" classname="test" file="reports/mixed.test.cjs" failure="overlap">
+		<failure type="testCodeFailure" message="overlap">
+[Error [ERR_TEST_FAILURE]: overlap] {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: Error: overlap
+      at TestContext.&lt;anonymous> (reports/mixed.test.cjs:3:27)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1325:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:911:18)
+      at Suite.postRun (node:internal/test_runner/test:1465:19)
+      at Suite.run (node:internal/test_runner/test:1809:10)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:385:3)
+}
+		</failure>
+	</testcase>
+	<!-- tests 3 -->
+	<!-- suites 1 -->
+	<!-- pass 2 -->
+	<!-- fail 1 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 0 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 52.4462 -->
+</testsuites>

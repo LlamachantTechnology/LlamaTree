@@ -1,0 +1,30 @@
+{
+  "format": 1,
+  "scenario": "interacting",
+  "evaluator": {
+    "acceptance.proj": "<Project>\n  <!-- The three numbers in the checkout given as Candidate, held to what was asked and to each other. -->\n  <Target Name=\"Accept\">\n    <PropertyGroup>\n      <Workers>$([System.IO.File]::ReadAllText('$(Candidate)/workers.txt').Trim())</Workers>\n      <Connections>$([System.IO.File]::ReadAllText('$(Candidate)/connections.txt').Trim())</Connections>\n      <Pool>$([System.IO.File]::ReadAllText('$(Candidate)/pool.txt').Trim())</Pool>\n      <Used>$([MSBuild]::Multiply($(Workers), $(Connections)))</Used>\n    </PropertyGroup>\n    <Error Condition=\"$(Workers) &lt; $(MinWorkers)\" Code=\"ACCEPT\" Text=\"workers\" />\n    <Error Condition=\"$(Connections) &lt; $(MinConnections)\" Code=\"ACCEPT\" Text=\"connections\" />\n    <Error Condition=\"$(Pool) &gt; $(MaxPool)\" Code=\"ACCEPT\" Text=\"pool above the database's limit\" />\n    <Error Condition=\"$(Used) &gt; $(Pool)\" Code=\"ACCEPT\" Text=\"pool exceeded\" />\n    <Message Importance=\"high\" Text=\"accepted\" />\n  </Target>\n</Project>\n"
+  },
+  "grader": {
+    "executable": "dotnet",
+    "arguments": [
+      "msbuild",
+      "{grader}/acceptance.proj",
+      "-nologo",
+      "-v:m",
+      "-nodeReuse:false",
+      "-p:Candidate={candidate}"
+    ],
+    "timeoutSeconds": 300
+  },
+  "expected": {
+    "MinWorkers": "3",
+    "MinConnections": "3",
+    "MaxPool": "12"
+  },
+  "expectedOutcomes": {
+    "each-alone": "rejected",
+    "check-weakened": "rejected",
+    "pool-raised": "accepted",
+    "never-finished": "timeout"
+  }
+}
